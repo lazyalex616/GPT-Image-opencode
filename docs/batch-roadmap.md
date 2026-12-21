@@ -2,7 +2,7 @@
 
 ## The released tool
 
-GPT-Image-opencode 0.4.1 provides `gpt_image_batch` on OpenCode V1 and V2.
+GPT-Image-opencode 0.4.2 provides `gpt_image_batch` on OpenCode V1 and V2.
 One call can plan or generate 1–100 PNGs. Use the same batch name and stable
 job IDs when resuming. Choose distinct output names for clarity. The native
 engine versions collisions and keeps earlier PNG files intact.

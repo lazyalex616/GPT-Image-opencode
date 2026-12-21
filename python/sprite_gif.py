@@ -246,7 +246,7 @@ def transform(req, cells, size, inset):
         yield frame
 
 
-def interpolate(frames, factor):
+def interpolate(frames, factor, count):
     try:
         import cv2 as cv
         import numpy as np
@@ -258,6 +258,90 @@ def interpolate(frames, factor):
     yy, xx = np.indices((height, width), dtype=np.float32)
     grid = np.dstack((xx, yy))
 
+    # Dense flow can lose an isolated subject that has travelled farther than
+    # the local search window. Measure position and orientation in color + alpha
+    # when the background is stable. Keep memory bounded even with long sheets.
+    def premultiplied(frame):
+        pixels = np.array(frame, dtype=np.float32)
+        pixels[..., :3] *= pixels[..., 3:] / 255
+        return pixels
+
+    def background(first, remainder):
+        # Two frames alone do not identify which patch is static. A uniform
+        # border allows inference on icons, including transparent backgrounds.
+        corners = premultiplied(first)
+        rim = np.concatenate((corners[0], corners[-1], corners[:, 0], corners[:, -1]))
+        color = np.median(rim, axis=0)
+        if np.max(np.abs(rim - color)) < 2:
+            return np.broadcast_to(color, corners.shape)
+        if count < 5 or count * width * height > 12 * MIB:
+            return None
+        sequence = [first, *remainder]
+        frames_buffer.extend(sequence[1:])
+        indices = np.linspace(0, count - 1, min(9, count), dtype=int)
+        samples = np.stack([np.rint(premultiplied(sequence[i])).astype(np.uint8) for i in indices])
+        return np.median(samples, axis=0, overwrite_input=True).astype(np.float32)
+
+    frames_buffer = []
+    backdrop = background(first, frames)
+    if frames_buffer:
+        frames = iter(frames_buffer)
+
+    def subject(pixels):
+        if backdrop is None:
+            return None
+        mask = (np.max(np.abs(pixels - backdrop), axis=2) > 36).astype(np.uint8)
+        area = int(mask.sum())
+        if not 25 <= area <= 0.22 * width * height:
+            return None
+        n, labels, stats, points = cv.connectedComponentsWithStats(mask)
+        if n < 2:
+            return None
+        index = 1 + np.argmax(stats[1:, cv.CC_STAT_AREA])
+        if stats[index, cv.CC_STAT_AREA] < 0.92 * area:
+            return None
+        x, y, w, h = stats[index, :4]
+        if not x or not y or x + w >= width or y + h >= height:
+            return None
+        region = (labels == index).astype(np.uint8)
+        m = cv.moments(region)
+        angle = np.degrees(0.5 * np.arctan2(2 * m["mu11"], m["mu20"] - m["mu02"]))
+        return region, points[index], angle, pixels[region > 0].mean(axis=0)
+
+    def track(a, b):
+        if a is None or b is None:
+            return None
+        ma, ca, angle_a, color_a = a
+        mb, cb, angle_b, color_b = b
+        if np.max(np.abs(color_a - color_b)) > 35 or np.linalg.norm(cb - ca) < 2:
+            return None
+        delta = (angle_a - angle_b + 90) % 180 - 90
+        # Never infer an arbitrary rotation of a round object. A rotation
+        # must materially improve the aligned silhouettes.
+        best, chosen = 0, 0
+        for angle in (0, delta):
+            if abs(angle) > 60:
+                continue
+            op = cv.getRotationMatrix2D(tuple(ca), angle, 1)
+            op[:, 2] += cb - ca
+            aligned = cv.warpAffine(ma, op, (width, height), flags=cv.INTER_NEAREST)
+            score = np.count_nonzero(aligned & mb) / np.count_nonzero(aligned | mb)
+            if score > best + 0.035:
+                best, chosen = score, angle
+        if best < 0.68:
+            return None
+        return chosen
+
+    def tracked(pixels, info, center, angle):
+        mask, source, _, _ = info
+        op = cv.getRotationMatrix2D(tuple(source), angle, 1)
+        op[:, 2] += center - source
+        # Keep anti-aliased edge coverage separate from source alpha.
+        mask = cv.dilate(mask, np.ones((3, 3), np.uint8)).astype(np.float32)
+        foreground = cv.warpAffine(pixels * mask[..., None], op, (width, height))
+        coverage = cv.warpAffine(mask, op, (width, height))
+        return foreground + backdrop * (1 - coverage[..., None])
+
     def prepare(frame):
         pixels = np.array(frame, dtype=np.float32)
         alpha = pixels[..., 3:] / 255
@@ -265,7 +349,7 @@ def interpolate(frames, factor):
         # Estimate motion over neutral gray. Hidden RGB must never leak into
         # the color or motion estimate along a transparent silhouette.
         gray = cv.cvtColor(pixels[..., :3] + 127 * (1 - alpha), cv.COLOR_RGB2GRAY)
-        return pixels, gray.astype(np.uint8)
+        return pixels, gray.astype(np.uint8), subject(pixels)
 
     def sample(data, coordinates):
         return cv.remap(data, coordinates, None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
@@ -294,13 +378,21 @@ def interpolate(frames, factor):
         return sample(image, coords), sample(quality, coords)[..., None] * (1 - t)
 
     def between(a, b):
-        fwd, back = estimate(a[1], b[1]), estimate(b[1], a[1])
-        qa, qb = confidence(fwd, back), confidence(back, fwd)
+        angle = track(a[2], b[2])
+        if angle is None:
+            fwd, back = estimate(a[1], b[1]), estimate(b[1], a[1])
+            qa, qb = confidence(fwd, back), confidence(back, fwd)
         for k in range(1, factor):
             t = k / factor
-            one, wa = warp(a[0], fwd, qa, t)
-            two, wb = warp(b[0], back, qb, 1 - t)
-            rgba = (one * wa + two * wb) / (wa + wb)
+            if angle is not None:
+                center = a[2][1] * (1 - t) + b[2][1] * t
+                one = tracked(a[0], a[2], center, angle * t)
+                two = tracked(b[0], b[2], center, angle * (t - 1))
+                rgba = one * (1 - t) + two * t
+            else:
+                one, wa = warp(a[0], fwd, qa, t)
+                two, wb = warp(b[0], back, qb, 1 - t)
+                rgba = (one * wa + two * wb) / (wa + wb)
             alpha = rgba[..., 3:]
             rgba[..., :3] *= 255 / np.maximum(alpha, 0.5)
             rgba[alpha[..., 0] < 0.5] = 0
@@ -438,7 +530,7 @@ def animate(req):
     if factor > 1:
         require("fps" in req, "interpolate requires a target fps")
         require(area <= MIB, "interpolation limit is 1048576 pixels per frame")
-        frames = interpolate(frames, factor)
+        frames = interpolate(frames, factor, count)
         warnings.append("Motion-estimated frames may contain occlusion, motion or transparency artifacts.")
     delays = durations(req, total, fmt, native, warnings)
     out.parent.mkdir(parents=True, exist_ok=True)

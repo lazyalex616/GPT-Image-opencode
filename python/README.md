@@ -59,6 +59,9 @@ are illustrative. Supply absolute paths on the current machine, including a driv
   one-second loop. Set the target frame rate according to the intended playback time. Motion is estimated in both
   directions on premultiplied colors. Occlusions, sharp transitions, lettering and transparent edges may exhibit
   artifacts. Inspect the animation in the intended player.
+- From 0.4.2, a small isolated subject on a stationary background can be tracked by its silhouette, color and alpha.
+  The encoder estimates its position and orientation when adjacent silhouettes agree. It falls back to bidirectional
+  optical flow on ambiguous shapes, overlapping objects and changing backgrounds.
 - Frame delays are rounded from cumulative timestamps. At 60 fps GIF repeats 20/10/20 ms. Some players extend 10 ms
   delays to 100 ms. Animated WebP instead repeats 17/16/17 ms. Reported `fps` is the average encoded frame rate.
 - Requests are limited to 1 MiB. Each source file is limited to 32 MiB and aggregate static input to 256 MiB.

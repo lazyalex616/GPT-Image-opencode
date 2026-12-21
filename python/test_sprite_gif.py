@@ -257,6 +257,116 @@ class AnimationTest(unittest.TestCase):
             self.assertNotEqual(frames[0][0].tobytes(), frames[3][0].tobytes())
             self.assertTrue(all(im.getpixel((0, 0))[3] == 0 for im, _ in frames))
 
+    @unittest.skipUnless(find_spec("cv2") and find_spec("numpy"), "optional optical flow dependencies")
+    def test_large_translation_preserves_silhouette_without_ghosts(self):
+        import numpy as np
+
+        # A notched disk covers about 4.8% of the canvas. Endpoints are
+        # disjoint, so a blend or a small-displacement flow leaves two ghosts.
+        cases = [
+            ("solid", (30, 40, 55, 255), (225, 160, 25, 255)),
+            ("translucent", (0, 0, 0, 0), (192, 67, 91, 128)),
+            # Both colors have a rounded BT.601 luma of 128.
+            ("same-luma", (128, 128, 128, 255), (230, 90, 58, 255)),
+        ]
+        for label, background, subject in cases:
+            with self.subTest(case=label):
+
+                def pose(step, bg=background, fg=subject):
+                    x, y = 20 + 16 * step, 28 + 5 * step
+                    frame = Image.new("RGBA", (160, 120), bg)
+                    draw = ImageDraw.Draw(frame)
+                    draw.ellipse((x, y, x + 34, y + 34), fill=fg)
+                    draw.rectangle((x + 24, y + 12, x + 34, y + 16), fill=bg)
+                    return frame
+
+                paths = []
+                for index in (0, 4):
+                    file = self.dir / f"{label}-{index}.png"
+                    pose(index).save(file)
+                    paths.append(str(file))
+                report = animate(
+                    {
+                        "inputs": paths,
+                        "out": str(self.dir / f"{label}.webp"),
+                        "interpolate": 4,
+                        "fps": 24,
+                    }
+                )
+                frames, _ = read_frames(report["path"])
+                self.assertEqual(len(frames), 8)
+                for index, step in enumerate((0, 1, 2, 3, 4, 3, 2, 1)):
+                    with self.subTest(frame=index):
+                        actual = np.asarray(frames[index][0]).astype(np.int16)
+                        target = np.asarray(pose(step)).astype(np.int16)
+                        if index in (0, 4):
+                            np.testing.assert_array_equal(actual, target)
+                            continue
+                        channel = 3 if label == "translucent" else 0
+                        expected = target[..., channel] != background[channel]
+                        delta = np.abs(actual[..., channel] - background[channel])
+                        visible = delta > 20
+                        # Area alone misses double exposures and deformed
+                        # objects. Verify shape, centroid and flat interior.
+                        overlap = np.count_nonzero(visible & expected) / np.count_nonzero(visible | expected)
+                        self.assertGreater(overlap, 0.94, "missing, ghosted or deformed silhouette")
+                        center = np.argwhere(visible).mean(axis=0)
+                        np.testing.assert_allclose(center, np.argwhere(expected).mean(axis=0), atol=0.8)
+                        self.assertLess(np.abs(actual[expected] - target[expected]).mean(), 5)
+                        # No visible fragments outside a two-pixel allowance.
+                        yy, xx = np.indices(expected.shape)
+                        x, y = 20 + 16 * step, 28 + 5 * step
+                        outside = (xx < x - 2) | (xx > x + 36) | (yy < y - 2) | (yy > y + 36)
+                        self.assertLessEqual(delta[outside].max(), 5)
+
+    @unittest.skipUnless(find_spec("cv2") and find_spec("numpy"), "optional optical flow dependencies")
+    def test_single_subject_against_textured_stationary_background(self):
+        import numpy as np
+
+        # Vary the background right to the border to exercise temporal estimation.
+        bg = Image.new("RGBA", (160, 128), (70, 114, 199, 255))
+        ImageDraw.Draw(bg).rectangle((70, 0, 89, 127), fill=(66, 122, 190, 255))
+        poses = [(30, 40), (70, 28), (117, 37), (132, 80), (88, 96), (31, 83)]
+        sources = []
+        for i, (x, y) in enumerate(poses):
+            layer = bg.copy()
+            ImageDraw.Draw(layer).polygon(
+                [(x - 14, y - 6), (x + 14, y), (x - 12, y + 7)], fill=(240, 118, 24, 255)
+            )
+            name = self.dir / f"sample-{i}.png"
+            layer.save(name)
+            sources.append(str(name))
+        report = animate({"inputs": sources, "out": str(self.dir / "move.webp"), "fps": 60, "interpolate": 4})
+        frames, _ = read_frames(report["path"])
+        self.assertEqual(len(frames), 24)
+        for i, (im, _) in enumerate(frames):
+            mask = np.asarray(im)[..., 0] > 150
+            y, x = np.nonzero(mask)
+            self.assertGreater(len(x), 140)
+            a, b = poses[i // 4], poses[(i // 4 + 1) % len(poses)]
+            t = (i % 4) / 4
+            self.assertAlmostEqual(x.mean(), a[0] * (1 - t) + b[0] * t - 4, delta=1.5)
+            self.assertAlmostEqual(y.mean(), a[1] * (1 - t) + b[1] * t, delta=1.5)
+            self.assertLessEqual(int(np.ptp(x)), 31)
+
+    @unittest.skipUnless(find_spec("cv2") and find_spec("numpy"), "optional optical flow dependencies")
+    def test_motion_estimation_on_flat_identical_frames_is_stable(self):
+        # A constant field has no edges or usable correspondences.
+        frame = Image.new("RGBA", (96, 64), (67, 92, 128, 160))
+        frame.save(self.sheet)
+        report = animate(
+            {
+                "inputs": [str(self.sheet)] * 2,
+                "out": str(self.dir / "still.webp"),
+                "fps": 60,
+                "interpolate": 3,
+            }
+        )
+        frames, _ = read_frames(report["path"])
+        self.assertEqual(len(frames), 6)
+        for actual, _ in frames:
+            self.assertEqual(actual.tobytes(), frame.tobytes())
+
 
 if __name__ == "__main__":
     unittest.main()
