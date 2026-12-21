@@ -1,0 +1,269 @@
+mod frames;
+mod gif_codec;
+mod webp;
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{input, output};
+
+const MAX_FRAMES: usize = 240;
+const MAX_MS: u32 = 60_000;
+const MAX_EDGE: u32 = 2048;
+const MAX_PIXELS: u64 = 128 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    sheet: Option<PathBuf>,
+    inputs: Option<Vec<PathBuf>>,
+    out: PathBuf,
+    cols: Option<u32>,
+    rows: Option<u32>,
+    frame_ms: Option<String>,
+    frames: Option<String>,
+    width: Option<u32>,
+    inset: Option<u32>,
+    key: Option<String>,
+    tolerance: Option<u8>,
+    fps: Option<u32>,
+    #[serde(rename = "loop")]
+    repeats: Option<u16>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    path: PathBuf,
+    versioned: bool,
+    format: &'static str,
+    width: u32,
+    height: u32,
+    frames: usize,
+    source_frames: usize,
+    interpolated_frames: usize,
+    duration_ms: u32,
+    fps: f64,
+    bytes: usize,
+    warnings: Vec<&'static str>,
+}
+
+fn check_canvas((w, h): (u32, u32), count: usize) -> Result<()> {
+    ensure!(
+        (1..=MAX_EDGE).contains(&w) && (1..=MAX_EDGE).contains(&h),
+        "animation edges must be 1..2048 pixels"
+    );
+    ensure!(
+        (2..=MAX_FRAMES).contains(&count),
+        "expected 2..240 animation frames"
+    );
+    ensure!(
+        u64::from(w * h) * count as u64 <= MAX_PIXELS,
+        "animation exceeds {MAX_PIXELS} canvas pixels"
+    );
+    Ok(())
+}
+
+fn order(spec: Option<&str>, count: usize) -> Result<Vec<usize>> {
+    let Some(spec) = spec else {
+        return Ok((0..count).collect());
+    };
+    ensure!(spec.len() <= 4096, "frame order too long");
+    let mut sequence = Vec::new();
+    for part in spec.split(',') {
+        let (start, end) = part.split_once('-').unwrap_or((part, part));
+        ensure!(
+            [start, end]
+                .iter()
+                .all(|s| s.trim().len() <= 3 && s.trim().bytes().all(|b| b.is_ascii_digit())),
+            "expected a frame number or range"
+        );
+        let first = start.trim().parse::<usize>()?;
+        let last = end.trim().parse::<usize>()?;
+        ensure!(
+            first > 0 && first <= last && last <= count,
+            "invalid frame range, expected ascending indices 1..{count}"
+        );
+        ensure!(
+            sequence.len() + last - first < MAX_FRAMES,
+            "frame sequence exceeds {MAX_FRAMES}"
+        );
+        sequence.extend(first - 1..last);
+    }
+    Ok(sequence)
+}
+
+// Round absolute timestamps before subtracting adjacent entries. This keeps
+// the error per loop below one tick even at rates such as 30 or 60 fps.
+fn delays(count: usize, fps: Option<u32>, ms: Option<&str>, tick: u32) -> Result<Vec<u32>> {
+    let (intervals, divisor) = if let Some(rate) = fps {
+        ensure!(
+            ms.is_none() && (1..=60).contains(&rate),
+            "choose fps 1..60 or frame_ms"
+        );
+        (vec![1000; count], rate)
+    } else {
+        ensure!(ms.is_none_or(|s| s.len() <= 4096), "frame_ms list too long");
+        let mut intervals = ms
+            .unwrap_or("100")
+            .split(',')
+            .map(|part| {
+                ensure!(
+                    part.trim().len() <= 5 && part.trim().bytes().all(|b| b.is_ascii_digit()),
+                    "expected a frame delay"
+                );
+                let value = part.trim().parse::<u32>()?;
+                ensure!((10..=MAX_MS).contains(&value), "frame_ms must be 10..60000");
+                Ok(value)
+            })
+            .take(count + 1)
+            .collect::<Result<Vec<_>>>()?;
+        if intervals.len() == 1 {
+            intervals.resize(count, intervals[0]);
+        }
+        ensure!(
+            intervals.len() == count,
+            "provide one duration or one per selected frame"
+        );
+        ensure!(
+            intervals.iter().sum::<u32>() * 60 >= count as u32 * 1000,
+            "local timing exceeds 60 fps"
+        );
+        (intervals, 1)
+    };
+    let mut elapsed = 0;
+    let mut prev = 0;
+    intervals
+        .into_iter()
+        .map(|ms| {
+            elapsed += ms;
+            ensure!(elapsed <= MAX_MS * divisor, "animation exceeds 60 seconds");
+            let unit = divisor * tick;
+            let next = ((elapsed + unit / 2) / unit) * tick;
+            let delay = next - prev;
+            prev = next;
+            Ok(delay)
+        })
+        .collect()
+}
+
+fn finish(
+    out: &Path,
+    format: &'static str,
+    (width, height): (u32, u32),
+    times: &[u32],
+    data: &[u8],
+) -> Result<Report> {
+    let mut warnings = Vec::new();
+    if times.iter().any(|&t| t <= 10) {
+        warnings.push(if format == "gif" {
+            "Some players stretch 10ms GIF frames to 100ms. For 60 fps use animated WebP."
+        } else {
+            "Some players extend WebP delays of 10ms or less."
+        });
+    }
+    let duration_ms = times.iter().sum::<u32>();
+    let frames = times.len();
+    let path = output::publish(out, data, 999)?;
+    Ok(Report {
+        versioned: path != out,
+        path,
+        format,
+        width,
+        height,
+        frames,
+        source_frames: frames,
+        interpolated_frames: 0,
+        duration_ms,
+        fps: frames as f64 * 1000.0 / f64::from(duration_ms),
+        bytes: data.len(),
+        warnings,
+    })
+}
+
+fn format(path: &Path) -> Result<&'static str> {
+    match path
+        .extension()
+        .and_then(|v| v.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("gif") => Ok("gif"),
+        Some("webp") => Ok("webp"),
+        _ => bail!("animation output requires .gif or .webp"),
+    }
+}
+
+pub fn animate() -> Result<Report> {
+    let json = input::read_bounded(io::stdin().lock(), 1024 * 1024)?;
+    let req: Request = serde_json::from_slice(&json).context("invalid animation request")?;
+    ensure!(req.out.is_absolute(), "expected an absolute output path");
+    let format = format(&req.out)?;
+    let repeats = req.repeats.unwrap_or(0);
+    ensure!(repeats < u16::MAX, "loop must be 0..65534");
+    let mut source = frames::Source::open(&req)?;
+    let sequence = order(req.frames.as_deref(), source.count())?;
+    let size = source.size();
+    check_canvas(size, sequence.len())?;
+    let tick = if format == "gif" { 10 } else { 1 };
+    let times = delays(sequence.len(), req.fps, req.frame_ms.as_deref(), tick)?;
+    let frames = sequence.into_iter().map(|idx| source.render(idx));
+    let bytes = if format == "gif" {
+        let data = gif_codec::encode(size, frames, &times, repeats)?;
+        let (decoded, delays) = gif_codec::validate(&data, false)?;
+        ensure!(
+            decoded == size && times == delays,
+            "GIF encode verification failed"
+        );
+        data
+    } else {
+        webp::encode(size, frames, &times, repeats)?
+    };
+    finish(&req.out, format, size, &times, &bytes)
+}
+
+pub fn save_gif(out: &Path) -> Result<Report> {
+    ensure!(format(out)? == "gif", "save-gif requires .gif");
+    let out = std::path::absolute(out)?;
+    ensure!(out.to_str().is_some(), "path must be Unicode");
+    let bytes = input::read(Path::new("-"))?;
+    let (size, times) = gif_codec::validate(&bytes, true).context("invalid animated GIF")?;
+    finish(&out, "gif", size, &times, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rates_are_quantized_without_long_term_drift() {
+        for (fps, tick, expected) in [
+            (30, 10, [30, 40, 30]),
+            (60, 10, [20, 10, 20]),
+            (60, 1, [17, 16, 17]),
+        ] {
+            let times = delays(60, Some(fps), None, tick).unwrap();
+            assert_eq!(times, expected.repeat(20));
+            assert_eq!(times.iter().sum::<u32>(), 60000 / fps);
+        }
+        assert_eq!(delays(3, None, Some("33,33,34"), 10).unwrap(), [30, 40, 30]);
+        assert!(delays(60, Some(61), None, 1).is_err());
+        assert!(delays(2, None, Some("10"), 10).is_err());
+        assert!(delays(60, Some(30), Some("20"), 10).is_err());
+        assert!(delays(2, None, Some("10,60000"), 10).is_err());
+    }
+
+    #[test]
+    fn range_expansion_is_checked_before_allocation() {
+        assert_eq!(order(Some("1-3,2,1"), 3).unwrap(), [0, 1, 2, 1, 0]);
+        for bad in ["1-3,", "0,2", "4-2", "1-99999999", "1-240,1"] {
+            assert!(order(Some(bad), 240).is_err());
+        }
+        assert!(check_canvas((2048, 2048), 33).is_err());
+        assert!(check_canvas((1920, 1080), 60).is_ok());
+    }
+}

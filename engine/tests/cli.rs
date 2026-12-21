@@ -487,3 +487,6 @@ fn batch_failure_does_not_replace_existing_outputs() {
     assert_eq!(fs::read(file).unwrap(), source);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+#[path = "cases/animation.rs"]
+mod animation;

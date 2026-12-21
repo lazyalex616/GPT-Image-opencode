@@ -1,55 +1,88 @@
 # GPT-Image-opencode
 
-Generate and edit images with an existing ChatGPT connection in OpenCode. The Rust engine validates every generated PNG, preserves earlier versions and handles local exports. A vision-capable OpenCode 2 agent can review a small preview before handing over the file.
+用 OpenCode 已有的 ChatGPT 登录画图、基于参考图编辑、批量生成和制作动图。Rust 负责图片校验和本地导出。可选的 Python 扩展可以为已有动画补帧。
 
-[Releases](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [CLI](engine/README.md) · [Batch research](docs/batch-roadmap.md) · [Contributing](CONTRIBUTING.md)
+[下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
 
 ## 安装
 
-1. 从 GitHub Releases 下载适合本机的压缩包，核对 SHA256SUMS 后解压到固定目录。Windows 选 win32-x64，Linux 选 linux-x64 或 linux-arm64，macOS 选 darwin-arm64 或 darwin-x64。
-2. 在 OpenCode 2 的 `opencode.jsonc` 中，把原来的 `opencode-gpt-imagegen@latest` 替换为下方的本地插件目录，保留其他配置。示例路径相对于配置文件。请保留 `dist/index.js` 和同目录的 `gpt-image` 或 `gpt-image.exe`。
-3. 使用现有 OpenAI 连接，选择支持图像接口的 Codex browser 或 device code 登录方式。重新加载后用 `opencode plugin list` 确认 `gpt-image-opencode` 已启用。不要让两个插件同时注册 `gpt_imagegen`。
+1. 从 Releases 选择 win32-x64、linux-x64、linux-arm64、darwin-x64 或 darwin-arm64，核对 SHA256SUMS 后解压到固定目录。
+2. 在 OpenCode 2 的 `opencode.jsonc` 中替换原来的 `opencode-gpt-imagegen@latest`，保留其余配置。若另装了注册 `gpt_imagegen_gif` 的本地插件，停用旧注册，避免同名冲突。示例路径相对于配置文件，升级时改用新版的 dist 目录。
+3. 使用支持图片接口的 OpenAI 连接。Codex browser 或 device code 登录可用，单纯的 token sharing 不满足这个插件的图片授权要求。重新加载后用 `opencode plugin list` 检查 `gpt-image-opencode`。
+4. 原生 GIF、拼图切帧和静图转换无需 Python。若要补帧，在独立环境安装 [光流依赖](python/README.md)，再在 options 中指定解释器绝对路径 `pythonPath`。配置文件只写路径，不写凭据。
 
 ```json
 {
-  "plugins": [{ "package": "./installed/gpt-image-opencode/dist", "options": { "concurrency": 3, "maxRedraws": 0 } }]
+  "plugins": [
+    {
+      "package": "./installed/gpt-image-opencode/dist",
+      "options": { "concurrency": 3, "maxRedraws": 0, "timeoutMs": 300000 }
+    }
+  ]
 }
 ```
 
-## 可以这样说
+## 四个工具
 
-- 画一把青绿色茶壶贴纸，橙色壶嘴，透明底，正中写 TEA。画完检查实际文字、壶嘴方向和边缘。
-- 参考刚才那张图，把字改成「茶」，保留形状和颜色。对比原图和成品缩略图，指出偏差，保留两个版本。
-- 把这两张图本地导成 320×180 的透明 WebP，完整保留主体，每张不超过 80 KB。
+| 想做的事             | 工具                | 示例                                                                     |
+| -------------------- | ------------------- | ------------------------------------------------------------------------ |
+| 画图、修图、看图核对 | `gpt_imagegen`      | 画一只折纸鹤，透明底，交付 1920×1080 PNG，检查有没有真正透明的像素。     |
+| 本地转换             | `gpt_image_convert` | 把这两张图导成 320×180 透明 WebP，保留完整主体，每张最多 80 KB。         |
+| 批量生图与修订       | `gpt_image_batch`   | 做一套节气图。先试画第一张，再并发画其余的。只改春分的颜色，保留第一版。 |
+| 原生 GIF 与本地动图  | `gpt_imagegen_gif`  | 让纸船循环起伏。保留原生 GIF，再用光流补到每秒 60 帧，导出动态 WebP。    |
 
-生成和重画会使用所选服务的额度。转换、压缩和校验在本机完成。开启缩略图后，图片会进入当前对话模型的上下文，模型可能与画图账号属于不同服务。处理私密图片时可将 `preview` 设为 `false`。文字、构图和人物细节由支持视觉的 Agent 核对。小字应查看原图，必要时只在授权次数内修正。
+## 格式、分辨率和透明度
 
-## Tools
+```json
+{
+  "prompt": "One emerald origami crane with gold accents, isolated on a clear background",
+  "out": "crane.png",
+  "size": "1672x941",
+  "output_format": "png",
+  "resolution": "1920x1080",
+  "alpha": true,
+  "fit": "contain"
+}
+```
 
-| Tool                | Contract                                                                                                                                                                                                                                                                                                 |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gpt_imagegen`      | Required `prompt`, `out` ending in .png, and `size`. Optional `images` (up to five), `background` opaque or transparent, `review`, `checkText`, and `redraws`. The result includes the actual output path, dimensions, transparency, per-attempt findings and reported quality and usage when available. |
-| `gpt_image_convert` | Local conversion of 1–16 `inputs` into `outDir` as `png`, `jpeg` or `webp`. Use `size` or `preset`, `fit` (cover, contain or stretch), `background`, `quality` and `maxBytes`. Files are individually versioned. Check the list of failures on partial success.                                          |
+`size` 为构图提示，可选 1254x1254、1536x1024、1024x1536、1448x1086、1086x1448、1672x941、941x1672。用 `resolution` 指定准确交付尺寸。服务端决定原图尺寸和质量。转换时保留原始 PNG，单独回报实际交付路径。4K 导出可在本地完成，不能据此声称原生 4K。
 
-The original seven size hints are 1254x1254, 1536x1024, 1024x1536, 1448x1086, 1086x1448, 1672x941 and 941x1672. The subscription backend chooses its output. Only the aspect and size request in the prompt guide it. A 4K preset produces a local resize. It makes no claim of native 4K generation.
+- `output_format` 选 png、jpeg 或 webp，扩展名须匹配。默认 PNG。可加 `maxBytes` 和 `export_quality`，后者控制本地 JPEG、WebP 的质量或 PNG 的无损压缩力度。
+- `fit` 可选 contain 补边、cover 居中裁切、stretch 拉伸。透明图用 `alpha: true` 或 `background: "transparent"`。工具分别检查通道与透明像素，只有补边透明时也会告警。JPEG 无透明通道。
+- `images` 最多五张静图，每张上限 12 MiB，总量上限 24 MiB。支持 PNG、JPEG、WebP。
+- `model` 可提交 gpt-image-2、gpt-image-2.6、gpt-image-2.6-sunburst 或 gpt-image-2.6-flare。订阅接口可能回报 gpt-image-2-codex。应区分请求值和回报值，不能由成功状态推断模型版本。
+- OpenCode 2 视觉模型可接收最长边 256 像素的缩略图。明确允许时用 `review: true` 同时对比前两张参考图。用 `checkText` 给出要核对的文字。小字应查看原件。视觉判断由 Agent 完成。V1 和已知纯文本模型仅接收文字。设 `preview: false` 可禁止缩略图进入当前对话模型。
+- `gpt_image_convert` 需要 `inputs`、`outDir`、`format`，每次最多 16 张。支持 `size` 或 `preset`、`quality`、`fit`、`background` 和 `maxBytes`。重编码时清除源文件元数据。
 
-Static PNG, JPEG and WebP references are fully decoded before upload. The plugin permits 12 MiB per input and 24 MiB total for a generation. Native limits include 16,777,216 pixels per file. A request with references uses the edits route. During conversion the re-encoded image omits source metadata. An original generated image retains its exact bytes.
+## 原生 GIF 和高帧率
 
-## Review and reliability
+```json
+{
+  "prompt": "Loop a small paper boat rocking on calm water. Stationary camera.",
+  "out": "boat.gif",
+  "frame_count": 10,
+  "frame_duration_ms": 100
+}
+```
 
-- On OpenCode 2 the agent gets a thumbnail up to 256 px for known vision models. Set `preview: true` for unknown vision capabilities or `false` to disable. Known text-only models and the V1 adapter get text only. Explicit `review: true` adds at most the first two reference thumbnails for comparison. `checkText` gives the agent exact strings for visual review. The engine has no OCR model.
-- The engine checks completeness, decoded size and actual transparent pixels. A mismatch beyond one pixel or unexpected transparency can trigger bounded redraws. Both plugin option `maxRedraws` and request `redraws` must permit them. Each defaults to zero and the lower value wins, up to two. Each attempt gets its own file. Visual corrections are directed by the agent and count toward the user's overall budget.
-- One plugin instance runs up to `concurrency` tasks (1–8, default 3) with 96 waiting slots. Waiting calls are cancellable. The HTTP timeout `timeoutMs` defaults to 180000 per attempt. No automatic replay of an unknown outcome, a transport failure, a malformed image, or a rate limit. Check for saved files before resubmitting.
-- Independent writers use collision-safe names from the requested name through `-v999`. No silent file replacement. Keep trusted local directories for source and output. The host controls external directory access.
-- The optional `baseURL` proxy must implement the Codex image routes and is sent the prompt and reference data without ChatGPT credentials. No automatic fallback. Install only trusted builds. Engine overrides via `enginePath` or `GPT_IMAGE_BIN` must be absolute. Disable local tool registration with `convert: false`.
+有 `prompt` 时请求服务端原生 GIF，可用 `images` 指定静态参考图。2–16 帧，每帧 20–2000 毫秒，默认 9 帧和 200 毫秒。原始字节经完整解码校验后保存。原生能力取决于账号和入口。遇到拒绝不会自动改走其他渠道。参见 [OpenAI 图片文档](https://developers.openai.com/api/docs/guides/image-generation#generate-animated-gif-output)。
 
-## Milestones
+对刚才的 GIF 进行第二次本地处理，10 个原始画面加 50 个光流估算画面，共 1 秒。
 
-| Version      | Delivery                                                                                                           |
-| ------------ | ------------------------------------------------------------------------------------------------------------------ |
-| 0.1          | OpenCode V1/V2 adapter, Rust validation and atomic publication, cancellation, bounded transport and error handling |
-| 0.2          | Local image CLI, batch conversion, compression, metadata removal on export, presets and thumbnails                 |
-| 0.3          | Vision review, reference comparison, text checklist, bounded technical redraws, platform archives                  |
-| 0.4 research | Offline scheduler, revision and recovery design. The release has no live manifest-driven generation tool.          |
+```json
+{ "sourceGif": "boat.gif", "out": "smooth.webp", "interpolate": 6, "fps": 60, "width": 512 }
+```
 
-This independent MIT fork builds on [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). Its npm package and version series are separate from this distribution. See [NOTICE.md](NOTICE.md).
+- `sheet` 加 `cols`、`rows` 处理网格图，也可传 `inputs` 静图序列。兼容 `frame_ms`、`frames`、`width`、`inset`、`key` 和 `tolerance`。默认使用 Rust，`engine: "python"` 可切换兼容实现。
+- `sourceGif` 或 `interpolate` 需要 Python。光流补帧倍率 2–8，最多 240 帧。补帧可能在遮挡处产生重影，请检查边缘和首尾衔接。
+- 本地 `fps` 支持 1–60。60 fps 的 WebP 使用 17/16/17 毫秒帧间隔。GIF 只能用百分之一秒计时，名义 60 fps 采用 20/10/20 毫秒。部分播放器会延长 10 毫秒帧。建议流畅播放用 WebP，兼容 GIF 选 50 fps 或更低。工具回报编码时序，无法保证屏幕实播帧率。
+
+## 并发、隐私与恢复
+
+批量清单可容纳 1–100 项。默认并发 3，配置上限可设为 1–8。首次请求先试一张。用 `maxCalls: 0` 预检，用 `history` 查询，`restore` 导出历史版本。历史依赖保留的文件。已知生成结果可用 `reconcile` 核对。详见 [批量示例](docs/batch-roadmap.md)。
+
+生成、编辑和重画会消耗当前通道额度。单图的 `redraws` 和配置的 `maxRedraws` 默认都是零，取较小值，最多两次。超时、连接中断、损坏响应、限流时不自动重发。并发同名保存按 -v2 至 -v999 分版。外部目录访问遵守宿主权限。
+
+可选 `baseURL` 代理必须实现兼容的图片路由。它会收到提示词和参考图，插件不会向其发送 ChatGPT 登录凭据。只安装可信发布包。使用 `enginePath` 或 `GPT_IMAGE_BIN` 可指定绝对路径。配置 `convert: false` 可停用单独的转换工具。
+
+Independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). See [NOTICE.md](NOTICE.md).

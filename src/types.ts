@@ -1,10 +1,16 @@
 // Credentials are resolved by the host adapter and consumed only by the direct endpoint.
 export type OpenAIAuth = { type: "oauth"; access: string; accountId?: string }
 export type LoadOpenAIAuth = () => Promise<OpenAIAuth | undefined>
-export type ImageGenerationDetails = { quality?: string; outputTokens?: number }
+export type ImageGenerationDetails = {
+  quality?: string
+  outputTokens?: number
+  requestedModel?: string
+  reportedModel?: string
+}
 
 export type HostAccess = {
   vision?: boolean
+  verifyInput?: (file: string, bytes: Buffer) => void
   external?: (directory: string) => Promise<void>
 }
 
@@ -28,5 +34,6 @@ export type ImagegenResult = {
   versioned: boolean
   message: string
   attempts: Attempt[]
+  exported?: Asset
   previews: Attachment[]
 }

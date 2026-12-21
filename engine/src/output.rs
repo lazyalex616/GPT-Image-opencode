@@ -56,7 +56,7 @@ impl Report {
     }
 }
 
-fn publish(path: &Path, data: &[u8], max_version: u16) -> Result<PathBuf> {
+pub(crate) fn publish(path: &Path, data: &[u8], max_version: u16) -> Result<PathBuf> {
     let parent = path
         .parent()
         .context("output must have a parent directory")?;

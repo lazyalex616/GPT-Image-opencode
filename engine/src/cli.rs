@@ -17,6 +17,13 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Assemble a GIF or animated WebP from a JSON request on stdin.
+    Animate,
+    /// Validate an animated GIF from stdin and publish the original bytes.
+    SaveGif {
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Validate a complete PNG from stdin and save its original bytes.
     Save {
         #[arg(long)]

@@ -1,6 +1,6 @@
 # GPT-Image-opencode local engine
 
-`gpt-image` handles local validation, previews and conversion. It has no account,
+`gpt-image` handles local validation, previews, conversion and animation. It has no account,
 model or network interface. The OpenCode adapter deals with user permissions,
 generation and the provider connection.
 
@@ -21,7 +21,7 @@ The repository's `npm run build` also places it next to the packaged plugin.
 The examples below assume the executable is on your PATH. Each invocation is a
 short-lived local process. Relative paths resolve against its working directory.
 
-## Commands
+## Static image commands
 
 ```sh
 gpt-image --version
@@ -76,7 +76,73 @@ The presets are local transforms. A 4K export does not imply 4K source detail.
 WebP's default lossless encoder may discard hidden RGB in fully transparent
 pixels. Use `save` to preserve exact source PNG bytes.
 
-## Reports and limits
+## Animation commands
+
+`gpt-image animate` reads a single UTF-8 JSON object from stdin. All input
+and output paths in this object must be absolute. Use a sheet or a list of
+static images. The suffix of `out` selects GIF or animated WebP. For example,
+in PowerShell 7, with a sheet of 60 different frames in the current directory,
+
+```powershell
+@{
+    sheet = (Resolve-Path -LiteralPath ./sheet.png).Path
+    cols = 10
+    rows = 6
+    fps = 60
+    out = Join-Path $PWD 'motion.webp'
+} | ConvertTo-Json -Compress | gpt-image animate
+```
+
+- `sheet` requires `cols` and `rows`, each from 1 to 12. The engine reads cells
+  left to right, then top to bottom. Grid boundaries round to the nearest
+  pixel. For uneven grids the common dimensions use the smaller cell size.
+- `inputs` accepts 2–240 static file paths with matching oriented dimensions.
+  Omit `cols` and `rows` in this mode.
+- `frames` selects one-based positions and inclusive ranges. For example,
+  `"1-4,3,2"` plays six frames. Repetition is allowed. Without this field the
+  engine plays every input in order. It does no motion estimation.
+- `inset` trims 0–40 pixels from each side before resizing. `width` optionally
+  scales frames to 16–2048 pixels wide with proportional height.
+- `key` accepts `"#RRGGBB"`. The engine makes pixels transparent when the sum
+  of the three absolute channel differences is at most `tolerance` (0–255,
+  default 60). The key is applied before resizing. GIF uses binary alpha
+  with a threshold of 128 and up to 256 palette entries per frame.
+  Animated WebP retains partial alpha and encodes full lossless frames,
+  including repeated frames.
+- `loop` defaults to 0 for infinite playback. A positive value up to 65534
+  sets the number of repeats after the first play.
+- Set either integer `fps` (1–60) or `frame_ms`, a string containing one
+  delay or a comma-separated delay for each selected frame. The allowed
+  values are 10–60000 ms. The default is `"100"`.
+
+The engine rounds cumulative timestamps to the closest available time unit.
+A 60-frame sequence at 30 fps lasts two seconds. At 60 fps it lasts one
+second in the encoded file. WebP can represent the latter with a repeating
+17/16/17 ms sequence. GIF uses 10 ms units, so the same request produces
+20/10/20 ms. Many viewers expand 10 ms to 100 ms. Prefer WebP for 60 fps.
+The report includes a warning for short delays. These rates describe the
+encoded timeline. Screen refresh, decoding and viewer behavior affect playback.
+
+`gpt-image save-gif --out result.gif` reads up to 32 MiB of **raw GIF bytes**
+from stdin. This is the provider-response path. It decodes every frame and
+checks canvas bounds, palettes, LZW data, positive delays, the trailer and
+visible changes on the composited canvas. It rejects static responses,
+including multiple frames that render identically. Valid bytes are published
+unchanged. This command does not contact a provider.
+
+Both commands use the same collision-safe publication as static output. Each
+returns `path`, `versioned`, `format`, `width`, `height`, `frames`, `durationMs`
+(one loop), `fps` (encoded average), `bytes` and `warnings`. In the Rust path
+`sourceFrames` counts the selected frames and `interpolatedFrames` is zero.
+
+Animation requests are limited to 1 MiB of JSON, 32 MiB per still and
+256 MiB of total listed and read input bytes. Reusing an input can count
+toward the read limit again. A loop must contain 2–240 frames within
+60 seconds. Each edge is limited to 2048 pixels and the full canvas area
+multiplied by the frame count must fit in 134,217,728 pixels. The local
+encoded result is limited to 64 MiB. Encoders process frames sequentially.
+
+## Static image reports and file publication
 
 Each success writes a JSON line to stdout. Diagnostics go to stderr. A
 nonzero exit means the caller should inspect any reported paths before retrying.
@@ -102,7 +168,7 @@ commands. A positive value up to 1024 includes a base64 PNG in `preview`
 without a data URL prefix. The thumbnail fits inside N×N without upscaling.
 Zero (the default) omits the field.
 
-Only static PNG, JPEG and WebP are accepted. Input is limited to 32 MiB per
+Static image input accepts PNG, JPEG and WebP. Input is limited to 32 MiB per
 image, 16,383 pixels per edge and 16,777,216 pixels total. The same edge and
 pixel limits apply to outputs, which may reach 64 MiB. A file over 32 MiB
 cannot be fed back as input. The PNG decode buffer and intermediate resize

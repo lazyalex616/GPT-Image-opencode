@@ -11,3 +11,10 @@ artifacts/
 *.zip
 *.gif
 *.mp4
+__pycache__/
+*.pyc
+*.webp
+*.jpeg
+*.jpg
+*.sqlite*
+.venv/

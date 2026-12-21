@@ -32,6 +32,21 @@ export async function saveGeneratedImage(
   settings: EngineOptions & { preview?: boolean } = {},
 ) {
   const target = resolve(ctxDir, out)
+  const bytes = decodePayload(base64, "PNG")
+  const image = await writeImage(
+    settings,
+    ["save", "--out", target, "--preview", settings.preview ? String(PREVIEW_EDGE) : "0"],
+    bytes,
+  )
+  return {
+    savedPath: image.path,
+    versioned: image.versioned,
+    image,
+    message: buildSavedMessage(image.path, target, image, details),
+  }
+}
+
+export function decodePayload(base64: string, format: string) {
   if (
     !base64.length ||
     base64.length > 44_739_244 ||
@@ -40,17 +55,7 @@ export async function saveGeneratedImage(
     base64.slice(0, -2).includes("=") ||
     (base64.at(-2) === "=" && base64.at(-1) !== "=")
   ) {
-    throw new Error("Invalid or oversized base64 PNG")
+    throw new Error(`Invalid or oversized base64 ${format}`)
   }
-  const image = await writeImage(
-    settings,
-    ["save", "--out", target, "--preview", settings.preview ? String(PREVIEW_EDGE) : "0"],
-    Buffer.from(base64, "base64"),
-  )
-  return {
-    savedPath: image.path,
-    versioned: image.versioned,
-    image,
-    message: buildSavedMessage(image.path, target, image, details),
-  }
+  return Buffer.from(base64, "base64")
 }

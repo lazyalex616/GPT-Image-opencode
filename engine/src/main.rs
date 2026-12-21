@@ -1,3 +1,4 @@
+mod animation;
 mod cli;
 mod encode;
 mod input;
@@ -25,7 +26,7 @@ fn convert(source: &Path, out: &Path, format: Format, options: &Options) -> Resu
     Report::new(out, &bytes, saved, options.preview.preview)?.save(&bytes)
 }
 
-fn emit(report: Report) -> Result<()> {
+fn emit(report: impl serde::Serialize) -> Result<()> {
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &report)?;
     writeln!(stdout)?;
@@ -34,6 +35,8 @@ fn emit(report: Report) -> Result<()> {
 
 fn run(command: Command) -> Result<()> {
     match command {
+        Command::Animate => emit(animation::animate()?),
+        Command::SaveGif { out } => emit(animation::save_gif(&out)?),
         Command::Inspect { input, preview } => {
             let bytes = input::read(&input)?;
             let frame = input::decode(&bytes)?;

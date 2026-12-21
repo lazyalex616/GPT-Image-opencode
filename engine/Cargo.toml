@@ -1,6 +1,6 @@
 [package]
 name = "gpt-image"
-version = "0.3.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Local image validation, previews and conversion for GPT-Image-opencode"
@@ -12,6 +12,8 @@ anyhow = "1.0"
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 fast_image_resize = { version = "6.2.0", features = ["only_u8x4"] }
+gif = "0.14"
+image-webp = "0.2.5"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 libwebp-sys = "0.14.5"
 png = "0.18.1"

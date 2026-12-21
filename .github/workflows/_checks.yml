@@ -40,6 +40,13 @@ jobs:
             ~/.cargo/registry
             engine/target
           key: engine-${{ matrix.platform }}-${{ hashFiles('engine/Cargo.lock') }}-v1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - run: "python -m pip install --only-binary=:all: -r python/requirements.txt"
+      - if: matrix.platform == 'linux-x64' || matrix.platform == 'win32-x64'
+        run: "python -m pip install --only-binary=:all: -r python/requirements-flow.txt"
+      - run: python -I -B python/test_sprite_gif.py -v
       - run: npm ci --no-audit
       - if: matrix.platform == 'linux-x64'
         run: npm audit --omit=dev
@@ -50,14 +57,20 @@ jobs:
       - run: cargo test --locked --manifest-path engine/Cargo.toml
       - run: npm run build
       - run: npm test
-      - run: npm run test:package
+      - name: Verify released tools with the packaged engine
+        shell: bash
+        run: |
+          if [[ "${{ matrix.platform }}" == "linux-x64" || "${{ matrix.platform }}" == "win32-x64" ]]; then
+            export GPT_IMAGE_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)' | tr -d '\r')"
+          fi
+          npm run test:package
       - shell: bash
         run: |
           set -euo pipefail
           test "$(node -p 'process.platform+"-"+process.arch')" = "${{ matrix.platform }}"
           mkdir -p artifacts
           archive="gpt-image-opencode-$(node -p 'require("./package.json").version')-${{ matrix.platform }}.tar.gz"
-          tar -czf "artifacts/$archive" dist package.json README.md LICENSE NOTICE.md engine/README.md docs/batch-roadmap.md CONTRIBUTING.md
+          tar -czf "artifacts/$archive" dist package.json README.md LICENSE NOTICE.md engine/README.md docs/batch-roadmap.md CONTRIBUTING.md python/README.md python/requirements.txt python/requirements-flow.txt python/test_sprite_gif.py python/sprite_gif.py
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: gpt-image-opencode-${{ matrix.platform }}

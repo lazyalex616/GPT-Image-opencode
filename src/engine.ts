@@ -23,8 +23,8 @@ const engineOutput = z.object({
 
 export type EngineOptions = { enginePath?: string; signal?: AbortSignal }
 
-function invoke(settings: EngineOptions, args: string[], input?: Buffer): Promise<string> {
-  const binary = settings.enginePath ?? process.env.GPT_IMAGE_BIN ?? DEFAULT_ENGINE
+export function invoke(settings: EngineOptions, args: string[], input?: Buffer, python?: string): Promise<string> {
+  const binary = python ?? settings.enginePath ?? process.env.GPT_IMAGE_BIN ?? DEFAULT_ENGINE
   if (!path.isAbsolute(binary)) throw new Error("GPT-Image requires an absolute engine path")
   const { signal } = settings
   signal?.throwIfAborted()
@@ -44,7 +44,7 @@ function invoke(settings: EngineOptions, args: string[], input?: Buffer): Promis
         signal,
         env,
         cwd: path.dirname(binary),
-        timeout: 60_000,
+        timeout: python || args[0] === "animate" ? 180_000 : 60_000,
         maxBuffer: 512 * 1024,
         encoding: "utf8",
       },
@@ -56,6 +56,12 @@ function invoke(settings: EngineOptions, args: string[], input?: Buffer): Promis
         }
         if (error.killed)
           return reject(new Error("GPT-Image exceeded its time or output limit. Check the output before retrying."))
+        if (python)
+          return reject(
+            new Error(
+              "Local Python animation failed. Check the interpreter, Pillow and optional flow dependencies, input frames, dimensions and timing. No remote fallback.",
+            ),
+          )
         // Neither stderr nor error.message is safe to echo to the model.
         const hint =
           args[0] === "inspect"

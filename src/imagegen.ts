@@ -1,8 +1,9 @@
+import path from "node:path"
 import { z } from "zod"
 import { requestCodexImage } from "./codex"
-import { checkEngine } from "./engine"
+import { checkEngine, PREVIEW_EDGE, writeImage } from "./engine"
 import { readReferenceImages } from "./input-image"
-import { filePath, parseOptions, wantsPreview } from "./options"
+import { filePath, modelHint, parseOptions, wantsPreview } from "./options"
 import { saveGeneratedImage } from "./output-image"
 import { recheckFile, resolveFile } from "./paths"
 import { ImageQueue } from "./queue"
@@ -11,6 +12,39 @@ import type { Asset, Attachment, Attempt, HostAccess, ImagegenResult, LoadOpenAI
 
 // https://developers.openai.com/api/docs/guides/image-generation
 const argsShape = {
+  model: modelHint,
+  output_format: z
+    .enum(["png", "jpeg", "webp"])
+    .nullish()
+    .describe(
+      "Delivery format. Defaults to PNG. Set this explicitly for .jpg/.jpeg and .webp. Source PNG is preserved on conversion.",
+    ),
+  resolution: z
+    .string()
+    .regex(/^[1-9]\d{0,4}x[1-9]\d{0,4}$/)
+    .refine((v) => {
+      const [w, h] = v.split("x").map(Number)
+      return w <= 16383 && h <= 16383 && w * h <= 16777216
+    })
+    .nullish()
+    .describe("Exact local output in pixels, e.g. 1920x1080. Use size for the nearest generation aspect ratio."),
+  alpha: z
+    .boolean()
+    .nullish()
+    .describe(
+      "true requests a genuinely transparent PNG or WebP. Equivalent to background transparent. Verify both alpha and transparent pixels.",
+    ),
+  fit: z
+    .enum(["cover", "contain", "stretch"])
+    .nullish()
+    .describe("Resize by crop, padding or distortion. Default contain."),
+  export_quality: z
+    .int()
+    .min(1)
+    .max(100)
+    .nullish()
+    .describe("Local JPEG/WebP quality or PNG compression effort. Does not control the remote model."),
+  maxBytes: z.int().min(1).max(67108864).nullish(),
   prompt: z
     .string()
     .min(1)
@@ -18,8 +52,10 @@ const argsShape = {
     .refine((s) => s.trim().length > 0, "Prompt cannot be blank")
     .describe("Description of the image to generate."),
   out: filePath
-    .regex(/\.png$/i, "Generated output must use a .png extension")
-    .describe("Output file path, relative to the project directory unless absolute. The plugin writes a PNG."),
+    .regex(/\.(png|jpe?g|webp)$/i, "Choose .png, .jpeg or .webp")
+    .describe(
+      "Output file path, relative to the project directory unless absolute. Match the extension to output_format.",
+    ),
   size: z
     .enum(Object.keys(IMAGE_SIZES) as [ImageSize, ...ImageSize[]], {
       error: (issue) =>
@@ -124,9 +160,9 @@ export function createImagegenTool(
       "Use for AI-created bitmap visuals such as photos, illustrations, textures, sprites, and mockups.",
       "Do not use when the task is better handled by editing existing SVG/vector/code-native assets, extending an established icon or logo system, or building the visual directly in HTML/CSS/canvas.",
       "Reference images may be attached through `images`; label each image's role inline in `prompt`, for example: 'Image 1: reference image'.",
-      "For many distinct assets, invoke gpt_imagegen once per requested asset rather than relying on multi-image output; gpt_imagegen returns one image per call.",
-      `${authNote} Returns the absolute path of the saved PNG.`,
-      "Before generating, decide the size. If the user named a size that is not supported, or gave no size and the use does not clearly imply a shape, ask the user which size to use (with the question tool when available).",
+      "One image per call. For a series use gpt_image_batch when available. For an animated GIF use gpt_imagegen_gif. For transparent assets request background transparent. Avoid chroma keys except on sprite sheets.",
+      `${authNote} Returns the absolute path of the delivered image and any preserved source PNG.`,
+      "Before generating, decide the size. For a specific output resolution use the closest size hint and set resolution to the exact requested dimensions. Ask only if the shape cannot be inferred.",
       "In that question, offer every supported size as an option labeled like `1672x941 (16:9)`, put the one you recommend first with ` (Recommended)` appended to its label, and give each option a short description of what it suits.",
       "Do not add catch-all options such as 'Other' or 'Let me decide'.",
       "In the question text, say that other sizes cannot be generated directly and that the image can be resized or cropped to an exact size afterwards, with local conversion.",
@@ -143,7 +179,33 @@ export function createImagegenTool(
         const options = parseOptions(optionsInput)
         const preview = wantsPreview(options.preview, host)
         const engine = { enginePath: options.enginePath, signal, preview }
-        const out = await resolveFile(args.out, directory, "write", host)
+        const format = args.output_format ?? "png"
+        const suffix = path.extname(args.out).toLowerCase().slice(1)
+        if ((suffix === "jpg" ? "jpeg" : suffix) !== format)
+          throw new Error(
+            format === "png"
+              ? "Generated output must use a .png extension by default. Set output_format for another format."
+              : "File extension does not match output_format",
+          )
+        if (args.alpha != null && args.background != null && args.alpha !== (args.background === "transparent"))
+          throw new Error("alpha conflicts with background")
+        const background = args.background ?? (args.alpha ? "transparent" : "opaque")
+        if (
+          background === "opaque" &&
+          /(?:chroma[ -]?key|green screen|绿幕|绿底抠图|#00b140)/i.test(args.prompt) &&
+          !/(?:sprite ?sheet|animation grid|精灵图|分镜格)/i.test(args.prompt)
+        )
+          throw new Error(
+            "For cutouts choose background transparent instead of a chroma key. Identify sprite sheets explicitly.",
+          )
+        if (format === "jpeg" && background === "transparent")
+          throw new Error("JPEG cannot retain transparency. Choose PNG or WebP.")
+        if (args.fit && !args.resolution) throw new Error("fit requires resolution")
+        const exportNeeded = format !== "png" || !!args.resolution || !!args.export_quality || !!args.maxBytes
+        const target = await resolveFile(args.out, directory, "write", host)
+        const out = exportNeeded
+          ? await resolveFile(`${target.slice(0, -path.extname(target).length)}-source.png`, directory, "write", host)
+          : target
         await checkEngine(engine)
         const references: Attachment[] = []
         const images = await readReferenceImages(
@@ -153,7 +215,6 @@ export function createImagegenTool(
           host,
           preview && args.review ? references : undefined,
         )
-        const background = args.background ?? "opaque"
         const budget = Math.min(options.maxRedraws, args.redraws ?? 0)
         const attempts: Attempt[] = []
         const messages: string[] = []
@@ -165,7 +226,7 @@ export function createImagegenTool(
             const { base64, ...details } = await requestCodexImage(
               options,
               loadOpenAIAuth,
-              { prompt, size: args.size, background, images },
+              { prompt, size: args.size, background, images, model: args.model },
               signal,
             )
             await recheckFile(out, directory, "write")
@@ -173,6 +234,10 @@ export function createImagegenTool(
             const { preview: thumb, ...asset } = image
             const issues = checks(asset, args.size, background)
             attempts.push({ ...asset, ...details, issues })
+            if (details.reportedModel || args.model)
+              messages.push(
+                `Model requested: ${args.model ?? "gpt-image-2"}. Server label: ${details.reportedModel ?? "not reported"}. Do not infer a different model version.`,
+              )
             messages.push(
               `${message} Transparent pixels: ${image.transparent}. Size and transparency: ${issues.join(", ") || "pass"}.`,
             )
@@ -189,9 +254,67 @@ export function createImagegenTool(
           }
         }
         const last = attempts[attempts.length - 1]
+        let exported: Asset | undefined
+        if (exportNeeded) {
+          await recheckFile(last.path, directory, "read")
+          await recheckFile(target, directory, "write")
+          const flags = [
+            "convert",
+            "--input",
+            last.path,
+            "--out",
+            target,
+            "--format",
+            format,
+            "--preview",
+            String(preview ? PREVIEW_EDGE : 0),
+          ]
+          if (args.resolution) flags.push("--size", args.resolution, "--fit", args.fit ?? "contain")
+          if (args.export_quality) flags.push("--quality", String(args.export_quality))
+          if (args.maxBytes) flags.push("--max-bytes", String(args.maxBytes))
+          flags.push("--background", background === "opaque" ? "#ffffff" : "transparent")
+          let delivered: Awaited<ReturnType<typeof writeImage>>
+          try {
+            delivered = await writeImage(engine, flags)
+          } catch {
+            signal?.throwIfAborted()
+            throw new Error(
+              "Local export failed. Source retained at " +
+                last.path +
+                ". Check size, output bytes and folder. Use gpt_image_convert locally. Do not regenerate.",
+            )
+          }
+          const { preview: thumbnail, ...asset } = delivered
+          exported = asset
+          if (thumbnail) previews = [...references, { name: "export.png", base64: thumbnail }]
+          messages.push(
+            "Local export: " +
+              asset.path +
+              " (" +
+              asset.format +
+              ", " +
+              asset.width +
+              "x" +
+              asset.height +
+              ", " +
+              asset.bytes +
+              " bytes). Source retained. This is a local conversion.",
+          )
+        }
+        const final = exported ?? last
+        messages.push(`Delivery alpha channel: ${final.alpha}. Transparent pixels: ${final.transparent}.`)
+        if (background === "transparent" && (!last.transparent || !final.transparent))
+          messages.push("WARNING: transparency request not satisfied. Transparent padding alone is insufficient.")
         messages.push(`Redraw limit: ${budget}. Saved attempts: ${attempts.length}.`)
         messages.push(reviewNote(previews.length > 0, previews.length > 1, args.checkText))
-        return { savedPath: last.path, versioned: last.versioned, message: messages.join("\n"), attempts, previews }
+        return {
+          savedPath: final.path,
+          versioned: final.versioned,
+          message: messages.join("\n"),
+          attempts,
+          previews,
+          exported,
+        }
       })
     },
   }

@@ -16,7 +16,7 @@ fn within((w, h): (u32, u32), (target_w, target_h): (u32, u32)) -> (u32, u32) {
     }
 }
 
-fn resize(source: &RgbaImage, (w, h): (u32, u32), cover: bool) -> Result<RgbaImage> {
+pub(crate) fn resize(source: &RgbaImage, (w, h): (u32, u32), cover: bool) -> Result<RgbaImage> {
     // The U8x4 filter samples vertically first. Even two small images could
     // otherwise request a huge intermediate buffer when stretching panoramas.
     ensure!(

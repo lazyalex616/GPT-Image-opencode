@@ -2,6 +2,12 @@ import * as path from "node:path"
 import { z } from "zod"
 import type { HostAccess } from "./types"
 
+export const modelHint = z
+  .enum(["gpt-image-2", "gpt-image-2.6", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare"])
+  .nullish()
+  .describe(
+    "Optional request hint. The subscription route may choose another model. Always distinguish the requested and returned names.",
+  )
 export const filePath = z.string().min(1).max(4096)
 
 const optionsSchema = z.object({
@@ -13,6 +19,9 @@ const optionsSchema = z.object({
     }, "baseURL must not have a query or a fragment or embedded credentials")
     .optional(),
   enginePath: filePath.refine(path.isAbsolute, "enginePath must be absolute").optional(),
+  pythonPath: filePath.refine(path.isAbsolute, "pythonPath must be absolute").optional(),
+  batchStateDir: filePath.refine(path.isAbsolute).optional(),
+  concurrency: z.int().min(1).max(8).default(3),
   preview: z.boolean().optional(),
   maxRedraws: z.int().min(0).max(2).default(0),
   timeoutMs: z.int().min(1000).max(600000).default(180000),

@@ -1,6 +1,8 @@
 import type { Context, Plugin } from "@opencode/plugin/promise/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
+import { createAnimationTool } from "./animation"
+import { createBatchTool } from "./batch"
 import { createConvertTool } from "./convert"
 import { createImagegenTool } from "./imagegen"
 import { ImageQueue } from "./queue"
@@ -50,7 +52,10 @@ function content(message: string, previews: Attachment[]) {
 
 export const setup: Plugin["setup"] = async (context) => {
   const queue = new ImageQueue(context.options?.concurrency)
-  const imagegen = createImagegenTool(context.options, () => loadOpenAIAuth(context.integration.connection), queue)
+  const auth = () => loadOpenAIAuth(context.integration.connection)
+  const imagegen = createImagegenTool(context.options, auth, queue)
+  const animation = createAnimationTool(context.options, auth, queue)
+  const batch = createBatchTool(imagegen, context.options)
   const convert = createConvertTool(context.options, queue)
   // Use the plugin's own Zod registry so that descriptions survive host version differences.
   await context.tool.transform((editor) => {
@@ -65,10 +70,33 @@ export const setup: Plugin["setup"] = async (context) => {
         const result = await imagegen.execute(args, directory, signal, host)
         return {
           content: content(result.message, result.previews),
-          metadata: { out: result.savedPath, versioned: result.versioned, attempts: result.attempts },
+          metadata: {
+            out: result.savedPath,
+            versioned: result.versioned,
+            attempts: JSON.parse(JSON.stringify(result.attempts)),
+            ...(result.exported ? { exported: result.exported } : {}),
+          },
         }
       },
     })
+    for (const [name, tool] of [
+      ["gpt_imagegen_gif", animation],
+      ["gpt_image_batch", batch],
+    ] as const) {
+      editor.add({
+        name,
+        description: tool.description,
+        input: z.toJSONSchema(tool.schema, { io: "input" }),
+        options: { codemode: false },
+        async execute(args, execution) {
+          const { directory, host } = await hostSession(context, execution)
+          const r = await tool.execute(args, directory, execution.signal, host)
+          // OpenCode persists JSON values only. Missing optional fields must
+          // be absent, including those nested in per-job receipts.
+          return { content: r.message, metadata: JSON.parse(JSON.stringify(r.metadata)) }
+        },
+      })
+    }
     if (context.options?.convert !== false)
       editor.add({
         name: "gpt_image_convert",

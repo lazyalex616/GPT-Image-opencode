@@ -1,6 +1,8 @@
 import * as path from "node:path"
 import type { Plugin, ToolContext } from "@opencode-ai/plugin"
 import { xdgData } from "xdg-basedir"
+import { createAnimationTool } from "./animation"
+import { createBatchTool } from "./batch"
 import { createConvertTool } from "./convert"
 import { createImagegenTool } from "./imagegen"
 import { ImageQueue } from "./queue"
@@ -19,15 +21,11 @@ function hostAccess(context: ToolContext): HostAccess {
 
 export const server: Plugin = async (_input, options) => {
   const queue = new ImageQueue(options?.concurrency as number | undefined)
-  const imagegen = createImagegenTool(
-    options,
-    () =>
-      loadOpenAIAuth(
-        process.env.OPENCODE_AUTH_CONTENT,
-        xdgData ? path.join(xdgData, "opencode", "auth.json") : undefined,
-      ),
-    queue,
-  )
+  const auth = () =>
+    loadOpenAIAuth(process.env.OPENCODE_AUTH_CONTENT, xdgData ? path.join(xdgData, "opencode", "auth.json") : undefined)
+  const imagegen = createImagegenTool(options, auth, queue)
+  const animation = createAnimationTool(options, auth, queue)
+  const batch = createBatchTool(imagegen, options)
   const convert = createConvertTool(options, queue)
   return {
     tool: {
@@ -38,8 +36,29 @@ export const server: Plugin = async (_input, options) => {
           const result = await imagegen.execute(input, context.directory, context.abort, hostAccess(context))
           return {
             output: result.message,
-            metadata: { out: result.savedPath, versioned: result.versioned, attempts: result.attempts },
+            metadata: {
+              out: result.savedPath,
+              versioned: result.versioned,
+              attempts: result.attempts,
+              ...(result.exported ? { exported: result.exported } : {}),
+            },
           }
+        },
+      },
+      gpt_imagegen_gif: {
+        description: animation.description,
+        args: animation.schema.shape,
+        async execute(input: unknown, context: ToolContext) {
+          const r = await animation.execute(input, context.directory, context.abort, hostAccess(context))
+          return { output: r.message, metadata: r.metadata }
+        },
+      },
+      gpt_image_batch: {
+        description: batch.description,
+        args: batch.schema.shape,
+        async execute(input: unknown, context: ToolContext) {
+          const r = await batch.execute(input, context.directory, context.abort, hostAccess(context))
+          return { output: r.message, metadata: r.metadata }
         },
       },
       ...(options?.convert === false

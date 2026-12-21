@@ -34,7 +34,7 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
     read_bounded(file, MAX_INPUT)
 }
 
-fn read_bounded(source: impl Read, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded(source: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     source.take(limit + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= limit, "image exceeds {limit} bytes");

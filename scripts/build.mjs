@@ -16,6 +16,7 @@ if (execFileSync(src, ["--version"], { encoding: "utf8", windowsHide: true }).tr
 mkdirSync("dist", { recursive: true })
 copyFileSync(src, path.join("dist", exe))
 chmodSync(path.join("dist", exe), 0o755)
+copyFileSync("python/sprite_gif.py", "dist/sprite_gif.py")
 const build = await Bun.build({
   entrypoints: ["./src/index.ts"],
   outdir: "./dist",

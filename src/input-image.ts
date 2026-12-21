@@ -45,6 +45,7 @@ export async function readReferenceImages(
     const file = await resolveFile(input, directory, "read", host)
     await recheckFile(file, directory, "read")
     const bytes = await readLimited(file, remaining, settings.signal)
+    host.verifyInput?.(file, bytes)
     remaining -= bytes.length
     const compare = comparisons && images.length < 2
     const result = await runEngine(

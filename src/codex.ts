@@ -12,7 +12,8 @@ const CODEX_IMAGES_BASE_URL = "https://chatgpt.com/backend-api/codex"
 const CODEX_REQUEST_DEFAULTS = { model: "gpt-image-2", quality: "auto", size: "auto" }
 
 type CodexImagesResponse = {
-  data?: Array<{ b64_json?: string }>
+  data?: Array<{ b64_json?: string; model?: unknown }>
+  model?: unknown
   quality?: unknown
   usage?: { output_tokens?: unknown } | null
 }
@@ -22,6 +23,8 @@ type CodexImageResult = { base64: string } & ImageGenerationDetails
 export type CodexImageRequest = {
   prompt: string
   size: ImageSize
+  model?: string | null
+  gif?: { frame_count: number; frame_duration_ms: number }
   background: "opaque" | "transparent"
   // Reference images as data URLs.
   images: string[]
@@ -129,8 +132,10 @@ export async function requestCodexImage(
     stop.throwIfAborted()
     const isEdit = request.images.length > 0
     const body = {
-      prompt: appendSizeToPrompt(request.prompt, request.size),
+      prompt: request.gif ? request.prompt : appendSizeToPrompt(request.prompt, request.size),
       ...CODEX_REQUEST_DEFAULTS,
+      ...(request.model ? { model: request.model } : {}),
+      ...(request.gif ? { output_format: "gif", ...request.gif } : {}),
       background: request.background,
       ...(isEdit ? { images: request.images.map((dataUrl) => ({ image_url: dataUrl })) } : {}),
     }
@@ -160,10 +165,13 @@ export async function requestCodexImage(
     stop.throwIfAborted()
     const base64 = response?.data?.[0]?.b64_json
     if (!base64 || typeof base64 !== "string") throw new Error("no image returned by codex images endpoint")
+    const actual = response.model ?? response.data?.[0]?.model
     const { quality, usage } = response
     const outputTokens = usage?.output_tokens
     return {
       base64,
+      ...(request.model ? { requestedModel: request.model } : {}),
+      ...(typeof actual === "string" && /^gpt-image-[a-z0-9.-]{1,64}$/.test(actual) ? { reportedModel: actual } : {}),
       quality: typeof quality === "string" && ["low", "medium", "high", "auto"].includes(quality) ? quality : undefined,
       outputTokens:
         typeof outputTokens === "number" && Number.isSafeInteger(outputTokens) && outputTokens >= 0

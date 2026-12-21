@@ -41,7 +41,7 @@ const saved = () => readdirSync(path.join(base, "images"))
 
 test("standalone release has no host dependency or credential requirement", async () => {
   assert.equal(plugin.id, "gpt-image-opencode")
-  assert.equal(tools.size, 2)
+  assert.equal(tools.size, 4)
   assert.equal(img.width, 64)
   assert.match(readFileSync(path.join(dir, "THIRD-PARTY.txt"), "utf8"), /libwebp/)
   const v1 = await plugin.server({}, options)
@@ -127,4 +127,135 @@ test("offline transcoding works at exact sizes, without network or overwrites", 
     }
   }
   assert.equal(calls, 0)
+})
+
+const gif64 =
+  "R0lGODlhCAAIAIAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCgAAACwAAAAACAAIAIAAAAAAaYACDESOYXnLniCSjVVbAAAh+QQJCgAAACwAAAAACAAIAIAAAAABaYACDESOYXnLniCSjVVbAAA7"
+const animate = (input) => tools.get("gpt_imagegen_gif").execute(input, execution)
+function assertJson(value) {
+  assert.deepEqual(JSON.parse(JSON.stringify(value)), value, "Tool metadata must survive OpenCode serialization")
+}
+test("native generation and editing preserve GIF bytes and model distinction", async () => {
+  let calls = 0
+  globalThis.fetch = async (url, opt) => {
+    const body = JSON.parse(opt.body)
+    assert.equal(body.output_format, "gif")
+    assert.equal(body.frame_count, 2)
+    assert.equal(body.frame_duration_ms, 100)
+    assert.equal(body.model, "gpt-image-2.6-sunburst")
+    assert.equal(body.size, "auto")
+    assert.equal(url.endsWith("/edits"), calls === 1)
+    calls++
+    return Response.json({ data: [{ b64_json: gif64 }], model: "gpt-image-2-codex" })
+  }
+  const data = {
+    out: "native.gif",
+    prompt: "orange ball on blue",
+    model: "gpt-image-2.6-sunburst",
+    frame_count: 2,
+    frame_duration_ms: 100,
+  }
+  for (const images of [[], ["sample.png"]]) {
+    const res = await animate({ ...data, images })
+    assertJson(res.metadata)
+    assert.equal(res.metadata.route, "native")
+    assert.equal(res.metadata.reportedModel, "gpt-image-2-codex")
+    assert.equal(res.metadata.frames, 2)
+    assert.equal(res.metadata.durationMs, 200)
+    assert.equal(readFileSync(res.metadata.out).toString("base64"), gif64)
+  }
+  assert.equal(calls, 2)
+})
+
+test("never pass a PNG or partial GIF off as an animation and never fall back automatically", async () => {
+  let calls = 0
+  globalThis.fetch = async () => reply(++calls === 1 ? fixture : gif64.slice(0, -4))
+  for (const _ of [1, 2]) await assert.rejects(animate({ prompt: "ball", out: "broken.gif" }))
+  assert.ok(!readdirSync(base).includes("broken.gif"))
+  for (const fields of [
+    { fps: 60 },
+    { frame_count: 17 },
+    { frame_duration_ms: 10 },
+    { out: "video.webp" },
+    { sourceGif: "native.gif" },
+  ]) {
+    await assert.rejects(animate({ prompt: "ball", out: "broken.gif", ...fields }))
+  }
+  assert.equal(calls, 2)
+})
+test("legacy sheets, local high frame rates and Python flow return valid metadata", async () => {
+  globalThis.fetch = async () => {
+    throw new Error("unexpected network request")
+  }
+  for (const format of ["gif", "webp"]) {
+    const r = await animate({ out: `local.${format}`, sheet: "sample.png", cols: 10, rows: 6, width: 32, fps: 60 })
+    assertJson(r.metadata)
+    assert.deepEqual([r.metadata.frames, r.metadata.durationMs, r.metadata.fps], [60, 1000, 60])
+    if (format === "gif") assert.ok(r.metadata.warnings.length > 0)
+  }
+  await assert.rejects(animate({ sheet: "sample.png", cols: 1, rows: 2, out: "bad.gif", fps: 61 }))
+  if (process.env.GPT_IMAGE_TEST_PYTHON) {
+    options.pythonPath = process.env.GPT_IMAGE_TEST_PYTHON
+    const result = await animate({
+      out: "python-flow.webp",
+      sourceGif: "native.gif",
+      fps: 60,
+      interpolate: 6,
+      width: 32,
+    })
+    assertJson(result.metadata)
+    assert.deepEqual(
+      [result.metadata.sourceFrames, result.metadata.interpolatedFrames, result.metadata.frames],
+      [2, 10, 12],
+    )
+  }
+})
+
+test("static deliveries honor target format, pixels and preserved source bytes", async () => {
+  let calls = 0
+  globalThis.fetch = async (_url, opt) => {
+    const body = JSON.parse(opt.body)
+    calls++
+    if (calls < 3) assert.equal(body.background, "transparent")
+    return reply(fixture)
+  }
+  for (const format of ["png", "webp", "jpeg"]) {
+    const out = `exact.${format}`
+    const r = await generate({
+      out,
+      alpha: format !== "jpeg",
+      output_format: format,
+      resolution: "320x180",
+      fit: "contain",
+      maxBytes: 100000,
+    })
+    const original = r.metadata.attempts[0].path
+    assert.notEqual(r.metadata.out, original)
+    assert.deepEqual(readFileSync(original), bytes)
+    const final = execute("inspect", "--input", r.metadata.out)
+    assert.deepEqual([final.width, final.height, final.format], [320, 180, format])
+    assert.equal(final.transparent, format !== "jpeg")
+    assertJson(r.metadata)
+  }
+  await assert.rejects(generate({ out: "no.jpeg", output_format: "jpeg", alpha: true }))
+  await assert.rejects(generate({ out: "no.png", alpha: true, background: "opaque" }))
+  await assert.rejects(generate({ out: "no.png", resolution: "99999x65535" }))
+  await assert.rejects(generate({ prompt: "sticker for chroma key", out: "no.png" }))
+  assert.equal(calls, 3)
+})
+test("published V2 bundle supports batch completion and local reuse", async () => {
+  options.batchStateDir = path.join(base, "ledger")
+  const batch = (input) => tools.get("gpt_image_batch").execute(input, execution)
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return reply(fixture)
+  }
+  const req = { batch: "icons", jobs: [{ ...request, id: "first", out: "review.png" }] }
+  const r = await batch(req)
+  assertJson(r.metadata)
+  assert.equal(r.metadata.rows[0].state, "done")
+  const reuse = await batch(req)
+  assert.equal(reuse.metadata.rows[0].state, "reused")
+  assert.equal(calls, 1)
 })

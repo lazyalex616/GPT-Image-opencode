@@ -30,7 +30,7 @@ pub fn preview(pixels: &RgbaImage, edge: u32) -> Result<Option<String>> {
     Ok(Some(STANDARD.encode(png(&thumb, CompressionType::Fast)?)))
 }
 
-fn webp(pixels: &RgbaImage, quality: Option<u8>) -> Result<Vec<u8>> {
+pub(crate) fn webp(pixels: &RgbaImage, quality: Option<u8>) -> Result<Vec<u8>> {
     use libwebp_sys::{WebPEncodeLosslessRGBA, WebPEncodeRGBA, WebPFree};
 
     let (w, h) = pixels.dimensions();

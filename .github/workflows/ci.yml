@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, GPT-Image-opencode]
+    branches: [main, GPT-Image-opencode, "release/**"]
   pull_request:
   workflow_dispatch:
 permissions:
