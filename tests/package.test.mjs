@@ -7,8 +7,8 @@ import path from "node:path"
 import { test } from "node:test"
 import { pathToFileURL } from "node:url"
 
-// macOS exposes /var via /private/var. Compare the same canonical path as OpenCode.
-const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "gpt-image-package-")))
+// Resolve macOS /var links and Windows 8.3 aliases like the host's asynchronous realpath.
+const base = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), "gpt-image-package-")))
 const dir = path.join(base, "插件 tests")
 cpSync("dist", dir, { recursive: true })
 writeFileSync(path.join(dir, "package.json"), JSON.stringify({ type: "module" }))
@@ -287,7 +287,8 @@ test("strict native request preserves actual source, skips local resize and does
   assertJson(r.metadata)
   assert.equal(r.metadata.nativeSatisfied, false)
   assert.equal(r.metadata.exported, undefined)
-  assert.equal(r.metadata.out, path.join(base, "wanted-source.png"))
+  assert.equal(path.basename(r.metadata.out), "wanted-source.png")
+  assert.equal(realpathSync.native(r.metadata.out), realpathSync.native(path.join(base, "wanted-source.png")))
   assert.deepEqual(readFileSync(r.metadata.out), bytes)
   const a = r.metadata.attempts[0]
   assert.deepEqual(
