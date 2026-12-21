@@ -12,6 +12,7 @@ export type ImageGenerationDetails = {
 
 export type HostAccess = {
   beforeSubmit?: () => void
+  afterResponse?: () => void
   vision?: boolean
   verifyInput?: (file: string, bytes: Buffer) => void
   external?: (directory: string) => Promise<void>

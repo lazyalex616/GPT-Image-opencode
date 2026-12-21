@@ -205,7 +205,14 @@ async function plan(jobs: Job[], c: Context, route: string, limit: number, rewor
   return { todo, rows, outputs }
 }
 
-async function generate(imagegen: ImagegenTool, args: Input, c: Context, route: string, concurrency: number) {
+async function generate(
+  imagegen: ImagegenTool,
+  args: Input,
+  c: Context,
+  route: string,
+  concurrency: number,
+  clock: () => number,
+) {
   const { directory, store, host } = c
   const previous = store.progress()
   const manifest = args.manifest ?? (args.action === "resume" ? previous?.file : undefined)
@@ -266,6 +273,7 @@ async function generate(imagegen: ImagegenTool, args: Input, c: Context, route: 
       let point: Point | undefined
       let changed = false
       let started = 0
+      let received: number | undefined
       try {
         const result = await imagegen.execute(request, directory, signal, {
           ...host,
@@ -277,16 +285,22 @@ async function generate(imagegen: ImagegenTool, args: Input, c: Context, route: 
             }
             host.verifyInput?.(file, bytes)
           },
+          afterResponse() {
+            received = clock()
+            host.afterResponse?.()
+          },
           beforeSubmit() {
             signal.throwIfAborted()
             if (stopped || point) throw new Error("Batch stopped or duplicate dispatch")
             host.beforeSubmit?.()
             point = store.dispatch(id, fingerprint, parent)
             calls++
-            started = performance.now()
+            started = clock()
             scheduling.peak = Math.max(scheduling.peak, ++activeRequests)
           },
         })
+        // End the service sample before decoding and saving on slower disks.
+        const now = received ?? clock()
         const asset = result.attempts.at(-1)
         if (!asset || !point) throw new Error("Missing result or submission receipt")
         const data = await read(result.savedPath, directory)
@@ -328,7 +342,6 @@ async function generate(imagegen: ImagegenTool, args: Input, c: Context, route: 
           ...details,
           nativeSatisfied: result.nativeSatisfied,
         }
-        const now = performance.now()
         const elapsed = now - started
         if (!pilot && now >= recoverAt && elapsed > Math.max(500, baseline * 2)) {
           window = Math.max(1, Math.floor(window / 2))
@@ -378,7 +391,7 @@ async function generate(imagegen: ImagegenTool, args: Input, c: Context, route: 
           await Promise.race(inflight)
           continue
         }
-        const slot = store.acquire(Math.max(args.startIntervalMs ?? 0, performance.now() < recoverAt ? 250 : 0))
+        const slot = store.acquire(Math.max(args.startIntervalMs ?? 0, clock() < recoverAt ? 250 : 0))
         if (slot === "limited") {
           for (const job of todo.slice(cursor)) rows[job.index].reason = "cooldown"
           break
@@ -494,7 +507,11 @@ async function overview(args: Input, c: Context) {
   return { rows, out: result.path, previews: result.preview ? [{ name: "overview.png", base64: result.preview }] : [] }
 }
 
-export function createBatchTool(imagegen: ImagegenTool, options?: Record<string, unknown>) {
+export function createBatchTool(
+  imagegen: ImagegenTool,
+  options?: Record<string, unknown>,
+  clock: () => number = () => performance.now(),
+) {
   return {
     description:
       "Batch generation and edits. Up to 100 inline jobs or a local JSON manifest of up to 10000 jobs in segments. Use maxCalls:0 for preflight. Use run, status, pause, cancel or resume with the same batch name. Never replay unknown submissions. Edit with parent:{id,revision}, review history, restore original PNGs, or reconcile user-confirmed files. Use overview with out for a local contact sheet. localOnly re-exports verified sources without generation.",
@@ -537,7 +554,7 @@ export function createBatchTool(imagegen: ImagegenTool, options?: Record<string,
         let previews: Attachment[] | undefined
         if (action === "pause" || action === "cancel") store.control(action === "pause" ? "paused" : "cancelled")
         else if (action === "run" || action === "resume") {
-          const result = await generate(imagegen, args, context, settings.baseURL ?? "direct", concurrency)
+          const result = await generate(imagegen, args, context, settings.baseURL ?? "direct", concurrency, clock)
           rows = result.rows
           calls = result.calls
           scheduling = result.scheduling

@@ -295,11 +295,19 @@ test("a deliberately raised limit ramps up only after the pilot and remains boun
   let peak = 0
   let completed = 0
   const launch: number[] = []
+  // Let each entire window start before releasing it. Disk speed and the
+  // event loop cannot change the simulated service latency or peak.
+  let gate = Promise.withResolvers<void>()
   image.execute = async (_, __, ___, host) => {
     host?.beforeSubmit?.()
     peak = Math.max(peak, ++active)
     launch.push(completed)
-    await new Promise<void>((resolve) => setImmediate(resolve))
+    const pending = gate.promise
+    if ([1, 4, 10, 22, 46, 78, 100].includes(launch.length)) {
+      gate.resolve()
+      gate = Promise.withResolvers<void>()
+    }
+    await pending
     active--
     completed++
     return {
@@ -322,12 +330,12 @@ test("a deliberately raised limit ramps up only after the pilot and remains boun
       ],
     }
   }
-  const tool = createBatchTool(image, { batchStateDir, concurrency: 32 })
+  const tool = createBatchTool(image, { batchStateDir, concurrency: 32 }, () => 100)
   const r = await tool.execute({ batch, jobs: jobs(100), concurrency: 32 }, dir)
   expect(r.metadata.calls).toBe(100)
   expect(launch.slice(0, 4)).toEqual([0, 1, 1, 1])
-  expect(peak).toBeGreaterThan(8)
-  expect(peak).toBeLessThanOrEqual(32)
+  expect(peak).toBe(32)
+  expect(r.metadata.scheduling).toMatchObject({ peak: 32, slowdowns: 0 })
   expect(r.message.length).toBeLessThan(16500)
   expect(JSON.stringify(r)).not.toContain("TEST_PRIVATE_BRIEF")
 }, 60000)
@@ -379,9 +387,13 @@ test("a latency spike slows new dispatches without resubmitting", async () => {
   const file = path.join(dir, "static.png")
   await fs.writeFile(file, PNG_BUFFER)
   let n = 0
+  let now = 0
   image.execute = async (_, __, ___, host) => {
     host?.beforeSubmit?.()
-    if (++n === 2) await Bun.sleep(750)
+    now += ++n === 2 ? 750 : 100
+    host?.afterResponse?.()
+    // A slow disk would hide the second request’s latency spike if included.
+    now += 3000
     return {
       message: "ok",
       savedPath: file,
@@ -402,7 +414,7 @@ test("a latency spike slows new dispatches without resubmitting", async () => {
       ],
     }
   }
-  const r = await createBatchTool(image, { batchStateDir }).execute({ batch, jobs: jobs(2) }, dir)
+  const r = await createBatchTool(image, { batchStateDir }, () => now).execute({ batch, jobs: jobs(2) }, dir)
   expect(r.metadata.calls).toBe(2)
   expect(r.metadata.scheduling).toMatchObject({ slowdowns: 1 })
 })

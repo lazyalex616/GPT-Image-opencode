@@ -252,6 +252,7 @@ export function createImagegenTool(
               signal,
               host.beforeSubmit,
             )
+            host.afterResponse?.()
             await recheckFile(out, directory, "write")
             const { image, message } = await saveGeneratedImage(out, directory, base64, details, engine)
             const { preview: thumb, ...asset } = image
