@@ -1,5 +1,98 @@
 # Batch generation and version history
 
+## 0.6 controls
+
+Use `requireNative: true` for strict jobs. Before starting concurrent work,
+the scheduler tests each capability group separately. It distinguishes still
+images and GIFs, generation and editing, size, quality, model, background,
+complexity and animation timing. A mismatched original remains available for
+review. Its group stays on hold across segment boundaries and resume. Other
+groups can proceed. Requests already submitted may still finish. Changing
+only the acceptance policy rechecks earlier files and receipts locally,
+including receipts created by 0.5.x. A new generation needs an intentional
+revision or changed generation inputs.
+
+```json
+{
+  "batch": "loops",
+  "priority": "background",
+  "duplicatePolicy": "skip",
+  "jobs": [
+    {
+      "id": "intro",
+      "out": "intro.gif",
+      "prompt": "A paper boat on water",
+      "motion": "Rise and fall gently",
+      "frame_count": 8,
+      "frame_duration_ms": 100
+    },
+    { "id": "cover", "out": "cover.png", "prompt": "A paper boat", "size": "1254x1254", "text": ["A voyage"] }
+  ]
+}
+```
+
+Native GIFs use `.gif` and accept 2–16 frames and 20–2000 ms per frame.
+Use static references or an earlier GIF parent. GIF edits use two or three
+sampled stills. GIF history and restore preserve the original bytes.
+Use `overview` for static sources and review animations individually.
+Shared briefs also accept `preserve`, `changes` and `text` lists.
+
+Priority defaults to `background` and also accepts `normal` and `interactive`.
+Progress reports include settled and active requests, and a segment ETA
+estimated from completed service responses. The ETA excludes queue waits
+and final local exports. Duplicate policy defaults to `allow`. Use `reject`
+to fail preflight or `skip` to name the equivalent job without saving a
+second file. Checks include receipts from earlier segments in this batch.
+
+## Optional agent review
+
+Set `autoReview: true` to pause after the first saved sample. Review the
+actual file in the host and record a decision. Further segments pause for
+pending decisions before another segment can start. This is an agent review
+workflow. No local model runs and no correction is submitted automatically.
+
+```json
+{
+  "batch": "series",
+  "autoReview": true,
+  "maxCorrections": 1,
+  "maxTotalRequests": 3,
+  "jobs": [
+    { "id": "first", "prompt": "A small boat", "out": "first.png", "size": "1254x1254" },
+    { "id": "second", "prompt": "A large boat", "out": "second.png", "size": "1254x1254" }
+  ]
+}
+```
+
+```json
+{ "batch": "series", "action": "review" }
+```
+
+```json
+{
+  "batch": "series",
+  "action": "review",
+  "id": "first",
+  "revision": 1,
+  "decision": "revise",
+  "feedback": "Keep the hull blue, move the sail to the left.",
+  "maxCalls": 1
+}
+```
+
+```json
+{ "batch": "series", "action": "review", "id": "first", "revision": 2, "decision": "accept" }
+```
+
+Pass the original inline jobs on resume. For a saved manifest, pass the
+batch name and the next request allowance. Set `maxCorrections` from 0
+(default) to 3 per image. `maxTotalRequests` and `budget` jointly cap new
+submissions, including corrections. Revision requires `maxCalls: 1` and the
+exact pending revision. With `preferEdit: true` (default), the feedback is
+an edit instruction for that source. With `false`, provide the complete new
+prompt. Originals are always retained. Unknown submissions cannot be retried
+as confirmed refusals. Check the recovery receipt if supplied.
+
 ## Quick start
 
 OpenCode V1 and V2 expose `gpt_image_batch`. A batch belongs to the current
@@ -134,7 +227,7 @@ parent revision as image 1. Up to five reference images are allowed, with
   `maxBytes` and `trim`. The format can also be inferred from the output extension.
   Each job can request up to eight additional `exports`. Trim removes fully
   transparent outside rows and columns before resizing.
-- Generation always saves a PNG source first. Local derivatives have independent
+- Still generation always saves a PNG source first. Local derivatives have independent
   receipts. Changing only delivery settings can reuse the original. Set
   `localOnly: true` to guarantee zero new remote calls when exporting. A failed
   local conversion leaves the source available. Earlier files are never overwritten.
@@ -205,8 +298,9 @@ determine which request produced an unsigned file.
 
 ## Limits and privacy
 
-- Default concurrency is 3. Higher limits up to 32 require both the plugin
-  option and the invocation's `concurrency`. The minimum active plugin ceiling
+- Balanced mode selects 1–3 concurrent requests. Higher limits up to 32 require
+  a higher plugin ceiling and an explicit batch concurrency or the performance
+  or adaptive profile. The minimum active plugin ceiling
   applies to batches sharing a database. Start small. A healthy rolling pool
   doubles its window after enough successful calls. After a significant latency
   spike exceeding twice the recent baseline, it halves the window and spaces
@@ -223,7 +317,7 @@ determine which request produced an unsigned file.
   manifest digest and position, budgets, image digests and statuses. Keep names,
   rework labels and IDs free of secrets. Prompts, credentials and image bytes
   stay out of the journal. OpenCode may retain tool inputs in its own history.
-  Keep the actual PNGs. A receipt cannot reconstruct a deleted file.
+  Keep the original PNGs and GIFs. A receipt cannot reconstruct a deleted file.
 
 ## Future page composition
 

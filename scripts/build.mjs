@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
@@ -23,6 +24,18 @@ const build = await Bun.build({
   format: "esm",
   target: "node",
   packages: "bundle",
+  define: {
+    __GPT_IMAGE_SUMS__: JSON.stringify(
+      Object.fromEntries(
+        [exe, "sprite_gif.py"].map((file) => [
+          file,
+          createHash("sha256")
+            .update(readFileSync(path.join("dist", file)))
+            .digest("hex"),
+        ]),
+      ),
+    ),
+  },
   minify: false,
 })
 if (!build.success) throw new AggregateError(build.logs, "Plugin build failed")

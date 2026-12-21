@@ -103,7 +103,7 @@ describe("createImagegenTool", () => {
 
     expect(await readFile(path.join(dir, out))).toEqual(PNG_BUFFER)
     const [, init] = fetchMock.mock.calls[0]
-    expect(JSON.parse(init.body as string).quality).toBe("auto")
+    expect(JSON.parse(init.body as string).quality).toBeUndefined()
   })
 
   test("rejects an unsupported size with the supported sizes without calling the backend", async () => {

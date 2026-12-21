@@ -4,8 +4,10 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use gif::{DecodeOptions, DisposalMethod, Encoder, Frame, MemoryLimit, Repeat};
-use image::RgbaImage;
+use image::{RgbaImage, codecs::png::CompressionType};
+use serde::Serialize;
 
 use super::{MAX_MS, check_canvas};
 use crate::cli::MAX_OUTPUT;
@@ -45,6 +47,23 @@ pub(super) struct Verified {
     pub size: (u32, u32),
     pub times: Vec<u32>,
     pub once: bool,
+    pub transparent: bool,
+}
+
+fn decoder(data: &[u8], headers_only: bool) -> Result<gif::Decoder<Cursor<&[u8]>>> {
+    ensure!(
+        data.starts_with(b"GIF89a") || data.starts_with(b"GIF87a"),
+        "invalid GIF signature"
+    );
+    ensure!(data.last() == Some(&0x3b), "missing GIF trailer");
+    let mut options = DecodeOptions::new();
+    options.skip_frame_decoding(headers_only);
+    options.check_frame_consistency(true);
+    options.check_lzw_end_code(true);
+    options.set_memory_limit(MemoryLimit::Bytes(
+        NonZeroU64::new(16 * 1024 * 1024).unwrap(),
+    ));
+    Ok(options.read_info(Cursor::new(data))?)
 }
 
 // Decode each indexed frame so invalid palette references are rejected.
@@ -53,20 +72,10 @@ pub(super) struct Verified {
 pub(super) fn validate(
     data: &[u8],
     require_motion: bool,
-    review: &mut super::motion::Review,
+    mut observe: impl FnMut(usize, &RgbaImage) -> Result<()>,
 ) -> Result<Verified> {
-    ensure!(
-        data.starts_with(b"GIF89a") || data.starts_with(b"GIF87a"),
-        "invalid GIF signature"
-    );
-    ensure!(data.last() == Some(&0x3b), "missing GIF trailer");
-    let mut options = DecodeOptions::new();
-    options.check_frame_consistency(true);
-    options.check_lzw_end_code(true);
-    options.set_memory_limit(MemoryLimit::Bytes(
-        NonZeroU64::new(16 * 1024 * 1024).unwrap(),
-    ));
-    let mut reader = options.read_info(Cursor::new(data))?;
+    let mut reader = decoder(data, false)?;
+    let mut has_transparency = false;
     let size = (u32::from(reader.width()), u32::from(reader.height()));
     check_canvas(size, 2)?;
     let mut pixels = Vec::new();
@@ -110,7 +119,9 @@ pub(super) fn validate(
             pixels.iter().all(|&p| usize::from(p) < colors),
             "invalid GIF palette index"
         );
-        let restore = (dispose == DisposalMethod::Previous).then(|| canvas.clone());
+        let restore = (dispose == DisposalMethod::Previous).then(|| {
+            image::imageops::crop_imm(&canvas, x as u32, y as u32, w as u32, h as u32).to_image()
+        });
         for (row, indices) in pixels.chunks_exact(w).enumerate() {
             for (dx, &index) in indices.iter().enumerate() {
                 if Some(index) != transparent {
@@ -122,14 +133,20 @@ pub(super) fn validate(
         }
         if !changed {
             if let Some(previous) = &first {
-                changed = *previous != canvas
+                changed = *previous != canvas;
+                if changed {
+                    first = None;
+                }
             } else {
                 first = Some(canvas.clone())
             }
         }
-        review.observe(&canvas)?;
+        // An indexed transparent pixel can reveal an opaque previous frame.
+        // Measure the displayed canvas before disposal, including partial frames.
+        has_transparency = has_transparency || canvas.pixels().any(|p| p[3] != 255);
+        observe(times.len() - 1, &canvas)?;
         if let Some(previous) = restore {
-            canvas = previous
+            image::imageops::replace(&mut canvas, &previous, x as i64, y as i64);
         } else if dispose == DisposalMethod::Background {
             for row in y..y + h {
                 let pos = row * stride + x;
@@ -144,5 +161,83 @@ pub(super) fn validate(
     );
     check_canvas(size, times.len())?;
     ensure!(changed, "GIF has no visible frame changes");
-    Ok(Verified { size, times, once })
+    Ok(Verified {
+        size,
+        times,
+        once,
+        transparent: has_transparency,
+    })
+}
+
+const JSON_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Serialize)]
+pub(super) struct References {
+    images: Vec<String>,
+}
+
+impl References {
+    fn push_png(&mut self, png: &[u8]) -> Result<()> {
+        // Base64 never needs JSON escaping. Include the quotes and commas
+        // and the trailing newline from emit() before allocating a string.
+        let fixed = b"{\"images\":[]}\n".len() + 2 + 3 * self.images.len();
+        let used = self.images.iter().map(String::len).sum::<usize>();
+        ensure!(
+            fixed + used + png.len().div_ceil(3) * 4 <= JSON_LIMIT,
+            "GIF reference PNGs exceed 8 MiB JSON limit"
+        );
+        self.images.push(STANDARD.encode(png));
+        Ok(())
+    }
+}
+
+// GIF has no header frame count. Scan compressed blocks without decoding
+// pixels, then decode once from the same bounded input. Never retain a
+// timeline of full-size frames or write partial output on a late failure.
+pub(super) fn references(data: &[u8]) -> Result<References> {
+    let count = {
+        let mut reader = decoder(data, true)?;
+        let size = (u32::from(reader.width()), u32::from(reader.height()));
+        let mut count = 0;
+        while reader.next_frame_info()?.is_some() {
+            count += 1;
+            check_canvas(size, count.max(2))?;
+        }
+        check_canvas(size, count)?;
+        count
+    };
+    let selected = [0, count / 2, count - 1];
+    let mut refs = References {
+        images: Vec::with_capacity(3),
+    };
+    let checked = validate(data, false, |index, canvas| {
+        if selected.contains(&index) {
+            refs.push_png(&crate::encode::png(canvas, CompressionType::Default)?)?;
+        }
+        Ok(())
+    })?;
+    ensure!(
+        checked.times.len() == count && refs.images.len() == count.min(3),
+        "inconsistent GIF frame count"
+    );
+    Ok(refs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_budget_accounts_for_json_framing_and_base64_padding() {
+        let mut refs = References { images: vec![] };
+        let near_limit = vec![0; (JSON_LIMIT - 16) / 4 * 3];
+        refs.push_png(&near_limit).unwrap();
+        assert_eq!(serde_json::to_vec(&refs).unwrap().len() + 1, JSON_LIMIT);
+        assert!(refs.push_png(&[1]).is_err());
+        assert_eq!(refs.images.len(), 1);
+        let mut refs = References { images: vec![] };
+        refs.push_png(&[1, 2]).unwrap();
+        refs.push_png(&[3]).unwrap();
+        assert!(refs.push_png(&near_limit).is_err());
+    }
 }

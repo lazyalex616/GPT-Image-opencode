@@ -391,3 +391,137 @@ fn auto_layout_retries_legal_columns_but_never_overrides_an_explicit_choice() {
     assert_eq!(result["sheetWidth"], 14336);
     assert_eq!(result["height"], 2);
 }
+
+fn reference_frames(report: Value) -> Vec<image::RgbaImage> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    assert_eq!(report.as_object().unwrap().len(), 1);
+    report["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|encoded| {
+            let bytes = STANDARD.decode(encoded.as_str().unwrap()).unwrap();
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .unwrap()
+                .into_rgba8()
+        })
+        .collect()
+}
+
+#[test]
+fn reference_samples_follow_disposal_and_emit_only_png_data() {
+    use gif::DisposalMethod::{Background, Keep, Previous};
+    let dir = tempdir().unwrap();
+    let mut encoder = Encoder::new(Vec::new(), 3, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+    for (left, indices, disposal, transparent) in [
+        (0, vec![0, 0, 0], Keep, None),
+        (1, vec![1], Previous, None),
+        (1, vec![0, 1], Background, Some(0)),
+        (2, vec![1], Keep, None),
+    ] {
+        let mut frame = Frame::from_indexed_pixels(indices.len() as u16, 1, indices, transparent);
+        frame.left = left;
+        frame.delay = 8;
+        frame.dispose = disposal;
+        encoder.write_frame(&frame).unwrap();
+    }
+    let bytes = encoder.into_inner().unwrap();
+    let saved = success(run(
+        dir.path(),
+        &["save-gif", "--out", "partial.gif"],
+        &bytes,
+    ));
+    assert_eq!(saved["transparent"], true);
+    let checked = success(run(
+        dir.path(),
+        &["inspect-gif", "--input", "partial.gif"],
+        &[],
+    ));
+    assert_eq!(checked["transparent"], true);
+    let frames = reference_frames(success(run(
+        dir.path(),
+        &["gif-references", "--input", "partial.gif"],
+        &[],
+    )));
+    assert_eq!(frames.len(), 3);
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    for (frame, expected) in
+        frames
+            .iter()
+            .zip([[red, red, red], [red, red, blue], [red, [0; 4], blue]])
+    {
+        assert_eq!(frame.dimensions(), (3, 1));
+        assert_eq!(frame.as_raw(), &expected.concat());
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn indexed_transparency_is_not_visible_over_opaque_pixels() {
+    let dir = tempdir().unwrap();
+    let mut encoder = Encoder::new(Vec::new(), 2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+    for (indices, transparency) in [(vec![0, 0], None), (vec![0, 1], Some(0))] {
+        let mut frame = Frame::from_indexed_pixels(2, 1, indices, transparency);
+        frame.delay = 5;
+        frame.dispose = gif::DisposalMethod::Keep;
+        encoder.write_frame(&frame).unwrap();
+    }
+    let gif = encoder.into_inner().unwrap();
+    let saved = success(run(dir.path(), &["save-gif", "--out", "opaque.gif"], &gif));
+    let inspected = success(run(dir.path(), &["inspect-gif", "--input", "-"], &gif));
+    assert_eq!(saved["transparent"], false);
+    assert_eq!(inspected["transparent"], false);
+    let frames = reference_frames(success(run(
+        dir.path(),
+        &["gif-references", "--input", "-"],
+        &gif,
+    )));
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1].as_raw(), &[255, 0, 0, 255, 0, 0, 255, 255]);
+}
+
+#[test]
+fn gif_transparency_checks_even_unsampled_frames() {
+    let dir = tempdir().unwrap();
+    let mut encoder = Encoder::new(Vec::new(), 2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+    for indices in [vec![0, 0], vec![1], vec![1, 1], vec![0, 0]] {
+        let mut frame = Frame::from_indexed_pixels(indices.len() as u16, 1, indices, None);
+        frame.delay = 5;
+        frame.dispose = gif::DisposalMethod::Background;
+        encoder.write_frame(&frame).unwrap();
+    }
+    let gif = encoder.into_inner().unwrap();
+    let saved = success(run(dir.path(), &["save-gif", "--out", "gap.gif"], &gif));
+    assert_eq!(saved["transparent"], true);
+    let frames = reference_frames(success(run(
+        dir.path(),
+        &["gif-references", "--input", "-"],
+        &gif,
+    )));
+    assert_eq!(frames.len(), 3);
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame.pixels().all(|pixel| pixel[3] == 255))
+    );
+}
+
+#[test]
+fn gif_reference_validation_finishes_before_writing_even_one_image() {
+    let dir = tempdir().unwrap();
+    let mut trailing = encoded_gif(&[0, 1, 0], 10);
+    trailing.push(0x3b);
+    for bytes in [
+        trailing,
+        encoded_gif(&[0, 1, 2], 10),
+        encoded_gif(&[0], 10),
+        encoded_gif(&[0, 1].repeat(121), 1),
+        encoded_gif(&[0, 1], 3001),
+        encoded_gif(&[0, 1], 0),
+        solid(1, 1, [0; 4]),
+    ] {
+        failure(run(dir.path(), &["gif-references", "--input", "-"], &bytes));
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}

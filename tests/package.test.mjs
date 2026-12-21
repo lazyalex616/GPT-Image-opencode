@@ -26,7 +26,12 @@ const img = execute(
 )
 const bytes = readFileSync(img.path)
 const fixture = bytes.toString("base64")
-const options = { baseURL: "https://fake.invalid/v1", preview: true, maxRedraws: 2 }
+const options = {
+  batchStateDir: path.join(base, "initial"),
+  baseURL: "https://fake.invalid/v1",
+  preview: true,
+  maxRedraws: 2,
+}
 const session = { location: { directory: base } }
 const tools = new Map()
 const execution = { sessionID: "offline", signal: new AbortController().signal }
@@ -99,6 +104,8 @@ test("bad payloads and uncertain requests never leave a file or cause a retry", 
     assert.equal(calls, 1)
     assert.deepEqual(saved(), before)
   }
+  // Isolate the deliberate shared network cooldown from later fixtures.
+  options.batchStateDir = path.join(base, "post-outage")
 })
 
 test("offline transcoding works at exact sizes, without network or overwrites", async () => {
@@ -260,7 +267,7 @@ test("published V2 bundle supports batch completion and local reuse", async () =
   assert.equal(reuse.metadata.rows[0].state, "reused")
   const history = await batch({ batch: "icons", action: "history" })
   const first = history.metadata.rows[0]
-  assert.deepEqual([first.requestedModel, first.requestedSize, first.quality], ["gpt-image-2", "1254x1254", "medium"])
+  assert.deepEqual([first.requestedModel, first.requestedSize, first.quality], [undefined, "1254x1254", "medium"])
   assert.equal(calls, 1)
 })
 
@@ -608,4 +615,133 @@ test("a 240-frame sheet can be read back with padded frame IDs and mixed punctua
     })
     assert.deepEqual([flow.metadata.width, flow.metadata.height, flow.metadata.frames], [32, 32, 12])
   }
+})
+
+const diagnose = (args) => tools.get("gpt_image_review").execute(args, execution)
+
+test("health validates the bundled files and capabilities are offline until explicitly probed", async () => {
+  options.batchStateDir = path.join(base, "test-doctor")
+  let calls = 0
+  globalThis.fetch = async (_url, opt) => {
+    calls++
+    const body = JSON.parse(opt.body)
+    assert.equal(body.size, "3840x2160")
+    assert.equal(body.quality, "max")
+    return Response.json({
+      model: "gpt-image-2-codex",
+      quality: "medium",
+      data: [{ b64_json: fixture, generation_id: "gen_one", encrypted_edit_state: "secret-only" }],
+    })
+  }
+  const health = await diagnose({ mode: "health" })
+  assert.equal(health.metadata.engine.status, "matched")
+  assert.equal(health.metadata.engine.integrity.extension, "matched")
+  assert.equal(health.metadata.engine.integrity.rust, "matched")
+  const probe = {
+    mode: "probe",
+    probe: { model: "gpt-image-2.6-sunburst", nativeQuality: "max", nativeSize: "3840x2160" },
+    out: "probe-test.png",
+  }
+  await assert.rejects(diagnose(probe), /maxCalls/)
+  assert.equal((await diagnose({ mode: "capabilities" })).metadata.observed.saved, 0)
+  assert.equal(calls, 0)
+  const r = await diagnose({ ...probe, maxCalls: 1 })
+  assert.equal(r.metadata.nativeSatisfied, false)
+  assert.equal(r.metadata.attempts[0].generationId, "gen_one")
+  const facts = await diagnose({ mode: "capabilities" })
+  assert.equal(facts.metadata.observed.saved, 1)
+  assert.equal(facts.metadata.recent[0].verification.size, "mismatch")
+  assert.equal(facts.metadata.recent[0].verification.model, "mismatch")
+  assert.equal(facts.metadata.recent[0].actual.size, "64x64")
+  assert.doesNotMatch(JSON.stringify([facts, r]), /secret-only/)
+  assert.equal(calls, 1)
+})
+
+test("late file collision is recoverable without another submission or overwrite", async () => {
+  options.batchStateDir = path.join(base, "test-recovery")
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    writeFileSync(path.join(base, "lost-parent"), "collision")
+    return reply(fixture)
+  }
+  await assert.rejects(generate({ out: "lost-parent/cat.png" }), /recover/)
+  const history = await diagnose({ mode: "history" })
+  const receiptId = history.metadata.history[0].receiptId
+  assert.equal(history.metadata.history[0].state, "recoverable")
+  assert.deepEqual(history.metadata.journal.recoverableIds, [receiptId])
+  await assert.rejects(diagnose({ mode: "recover", receiptId, out: "bad.gif" }), /extension/)
+  const saved = await diagnose({ mode: "recover", receiptId, out: "sample.png" })
+  assert.notEqual(saved.metadata.out, path.join(base, "sample.png"))
+  assert.deepEqual(readFileSync(saved.metadata.out), bytes)
+  assert.equal((await diagnose({ mode: "history" })).metadata.history[0].state, "saved")
+  await assert.rejects(diagnose({ mode: "recover", receiptId, out: "again.png" }), /recoverable/)
+  assert.equal(calls, 1)
+})
+
+test("429 on a still blocks both native GIF and batch on this connection", async () => {
+  options.batchStateDir = path.join(base, "test-throttle")
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return Response.json({ error: { limit_id: "imagegen_premium", resets_in_seconds: 120 } }, { status: 429 })
+  }
+  await assert.rejects(generate({}), /quota/)
+  await assert.rejects(animate({ out: "hold.gif", prompt: "dots" }), /hold/)
+  const r = await tools
+    .get("gpt_image_batch")
+    .execute({ batch: "throttle", jobs: [{ ...request, id: "one" }] }, execution)
+  assert.equal(r.metadata.calls, 0)
+  const history = await diagnose({ mode: "history" })
+  assert.equal(history.metadata.journal.hold.cause, "quota")
+  assert.ok(history.metadata.journal.hold.resetBeijing)
+  assert.equal(calls, 1)
+})
+
+test("visual guides and native fields are distinct. Source transparency is inherited", async () => {
+  options.batchStateDir = path.join(base, "test-guides")
+  const sent = []
+  globalThis.fetch = async (_url, opt) => {
+    sent.push(JSON.parse(opt.body))
+    return reply(fixture)
+  }
+  const req = { images: ["sample.png"], mask: "sample.png", text: ["你好！"], preserve: ["猫"], changes: ["加一个字"] }
+  await assert.rejects(generate({ ...req, markup: "sample.png" }), /either/)
+  await assert.rejects(generate({ ...req, out: "fail.jpg" }), /JPEG/)
+  await generate(req)
+  await generate({ ...req, guideMode: "native" })
+  assert.equal(sent.length, 2)
+  assert.equal(sent[0].background, "transparent")
+  assert.equal(sent[0].images.length, 2)
+  assert.ok(!sent[0].mask)
+  assert.match(sent[0].prompt, /你好！/)
+  assert.equal(sent[1].images.length, 1)
+  assert.ok(sent[1].mask.image_url.endsWith(fixture))
+})
+
+test("GIF continuation uses sampled stills and checks timing and actual transparent pixels", async () => {
+  options.batchStateDir = path.join(base, "test-samples")
+  let body
+  globalThis.fetch = async (_url, opt) => {
+    body = JSON.parse(opt.body)
+    return reply(gif64)
+  }
+  const r = await animate({
+    editGif: "native.gif",
+    prompt: "blue star",
+    motion: "spin",
+    out: "revisit.gif",
+    frame_count: 2,
+    frame_duration_ms: 100,
+    nativeSize: "512x512",
+    background: "transparent",
+    requireNative: true,
+  })
+  assert.equal(r.metadata.nativeSatisfied, false)
+  assert.equal(r.metadata.sampledReferences, 2)
+  assert.equal(typeof r.metadata.transparent, "boolean")
+  assert.equal(r.metadata.durationMs, 200)
+  assert.equal(body.images.length, 2)
+  assert.ok(body.images.every((img) => img.image_url.startsWith("data:image/png;base64,")))
+  assert.match(body.prompt, /spin/)
 })

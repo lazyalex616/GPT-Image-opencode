@@ -304,6 +304,14 @@ cannot be fed back as input. The PNG decode buffer and intermediate resize
 buffer each have a 128 MiB limit. These are per-buffer limits. Decoder
 scratch space and concurrent processes can raise total memory use.
 
+The decoder expands ordinary non-interlaced PNGs directly into RGBA storage
+or converts one scanline at a time. Adam7 interlacing can require a second
+full-size buffer. When the animation length is known, the preview keeps up
+to nine thumbnails while still checking motion on every frame.
+
+A disk-full or storage-quota error returns status 73. The adapter maps this to
+`ENOSPC` without forwarding engine diagnostics containing private paths.
+
 The engine stages a completed file in the destination directory, syncs it and
 publishes it without replacing an existing file. On a collision it tries
 `-v2` through `-v999` before the extension. A normal failure cleans up the

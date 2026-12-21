@@ -44,9 +44,6 @@ describe("requestCodexImage", () => {
     expect(JSON.parse(init.body as string)).toEqual({
       prompt: `${prompt} Generate the image with a width of 1254 pixels and a height of 1254 pixels (1:1 aspect ratio).`,
       background: "opaque",
-      model: "gpt-image-2",
-      quality: "auto",
-      size: "auto",
     })
   })
 
@@ -115,9 +112,6 @@ describe("requestCodexImage", () => {
     expect(JSON.parse(init.body as string)).toEqual({
       prompt: `${prompt} Generate the image with a width of 1672 pixels and a height of 941 pixels (16:9 aspect ratio).`,
       background: "opaque",
-      model: "gpt-image-2",
-      quality: "auto",
-      size: "auto",
       images: [{ image_url: dataUrls[0] }, { image_url: dataUrls[1] }],
     })
   })
@@ -164,6 +158,7 @@ describe("requestCodexImage", () => {
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe("http://127.0.0.1:3457/v1/images/generations")
     expect(init.headers).toEqual({ "Content-Type": "application/json", originator: "opencode" })
+    expect(JSON.parse(init.body as string)).toMatchObject({ model: "gpt-image-2", quality: "auto", size: "auto" })
     expect(loadSignedInAuth).not.toHaveBeenCalled()
   })
 

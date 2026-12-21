@@ -27,12 +27,12 @@ export function buildSavedMessage(
 export async function saveGeneratedImage(
   out: string,
   ctxDir: string,
-  base64: string,
+  base64: string | Buffer,
   details?: ImageGenerationDetails,
   settings: EngineOptions & { preview?: boolean } = {},
 ) {
   const target = resolve(ctxDir, out)
-  const bytes = decodePayload(base64, "PNG")
+  const bytes = typeof base64 === "string" ? decodePayload(base64, "PNG") : base64
   const image = await writeImage(
     settings,
     ["save", "--out", target, "--preview", settings.preview ? String(PREVIEW_EDGE) : "0"],

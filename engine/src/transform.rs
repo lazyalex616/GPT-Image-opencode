@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::{Context, Result, bail, ensure};
 use fast_image_resize::{
     PixelType, ResizeOptions, Resizer,
@@ -33,11 +35,11 @@ pub(crate) fn resize(source: &RgbaImage, (w, h): (u32, u32), cover: bool) -> Res
     RgbaImage::from_raw(w, h, dest.into_vec()).context("invalid resized image")
 }
 
-pub fn thumbnail(source: &RgbaImage, edge: u32) -> Result<RgbaImage> {
+pub fn thumbnail(source: &RgbaImage, edge: u32) -> Result<Cow<'_, RgbaImage>> {
     if source.width().max(source.height()) <= edge {
-        Ok(source.clone())
+        Ok(Cow::Borrowed(source))
     } else {
-        resize(source, within(source.dimensions(), (edge, edge)), false)
+        resize(source, within(source.dimensions(), (edge, edge)), false).map(Cow::Owned)
     }
 }
 

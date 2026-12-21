@@ -100,8 +100,19 @@ pub fn create() -> Result<output::Report> {
         bytes.len() as u64 <= cli::MAX_OUTPUT,
         "contact sheet exceeds 64 MiB"
     );
-    drop(board);
-    let frame = input::decode_png(&bytes)?;
+    let frame = if req.out.is_some() {
+        // Re-validate every exported file before publication.
+        drop(board);
+        input::decode_png(&bytes)?
+    } else {
+        // A preview-only board is already in lossless RGBA form.
+        input::Frame {
+            pixels: board.image,
+            alpha: true,
+            orientation: image::metadata::Orientation::NoTransforms,
+            format: cli::Format::Png,
+        }
+    };
     let report = output::Report::new(
         req.out.as_deref().unwrap_or(Path::new("-")),
         &bytes,

@@ -553,6 +553,13 @@ test("an ambiguous earlier segment stays visible after completing later entries"
     throw new Error("transport failure")
   })
   await lost.execute(req, dir)
+  const { DatabaseSync } = await import("node:sqlite")
+  const ledger = new DatabaseSync(path.join(batchStateDir, "requests.sqlite"))
+  try {
+    ledger.exec("UPDATE hold SET until_ms=0")
+  } finally {
+    ledger.close()
+  }
   const continuation = await real(success).execute({ ...req, action: "resume" }, dir)
   expect(continuation.metadata.calls).toBe(1)
   expect(continuation.metadata.progress).toMatchObject({ state: "review" })

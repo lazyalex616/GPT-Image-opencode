@@ -2,6 +2,22 @@
 export type OpenAIAuth = { type: "oauth"; access: string; accountId?: string }
 export type LoadOpenAIAuth = () => Promise<OpenAIAuth | undefined>
 export type ImageGenerationDetails = {
+  requestedComplexity?: string
+  requestedFormat?: string
+  requestedBackground?: string
+  requestedFrames?: number
+  requestedDurationMs?: number
+  editContextReady?: boolean
+  editContextSent?: boolean
+  hasEditState?: boolean
+  receiptId?: string
+  requestId?: string
+  generationId?: string
+  reportedSize?: string
+  reportedFormat?: string
+  reportedBackground?: string
+  metadataConflict?: boolean
+  metadataFields?: string[]
   requestedSize?: string
   requestedQuality?: string
   quality?: string
@@ -11,6 +27,11 @@ export type ImageGenerationDetails = {
 }
 
 export type HostAccess = {
+  tools?: () => Promise<{ registered: string[]; possibleDuplicate: string[] }>
+  experimentalSvg?: boolean
+  managed?: boolean
+  priority?: "interactive" | "normal" | "background"
+  onProgress?: (text: string) => void
   beforeSubmit?: () => void
   afterResponse?: () => void
   vision?: boolean

@@ -55,7 +55,27 @@
 
 清单保存为 `weather.json` 后，用 `{"batch":"weather","manifest":"weather.json","maxCalls":0}` 预检，改为 1 试画一张。用 `{"batch":"weather","action":"resume","maxCalls":1}` 继续。清单含原始文字和图片路径，请放在私有目录。
 
-### 0.5.1 的长提示词
+### 0.6.0 怎么用
+
+- **先查能力。** 让 OpenCode 调用 `gpt_image_review`，传 `{"mode":"health"}` 检查版本、组件校验值、磁盘和排队情况。加 `checkLogin: true` 可检查宿主有无适用的登录凭据。`{"mode":"capabilities"}` 列出插件参数范围、当前项目在该通道拿到的原图和服务器标签。这两项不发起生图，工具列表以宿主能提供的为限。
+- **只花一张额度试 4K。** 使用下面的参数。`probe` 必须显式允许 `maxCalls: 1`。要求原生时以解码原图为准，未能核实的模型会标明。订阅通道省略用户没指定的模型、画质和尺寸字段。模型、`xhigh`、`max` 和 `complexity` 都可能被忽略。代理保留旧默认值，也可通过 `omitDefaults` 调整。
+- **先看样图再批量。** 严格原生请求会按能力组合先试一张，失败的组暂停，恢复时仍然生效。`autoReview: true` 让当前 Agent 复核样图，`action: "review"` 查询待办。按任务 ID 和版本给出接受或修改决定。`maxCorrections` 限制单项修正次数，`maxTotalRequests` 限制累计生成次数，原图保留。详见[批量示例](docs/batch-roadmap.md)。
+
+```json
+{
+  "mode": "probe",
+  "probe": { "model": "gpt-image-2.6-sunburst", "nativeSize": "3840x2160", "nativeQuality": "max" },
+  "maxCalls": 1,
+  "out": "landscape.png"
+}
+```
+
+- **改中文海报。** 用 `images` 和 `referenceRoles` 指明主体、产品、版式，`preserve` 列出要保留的元素，`changes` 列出要改的地方，`text` 写逐字文案。编辑默认沿用首张原图的透明背景。用支持识图的 Agent 对照原图复核小字和标识。
+- **指明位置。** `mask` 可以传同尺寸 PNG，透明区域代表要改的位置。`markup` 可传标注图，两者选一个。默认给 GPT 多发一张定位参考图，占用五张参考图中的一个位置。`guideMode: "native"` 只发实验字段，实测可能改错位置。两种路径都需要复核。
+- **连续修改。** 显式用 `keepEditContext: true` 后，若宿主拿到可用状态，下轮用 `continueFrom` 填上次回执 ID，`images` 第一张传未转换的原始 PNG。只在同项目、同一个订阅连接下短期留在内存，过期后可以明确改为仅用图片继续。收到成功响应仍不足以证明后台使用了该状态。
+- **原生动图。** `motion` 描述运动、镜头和循环，透明动图用 `background: "transparent"`。`editGif` 取原动画首、中、尾共两到三张静态参考图，交给 GPT 重新生成。会核验实际尺寸、帧数、时长和透明像素。`sourceGif` 仍用于本地处理。
+
+### 长提示词
 
 单图、原生 GIF 和批量任务中的每一张图，主提示词和各种说明合计可使用 **32000 个 Unicode 码点**，含字段标签和分隔符。527 字的风格描述可以原样使用。风格和人物各建议 8000 字，单条配色建议 1000 字，单条排除要求建议 2000 字，每张参考图的用途建议 4000 字。某一项超过建议值时可以使用其他项剩余的空间。配色和排除要求各最多 64 条。
 
@@ -122,7 +142,9 @@
 
 ## 并发、隐私与恢复
 
-内联任务最多 100 项，外部 JSON 清单最多 10000 项，每段最多 100 项。默认并发 3，配置上限可设为 1–32，低配置机器建议 1–3。实际速度受服务端和本机内存限制。用 `budget` 限制清单累计请求，`maxCalls` 限制本轮，`status`、`pause`、`resume`、`cancel` 管理进度。`overview` 生成分页总览，`localOnly` 只使用已有图。首次请求先试一张。用 `maxCalls: 0` 预检，用 `history` 查询，`restore` 导出历史版本。历史依赖保留的文件。已知生成结果可用 `reconcile` 核对。详见 [批量示例](docs/batch-roadmap.md)。
+内联任务最多 100 项，外部 JSON 清单最多 10000 项，每段最多 100 项。默认 `balanced` 根据内存选择 1–3 并发，`profile` 还可设 `eco` 单并发并默认关闭预览、`performance` 八并发或 `adaptive` 根据内存设置最多 32 并发，显式配置 `concurrency` 优先。配置上限可设为 1–32，低配置机器建议 1–3。实际速度受服务端和本机内存限制。用 `budget` 限制清单累计请求，`maxCalls` 限制本轮，`status`、`pause`、`resume`、`cancel` 管理进度。`overview` 生成分页总览，`localOnly` 只使用已有图。首次请求先试一张。用 `maxCalls: 0` 预检，用 `history` 查询，`restore` 导出历史版本。历史依赖保留的文件。已知生成结果可用 `reconcile` 核对。详见 [批量示例](docs/batch-roadmap.md)。
+
+同一台机器上，共用状态目录的会话会按通道排队并共享限流。默认在 `~/.local/state/gpt-image-opencode/requests.sqlite` 记录技术回执。可用 `batchStateDir` 指定私有本地目录，不同账号建议分开。收到的图片在保存期间临时保留，保存成功即清除这份数据，失败则留作恢复。用 `gpt_image_review` 的 `mode: "history"` 查记录，对可恢复原图传 `{"mode":"recover","receiptId":"回执 ID","out":"restored.png"}`，无需重新生图。结果未知时先检查文件。`deduplicate: true` 可拦截同一项目内正在执行的相同请求。
 
 生成、编辑和重画会消耗当前通道额度。单图的 `redraws` 和配置的 `maxRedraws` 默认都是零，取较小值，最多两次。超时、连接中断、损坏响应、限流时不自动重发。并发同名保存按 -v2 至 -v999 分版。外部目录访问遵守宿主权限。
 

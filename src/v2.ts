@@ -5,6 +5,7 @@ import { createAnimationTool } from "./animation"
 import { createBatchTool } from "./batch"
 import { createConvertTool } from "./convert"
 import { createImagegenTool } from "./imagegen"
+import { parseOptions } from "./options"
 import { ImageQueue } from "./queue"
 import { createReviewTool } from "./review"
 import type { Attachment, HostAccess } from "./types"
@@ -14,6 +15,23 @@ async function hostSession(context: Context, execution: ToolContext) {
   const session = await context.session.get({ sessionID: execution.sessionID })
   const directory = session.location.directory
   const host: HostAccess = {
+    managed: true,
+    onProgress: (text) => {
+      void execution.progress?.({ title: text }).catch(() => {})
+    },
+    tools: context.tool.list
+      ? async () => {
+          const names = (await context.tool.list())
+            .map((x) => x.name)
+            .filter((x) => /^(?:gpt_image\w*|imagegen|generate_image)$/.test(x))
+          return {
+            registered: names,
+            possibleDuplicate: names.filter(
+              (v, i) => names.indexOf(v) !== i || ["imagegen", "generate_image"].includes(v),
+            ),
+          }
+        }
+      : undefined,
     external: async (dir) => {
       if (!context.permission?.assert) throw new Error("External image paths require host approval")
       await context.permission.assert({
@@ -52,12 +70,12 @@ function content(message: string, previews: Attachment[]) {
 }
 
 export const setup: Plugin["setup"] = async (context) => {
-  const queue = new ImageQueue(context.options?.concurrency)
+  const queue = new ImageQueue(parseOptions(context.options).concurrency)
   const auth = () => loadOpenAIAuth(context.integration.connection)
   const imagegen = createImagegenTool(context.options, auth, queue)
   const animation = createAnimationTool(context.options, auth, queue)
-  const batch = createBatchTool(imagegen, context.options)
-  const review = createReviewTool(context.options, queue)
+  const batch = createBatchTool(imagegen, context.options, undefined, animation)
+  const review = createReviewTool(context.options, queue, { imagegen, animation, auth })
   const convert = createConvertTool(context.options, queue)
   // Use the plugin's own Zod registry so that descriptions survive host version differences.
   await context.tool.transform((editor) => {

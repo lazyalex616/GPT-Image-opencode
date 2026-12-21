@@ -1,5 +1,6 @@
 import * as path from "node:path"
 import { z } from "zod"
+import { effectiveConcurrency } from "./queue"
 import { dimensions } from "./size"
 import type { HostAccess } from "./types"
 
@@ -27,7 +28,7 @@ export const nativeFields = {
       "Request native generation dimensions, e.g. 3840x2160. Subscription support varies. Overrides the size hint.",
     ),
   nativeQuality: z
-    .enum(["low", "medium", "high"])
+    .enum(["low", "medium", "high", "xhigh", "max"])
     .optional()
     .describe("Quality requested from the server. Verify the returned quality."),
   requireNative: z
@@ -49,7 +50,10 @@ const optionsSchema = z.object({
   ffmpegPath: filePath.refine(path.isAbsolute, "ffmpegPath must be absolute").optional(),
   pythonPath: filePath.refine(path.isAbsolute, "pythonPath must be absolute").optional(),
   batchStateDir: filePath.refine(path.isAbsolute).optional(),
-  concurrency: z.int().min(1).max(32).default(3),
+  profile: z.enum(["eco", "balanced", "performance", "adaptive"]).default("balanced"),
+  omitDefaults: z.boolean().optional(),
+  concurrency: z.int().min(1).max(32).optional(),
+  deduplicate: z.boolean().default(false),
   preview: z.boolean().optional(),
   maxRedraws: z.int().min(0).max(2).default(0),
   timeoutMs: z.int().min(1000).max(600000).default(180000),
@@ -59,7 +63,11 @@ const optionsSchema = z.object({
 export function parseOptions(options?: Record<string, unknown>) {
   const parsed = optionsSchema.safeParse(options ?? {})
   if (!parsed.success) throw new Error(`invalid gpt-image-opencode options: ${z.prettifyError(parsed.error)}`)
-  return parsed.data
+  return {
+    ...parsed.data,
+    preview: parsed.data.preview ?? (parsed.data.profile === "eco" ? false : undefined),
+    concurrency: effectiveConcurrency(parsed.data),
+  }
 }
 
 export function wantsPreview(option: boolean | undefined, host: HostAccess): boolean {

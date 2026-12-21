@@ -34,6 +34,7 @@ export async function readReferenceImages(
   settings: EngineOptions = {},
   host: HostAccess = {},
   comparisons?: Attachment[],
+  onInspect?: (info: { width: number; height: number; transparent: boolean; format: string }) => void,
 ): Promise<string[]> {
   if (paths && paths.length > 5) throw new Error("At most 5 reference images are supported")
   const images: string[] = []
@@ -53,6 +54,7 @@ export async function readReferenceImages(
       ["inspect", "--input", "-", "--preview", compare ? String(PREVIEW_EDGE) : "0"],
       bytes,
     )
+    onInspect?.(result)
     if (compare && result.preview)
       comparisons.push({ name: `reference-${images.length + 1}.png`, base64: result.preview })
     images.push(`data:image/${result.format};base64,${bytes.toString("base64")}`)

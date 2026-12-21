@@ -16,6 +16,7 @@ pub(super) struct Motion {
 pub(super) struct Review {
     edge: u32,
     thumbs: Vec<RgbaImage>,
+    expected: Option<usize>,
     first: Option<Sample>,
     previous: Option<Sample>,
     deltas: Vec<f64>,
@@ -101,6 +102,10 @@ impl Review {
         })
     }
 
+    pub(super) fn expect_frames(&mut self, frames: usize) {
+        self.expected = Some(frames);
+    }
+
     pub(super) fn observe(&mut self, frame: &RgbaImage) -> Result<()> {
         // Keep diagnostics identical whether the caller requests a preview or not.
         let thumb = transform::thumbnail(frame, 88)?;
@@ -123,8 +128,13 @@ impl Review {
             self.first = Some(sample.clone());
         }
         self.previous = Some(sample);
-        if self.edge > 0 {
-            self.thumbs.push(thumb)
+        // A known-length animation only needs the nine uniformly spaced
+        // thumbnails used by finish(). A provider GIF has no frame count.
+        let selected = self.expected.is_none_or(|n| {
+            n <= 9 || (self.thumbs.len() < 9 && index - 1 == self.thumbs.len() * (n - 1) / 8)
+        });
+        if self.edge > 0 && selected {
+            self.thumbs.push(thumb.into_owned())
         }
         Ok(())
     }
@@ -150,6 +160,7 @@ impl Review {
         }
         let preview = if self.edge > 0 {
             let n = self.thumbs.len().min(9) as u32;
+            ensure!(n >= 2, "missing animation preview frames");
             let cols = contact::columns(n);
             let mut board = contact::Board::new(n, Some(cols), self.edge.div_ceil(cols).max(16))?;
             for i in 0..n {
@@ -161,5 +172,29 @@ impl Review {
             None
         };
         Ok((self.signals, preview))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_known_frame_count_keeps_only_visible_tiles_and_preserves_motion() {
+        for count in [2, 9, 10, 29, 240] {
+            let mut original = Review::new(128).unwrap();
+            let mut bounded = Review::new(128).unwrap();
+            bounded.expect_frames(count);
+            for i in 0..count {
+                let frame = RgbaImage::from_pixel(7, 5, image::Rgba([i as u8, 60, 120, 255]));
+                bounded.observe(&frame).unwrap();
+                original.observe(&frame).unwrap();
+            }
+            assert_eq!(bounded.thumbs.len(), count.min(9));
+            assert_eq!(
+                serde_json::to_vec(&bounded.finish(false).unwrap()).unwrap(),
+                serde_json::to_vec(&original.finish(false).unwrap()).unwrap()
+            );
+        }
     }
 }

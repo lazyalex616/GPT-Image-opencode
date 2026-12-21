@@ -39,11 +39,19 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected a regular file");
     ensure!(meta.len() <= MAX_INPUT, "image exceeds {MAX_INPUT} bytes");
-    read_bounded(file, MAX_INPUT)
+    read_sized(file, MAX_INPUT, meta.len() as usize)
 }
 
 pub(crate) fn read_bounded(source: impl Read, limit: u64) -> Result<Vec<u8>> {
+    read_sized(source, limit, 0)
+}
+
+fn read_sized(source: impl Read, limit: u64, expected: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
+    if expected > 0 {
+        // Leave space for a final EOF probe, retaining the hard cap if the file grows.
+        data.try_reserve_exact(expected + 1)?;
+    }
     source.take(limit + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= limit, "image exceeds {limit} bytes");
     ensure!(!data.is_empty(), "empty image");
@@ -112,8 +120,36 @@ pub fn decode_png(data: &[u8]) -> Result<Frame> {
         .output_buffer_size()
         .context("invalid PNG buffer size")?;
     ensure!(size <= MAX_DECODE, "PNG decode buffer exceeds limit");
-    let mut raw = vec![0; size];
-    let frame = reader.next_frame(&mut raw)?;
+    let (color, depth) = reader.output_color_type();
+    let (w, h) = (reader.info().width, reader.info().height);
+    let alpha = matches!(color, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha);
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact((w * h) as usize * 4)?;
+    rgba.resize((w * h) as usize * 4, 0);
+    if color == png::ColorType::Rgba && depth == png::BitDepth::Eight {
+        reader.next_frame(&mut rgba)?;
+    } else {
+        // Expand one scanline directly into its final buffer. Only Adam7 needs
+        // the decoder to assemble a second full frame before conversion.
+        let stride = size / h as usize;
+        let rows = rgba.chunks_exact_mut(w as usize * 4);
+        if reader.info().interlaced {
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(size)?;
+            raw.resize(size, 0);
+            reader.next_frame(&mut raw)?;
+            for (row, dest) in raw.chunks_exact_mut(stride).zip(rows) {
+                expand_row(row, dest, color, depth, alpha)?;
+            }
+        } else {
+            let mut row = vec![0; stride];
+            for dest in rows {
+                ensure!(reader.read_row(&mut row)?.is_some(), "incomplete PNG");
+                expand_row(&mut row, dest, color, depth, alpha)?;
+            }
+            ensure!(reader.read_row(&mut row)?.is_none(), "excess PNG rows");
+        }
+    }
     reader.finish()?;
     let orientation = reader
         .info()
@@ -127,15 +163,27 @@ pub fn decode_png(data: &[u8]) -> Result<Frame> {
         "trailing data after PNG end marker"
     );
 
-    let channels = frame.color_type.samples();
-    let alpha = matches!(
-        frame.color_type,
-        png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
-    );
-    if frame.bit_depth == png::BitDepth::Sixteen {
+    Ok(Frame {
+        pixels: RgbaImage::from_raw(w, h, rgba).context("invalid RGBA data")?,
+        format: Format::Png,
+        alpha,
+        orientation,
+    })
+}
+
+fn expand_row(
+    raw: &mut [u8],
+    dest: &mut [u8],
+    color: png::ColorType,
+    depth: png::BitDepth,
+    alpha: bool,
+) -> Result<()> {
+    let channels = color.samples();
+    let bytes = if depth == png::BitDepth::Sixteen {
         // Preserve even tiny non-opaque alpha in the 8-bit inspection view.
         // The save command always keeps the original full-precision bytes.
-        for i in 0..raw.len() / 2 {
+        let len = raw.len() / 2;
+        for i in 0..len {
             let value = u16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
             let scale = ((u32::from(value) + 128) / 257) as u8;
             raw[i] = if alpha && (i + 1) % channels == 0 && (1..u16::MAX).contains(&value) {
@@ -144,36 +192,71 @@ pub fn decode_png(data: &[u8]) -> Result<Frame> {
                 scale
             };
         }
-        raw.truncate(raw.len() / 2);
-    }
-    let (w, h) = (frame.width, frame.height);
-    let pixels = match frame.color_type {
-        png::ColorType::Rgba => RgbaImage::from_raw(w, h, raw).context("invalid RGBA data")?,
-        png::ColorType::Rgb => DynamicImage::ImageRgb8(
-            image::RgbImage::from_raw(w, h, raw).context("invalid RGB data")?,
-        )
-        .into_rgba8(),
-        png::ColorType::Grayscale => DynamicImage::ImageLuma8(
-            image::GrayImage::from_raw(w, h, raw).context("invalid grayscale data")?,
-        )
-        .into_rgba8(),
-        png::ColorType::GrayscaleAlpha => DynamicImage::ImageLumaA8(
-            image::GrayAlphaImage::from_raw(w, h, raw).context("invalid grayscale alpha data")?,
-        )
-        .into_rgba8(),
-        png::ColorType::Indexed => bail!("PNG palette did not expand"),
+        &raw[..len]
+    } else {
+        &raw[..]
     };
-    Ok(Frame {
-        pixels,
-        format: Format::Png,
-        alpha,
-        orientation,
-    })
+    let pixels = dest.as_chunks_mut::<4>().0.iter_mut();
+    match color {
+        png::ColorType::Rgba => dest.copy_from_slice(bytes),
+        png::ColorType::Rgb => {
+            for (pixel, rgb) in pixels.zip(bytes.as_chunks::<3>().0) {
+                pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for (pixel, &luma) in pixels.zip(bytes) {
+                pixel.copy_from_slice(&[luma, luma, luma, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for (pixel, pair) in pixels.zip(bytes.as_chunks::<2>().0) {
+                pixel.copy_from_slice(&[pair[0], pair[0], pair[0], pair[1]]);
+            }
+        }
+        png::ColorType::Indexed => bail!("PNG palette did not expand"),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_rows_retain_color_and_partial_alpha_across_depths() {
+        use png::{
+            BitDepth::{Eight, Sixteen},
+            ColorType::{Grayscale, GrayscaleAlpha, Rgb, Rgba},
+        };
+        for (color, depth, row, expected) in [
+            (Grayscale, Eight, vec![12], [12, 12, 12, 255]),
+            (GrayscaleAlpha, Eight, vec![78, 44], [78, 78, 78, 44]),
+            (Rgb, Eight, vec![1, 2, 3], [1, 2, 3, 255]),
+            (GrayscaleAlpha, Sixteen, vec![33, 33, 0, 1], [33, 33, 33, 1]),
+            (Rgb, Sixteen, vec![9, 9, 10, 10, 11, 11], [9, 10, 11, 255]),
+            (
+                Rgba,
+                Sixteen,
+                vec![8, 8, 0, 0, 33, 33, 255, 254],
+                [8, 0, 33, 254],
+            ),
+        ] {
+            let mut encoded = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut encoded, 3, 2);
+                encoder.set_color(color);
+                encoder.set_depth(depth);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_image_data(&row.repeat(6)).unwrap();
+            }
+            let frame = decode_png(&encoded).unwrap();
+            assert_eq!(frame.pixels.as_raw(), &expected.repeat(6));
+            assert_eq!(frame.alpha, matches!(color, GrayscaleAlpha | Rgba));
+            encoded.pop();
+            assert!(decode_png(&encoded).is_err());
+        }
+    }
 
     #[test]
     fn stdin_bound_is_enforced_inclusively() {

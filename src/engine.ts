@@ -2,6 +2,9 @@ import { execFile } from "node:child_process"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 import { z } from "zod"
+import { storageFullError, withDecodeSlot } from "./queue"
+
+export { checkOutputSpace } from "./queue"
 
 export const PREVIEW_EDGE = 256
 const ENGINE_NAME = process.platform === "win32" ? "gpt-image.exe" : "gpt-image"
@@ -34,6 +37,12 @@ const engineOutput = z.object({
 export type EngineOptions = { enginePath?: string; signal?: AbortSignal }
 
 export function invoke(settings: EngineOptions, args: string[], input?: Buffer, python?: string): Promise<string> {
+  // Persist returned bytes promptly so completed remote jobs release their buffers.
+  const priority = args[0] === "save" || args[0] === "save-gif" ? "interactive" : "normal"
+  return withDecodeSlot(settings.signal, () => invokeNow(settings, args, input, python), priority)
+}
+
+function invokeNow(settings: EngineOptions, args: string[], input?: Buffer, python?: string): Promise<string> {
   const binary = python ?? settings.enginePath ?? process.env.GPT_IMAGE_BIN ?? DEFAULT_ENGINE
   if (!path.isAbsolute(binary)) throw new Error("GPT-Image requires an absolute engine path")
   const { signal } = settings
@@ -55,12 +64,15 @@ export function invoke(settings: EngineOptions, args: string[], input?: Buffer, 
         env,
         cwd: path.dirname(binary),
         timeout: python || args[0] === "animate" ? 180_000 : 60_000,
-        maxBuffer: 512 * 1024,
+        maxBuffer: args[0] === "gif-references" ? 8 * 1024 * 1024 : 512 * 1024,
         encoding: "utf8",
       },
       (error, stdout, stderr) => {
         if (signal?.aborted) return reject(signal.reason)
         if (!error) return resolve(stdout)
+        if (!python && args[0] === "gif-references" && stderr.includes("8 MiB"))
+          return reject(new Error("GIF references exceed 8 MiB. Use smaller still images."))
+        if (!python && error.code === 73) return reject(storageFullError())
         if (error.code === "ENOENT" || error.code === "EACCES") {
           return reject(new Error("GPT-Image engine missing or not executable. Check enginePath and platform."))
         }

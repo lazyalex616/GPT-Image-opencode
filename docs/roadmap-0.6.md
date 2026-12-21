@@ -1,6 +1,6 @@
 # 0.6 research plan
 
-This milestone is a proposal. It adds no background work or service calls to 0.5.
+Historical proposal for the 0.5 series. See [0.6 delivery](releases-0.6.0.md) for actual features and [0.7 research](roadmap-0.7.md) for experiments and remaining limits.
 
 ## Release priorities
 

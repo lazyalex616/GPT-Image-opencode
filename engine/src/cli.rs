@@ -26,6 +26,11 @@ pub enum Command {
         #[command(flatten)]
         preview: Preview,
     },
+    /// Sample full-size PNGs from a verified GIF. Use --input - for stdin.
+    GifReferences {
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Detect a regular sprite grid with clear gutters.
     InspectGrid {
         #[arg(long)]

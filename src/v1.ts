@@ -5,6 +5,7 @@ import { createAnimationTool } from "./animation"
 import { createBatchTool } from "./batch"
 import { createConvertTool } from "./convert"
 import { createImagegenTool } from "./imagegen"
+import { parseOptions } from "./options"
 import { ImageQueue } from "./queue"
 import { createReviewTool } from "./review"
 import type { HostAccess } from "./types"
@@ -13,6 +14,8 @@ import { loadOpenAIAuth } from "./v1-auth"
 function hostAccess(context: ToolContext): HostAccess {
   return {
     vision: false,
+    managed: true,
+    onProgress: (text) => context.metadata?.({ title: text }),
     external: async (dir) => {
       if (!context.ask) throw new Error("External image paths require host approval")
       await context.ask({ permission: "external_directory", patterns: [dir], always: [], metadata: {} })
@@ -21,13 +24,13 @@ function hostAccess(context: ToolContext): HostAccess {
 }
 
 export const server: Plugin = async (_input, options) => {
-  const queue = new ImageQueue(options?.concurrency as number | undefined)
+  const queue = new ImageQueue(parseOptions(options).concurrency)
   const auth = () =>
     loadOpenAIAuth(process.env.OPENCODE_AUTH_CONTENT, xdgData ? path.join(xdgData, "opencode", "auth.json") : undefined)
   const imagegen = createImagegenTool(options, auth, queue)
   const animation = createAnimationTool(options, auth, queue)
-  const batch = createBatchTool(imagegen, options)
-  const review = createReviewTool(options, queue)
+  const batch = createBatchTool(imagegen, options, undefined, animation)
+  const review = createReviewTool(options, queue, { imagegen, animation, auth })
   const convert = createConvertTool(options, queue)
   return {
     tool: {

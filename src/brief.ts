@@ -20,6 +20,22 @@ export const briefFields = {
     .enum(["subject", "shadow"])
     .nullish()
     .describe("GPT background removal from a reference. Choose shadow to retain the contact shadow."),
+  preserve: z
+    .array(detail("Feature to keep unchanged", 1200))
+    .max(32)
+    .nullish()
+    .describe("Identity, layout, labels, or other features to preserve across edits."),
+  changes: z
+    .array(detail("Requested edit", 1200))
+    .max(32)
+    .nullish()
+    .describe("Specific changes and locations. All other areas should remain unchanged."),
+  text: z
+    .array(detail("Literal text for the artwork", 1000))
+    .max(64)
+    .nullish()
+    .describe("Exact lettering to draw, in reading order. Include punctuation and line breaks."),
+  motion: detail("Native GIF motion, direction, camera and loop", 2000).nullish(),
   style: detail("Visual style", 8000).nullish(),
   character: detail("Recurring subject", 8000).nullish(),
   palette: z.array(detail("Palette entry", 1000)).max(64).nullish(),
@@ -46,6 +62,18 @@ export function applyBrief(prompt: string, options: Brief): string {
   if (options.avoid?.length) parts.push(["avoid", `Avoid: ${options.avoid.join(", ")}`])
   for (const [i, role] of (options.referenceRoles ?? []).entries())
     parts.push([`referenceRoles[${i}]`, `Image ${i + 1}: ${role}`])
+  if (options.preserve?.length) parts.push(["preserve", `Keep unchanged: ${options.preserve.join("; ")}`])
+  if (options.changes?.length)
+    parts.push([
+      "changes",
+      `Edit only the following areas. Keep everything else unchanged.\n${options.changes.map((v, i) => `${i + 1}. ${v}`).join("\n")}`,
+    ])
+  if (options.text?.length)
+    parts.push([
+      "text",
+      `Render this exact text, including case, accents, punctuation and line breaks, in this order. Do not add any other lettering.\n${JSON.stringify(options.text)}`,
+    ])
+  if (options.motion) parts.push(["motion", `Motion: ${options.motion}`])
   const lengths = parts.map(([, part], i) => characters(part) + (i ? 1 : 0))
   const total = lengths.reduce((sum, value) => sum + value, 0)
   if (total > PROMPT_LIMIT) {

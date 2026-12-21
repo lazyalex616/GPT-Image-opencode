@@ -1,11 +1,11 @@
 import path from "node:path"
 import { z } from "zod"
 import { applyBrief, briefFields, PROMPT_LIMIT } from "./brief"
-import { requestCodexImage } from "./codex"
 import { checkEngine, PREVIEW_EDGE, writeImage } from "./engine"
 import { readReferenceImages } from "./input-image"
+import { nativeRequest } from "./native"
 import { filePath, modelHint, nativeFields, parseOptions, wantsPreview } from "./options"
-import { saveGeneratedImage } from "./output-image"
+import { buildSavedMessage, saveGeneratedImage } from "./output-image"
 import { recheckFile, resolveFile } from "./paths"
 import { ImageQueue } from "./queue"
 import { deliverySize, inferSize, SIZE_CHOICES, sizeHint } from "./size"
@@ -14,7 +14,36 @@ import { characters, reviewLines, validationMessage } from "./validation"
 
 // https://developers.openai.com/api/docs/guides/image-generation
 const argsShape = {
-  ...briefFields,
+  ...z.object(briefFields).omit({ motion: true }).shape,
+  keepEditContext: z
+    .boolean()
+    .optional()
+    .describe("Opt in to short-lived memory-only edit state for this PNG. Use its receipt ID to continue."),
+  continueFrom: z
+    .string()
+    .uuid()
+    .optional()
+    .describe(
+      "Receipt ID from keepEditContext. Supply the exact original PNG as images[0]. Never fall back implicitly.",
+    ),
+  guideMode: z
+    .enum(["reference", "native"])
+    .optional()
+    .describe(
+      "By default attach the guide as the last visual reference. Native mask or markup fields are experimental and may be ignored.",
+    ),
+  mask: filePath
+    .optional()
+    .describe(
+      "Experimental transparent PNG mask matching the first input, with transparent pixels marking the edit region. Confirm visually.",
+    ),
+  markup: filePath
+    .optional()
+    .describe("Experimental PNG guide, same dimensions as the first input. Not combined with mask."),
+  complexity: z
+    .enum(["low", "medium", "high"])
+    .optional()
+    .describe("Experimental hint. The subscription server may ignore it."),
   ...nativeFields,
   model: modelHint,
   output_format: z
@@ -161,183 +190,272 @@ export function createImagegenTool(
       const args = { ...parsed.data, size }
       if (args.referenceRoles && args.referenceRoles.length !== (args.images?.length ?? 0))
         throw new Error("Provide one reference role per image")
-      const original = applyBrief(args.prompt, args)
+      let original = applyBrief(args.prompt, args)
+      if (args.guideMode && !args.mask && !args.markup) throw new Error("guideMode requires mask or markup")
+      if (args.keepEditContext || args.continueFrom) {
+        if (
+          args.redraws ||
+          args.mask ||
+          args.markup ||
+          host.experimentalSvg ||
+          (args.continueFrom && !args.images?.length)
+        )
+          throw new Error("For edit context use the source PNG for continuation, without guides, SVG or redraws")
+      }
       if (args.requireNative && args.resolution && args.resolution !== (args.nativeSize ?? args.size))
         throw new Error("requireNative conflicts with an alternate local resolution")
-      return queue.run(signal, async () => {
-        const options = parseOptions(optionsInput)
-        const preview = wantsPreview(options.preview, host)
-        const engine = { enginePath: options.enginePath, signal, preview }
-        const suffix = path.extname(args.out).toLowerCase().slice(1)
-        const format = suffix === "jpg" ? "jpeg" : suffix
-        if (args.output_format && format !== args.output_format)
-          throw new Error("File extension does not match output_format")
-        if (args.alpha != null && args.background != null && args.alpha !== (args.background === "transparent"))
-          throw new Error("alpha conflicts with background")
-        if (args.cutout && (!args.images?.length || args.alpha === false || args.background === "opaque"))
-          throw new Error("Cutout requires a reference image and a transparent background")
-        const background = args.background ?? (args.alpha || args.cutout ? "transparent" : "opaque")
-        if (format === "jpeg" && background === "transparent")
-          throw new Error("JPEG cannot retain transparency. Choose PNG or WebP.")
-        if (args.fit && !args.resolution) throw new Error("fit requires resolution")
-        const exportNeeded =
-          !!args.trim || format !== "png" || !!args.resolution || !!args.export_quality || !!args.maxBytes
-        const target = await resolveFile(args.out, directory, "write", host)
-        const out = exportNeeded
-          ? await resolveFile(`${target.slice(0, -path.extname(target).length)}-source.png`, directory, "write", host)
-          : target
-        await checkEngine(engine)
-        const references: Attachment[] = []
-        const images = await readReferenceImages(
-          args.images,
-          directory,
-          engine,
-          host,
-          preview && args.review ? references : undefined,
-        )
-        const budget = Math.min(options.maxRedraws, args.redraws ?? 0)
-        const attempts: Attempt[] = []
-        const messages: string[] = []
-        let previews: Attachment[] = []
-        let prompt = original
-        let nativeSatisfied = false
-
-        for (let index = 0; index <= budget; index++) {
-          try {
-            const { base64, ...details } = await requestCodexImage(
-              options,
-              loadOpenAIAuth,
-              {
-                prompt,
-                size: args.size,
-                background,
-                images,
-                model: args.model,
-                nativeSize: args.nativeSize,
-                nativeQuality: args.nativeQuality,
+      return queue.run(
+        signal,
+        async () => {
+          const options = parseOptions(optionsInput)
+          const preview = wantsPreview(options.preview, host)
+          const engine = { enginePath: options.enginePath, signal, preview }
+          const suffix = path.extname(args.out).toLowerCase().slice(1)
+          const format = suffix === "jpg" ? "jpeg" : suffix
+          if (args.output_format && format !== args.output_format)
+            throw new Error("File extension does not match output_format")
+          if (args.alpha != null && args.background != null && args.alpha !== (args.background === "transparent"))
+            throw new Error("alpha conflicts with background")
+          if (args.cutout && (!args.images?.length || args.alpha === false || args.background === "opaque"))
+            throw new Error("Cutout requires a reference image and a transparent background")
+          let background = args.background ?? (args.alpha || args.cutout ? "transparent" : "opaque")
+          if (format === "jpeg" && background === "transparent")
+            throw new Error("JPEG cannot retain transparency. Choose PNG or WebP.")
+          if (args.fit && !args.resolution) throw new Error("fit requires resolution")
+          const exportNeeded =
+            !!args.trim || format !== "png" || !!args.resolution || !!args.export_quality || !!args.maxBytes
+          const target = await resolveFile(args.out, directory, "write", host)
+          const out = exportNeeded
+            ? await resolveFile(`${target.slice(0, -path.extname(target).length)}-source.png`, directory, "write", host)
+            : target
+          await checkEngine(engine)
+          const references: Attachment[] = []
+          const inspected: { width: number; height: number; transparent: boolean; format: string }[] = []
+          const images = await readReferenceImages(
+            args.images,
+            directory,
+            engine,
+            host,
+            preview && args.review ? references : undefined,
+            (info) => inspected.push(info),
+          )
+          if (inspected[0]?.transparent && args.alpha == null && args.background == null) background = "transparent"
+          if (format === "jpeg" && background === "transparent")
+            throw new Error("JPEG cannot retain transparency. Choose PNG or WebP, or explicitly request opaque.")
+          if (args.mask && args.markup) throw new Error("Use either mask or markup")
+          let guide: string | undefined
+          if (args.mask || args.markup) {
+            if (!images.length) throw new Error("Provide the image to edit first")
+            const first = inspected[0]
+            ;[guide] = await readReferenceImages(
+              [args.mask ?? args.markup ?? ""],
+              directory,
+              engine,
+              host,
+              undefined,
+              (info) => {
+                if (
+                  info.format !== "png" ||
+                  first.width !== info.width ||
+                  first.height !== info.height ||
+                  (args.mask && !info.transparent)
+                )
+                  throw new Error("Guide must be a matching PNG. Masks need transparent pixels.")
               },
-              signal,
-              host.beforeSubmit,
             )
-            host.afterResponse?.()
-            await recheckFile(out, directory, "write")
-            const { image, message } = await saveGeneratedImage(out, directory, base64, details, engine)
-            const { preview: thumb, ...asset } = image
-            const issues = checks(
-              asset,
-              args.nativeSize ?? args.size,
-              background,
-              !!args.nativeSize || !!args.requireNative,
-            )
-            const redrawable = issues.length > 0
-            if (args.model && details.reportedModel !== args.model) issues.push("requested model unconfirmed")
-            if (args.nativeQuality && details.quality !== args.nativeQuality)
-              issues.push("requested quality unconfirmed")
-            nativeSatisfied = issues.length === 0
-            if (args.nativeSize || args.nativeQuality || args.requireNative)
-              messages.push(
-                `Native request: ${args.nativeSize ?? args.size}, ${args.nativeQuality ?? "auto"}. Received ${asset.width}x${asset.height}, ${details.quality ?? "quality unreported"}.`,
+          }
+          if (guide) {
+            if (images.reduce((sum, i) => sum + i.length, guide.length) > 32 * 1024 * 1024 + 1024)
+              throw new Error("References including guide exceed 24 MiB")
+            if (args.guideMode !== "native") {
+              if (images.length >= 5) throw new Error("Leave one of the five reference slots for the guide")
+              images.push(guide)
+              const region = args.mask
+                ? "the transparent hole of this mask"
+                : "the marked region indicated by the annotations"
+              original += `\nEdit image 1. Image ${images.length} is a positioning guide only. Change only ${region}. Keep all other areas unchanged. Do not copy the marks or guide.`
+            }
+          }
+          const budget = Math.min(options.maxRedraws, args.redraws ?? 0)
+          const attempts: Attempt[] = []
+          const messages: string[] = []
+          let previews: Attachment[] = []
+          let prompt = original
+          let nativeSatisfied = false
+
+          for (let index = 0; index <= budget; index++) {
+            try {
+              const { asset: image, details } = await nativeRequest(
+                options,
+                loadOpenAIAuth,
+                {
+                  prompt,
+                  size: args.size,
+                  background,
+                  images,
+                  model: args.model,
+                  nativeSize: args.nativeSize,
+                  nativeQuality: args.nativeQuality,
+                  complexity: args.complexity,
+                  mask: args.mask && args.guideMode === "native" ? guide : undefined,
+                  markup: args.markup && args.guideMode === "native" ? guide : undefined,
+                  outputFormat: host.experimentalSvg ? "svg" : undefined,
+                },
+                signal,
+                {
+                  ...host,
+                  keepEditContext: args.keepEditContext,
+                  continueFrom: args.continueFrom,
+                  guideType: args.mask ? "mask" : args.markup ? "markup" : undefined,
+                },
+                directory,
+                out,
+                async (bytes) => {
+                  await recheckFile(out, directory, "write")
+                  return (await saveGeneratedImage(out, directory, bytes, undefined, engine)).image
+                },
               )
-            if (asset.diagnostics?.blank) messages.push("Review: possible blank or uniform output.")
-            if (asset.diagnostics?.fringe) messages.push("Review: possible alpha fringe.")
-            if (asset.diagnostics?.clippedEdges.length)
-              messages.push(`Review edge contact: ${asset.diagnostics.clippedEdges.join(", ")}.`)
-            attempts.push({ ...asset, ...details, issues })
-            if (details.reportedModel || args.model)
-              messages.push(
-                `Model requested: ${args.model ?? "gpt-image-2"}. Server label: ${details.reportedModel ?? "not reported"}. Do not infer a different model version.`,
+              const message = buildSavedMessage(image.path, out, image, details)
+              const { preview: thumb, ...asset } = image
+              const issues = checks(
+                asset,
+                args.nativeSize ?? args.size,
+                background,
+                !!args.nativeSize || !!args.requireNative,
               )
-            messages.push(
-              `${message} Transparent pixels: ${image.transparent}. Source checks: ${issues.join(", ") || "pass"}.`,
-            )
-            previews = thumb ? [...references, { name: `generated-${index + 1}.png`, base64: thumb }] : []
-            if (!redrawable || args.requireNative || args.nativeSize || args.nativeQuality) break
-            if (index === budget) break
-            prompt = `${original} Correct this previous attempt's technical issues: ${issues.join(", ")}. Use a ${background} background.`
-            if (characters(prompt) > PROMPT_LIMIT) {
+              const redrawable = issues.length > 0
+              if (args.model && details.reportedModel !== args.model) issues.push("requested model unconfirmed")
+              if (args.nativeQuality && details.quality !== args.nativeQuality)
+                issues.push("requested quality unconfirmed")
+              if (details.metadataConflict) issues.push("conflicting provider metadata")
+              if (host.experimentalSvg) issues.push("SVG requested, PNG received")
+              if (args.complexity) issues.push("complexity unverified")
+              if (guide)
+                issues.push(
+                  `${args.guideMode === "native" ? "experimental native field" : "additional reference guide"}. Verify the changed region and unchanged areas visually`,
+                )
+              if (args.keepEditContext || args.continueFrom)
+                messages.push(
+                  details.editContextReady
+                    ? `In-memory edit receipt ${details.receiptId}. Continue with the original PNG. Matching server state is not proof of its effect.`
+                    : "No continuation state available.",
+                )
+              nativeSatisfied = issues.length === 0
+              if (args.nativeSize || args.nativeQuality || args.requireNative)
+                messages.push(
+                  `Native request: ${args.nativeSize ?? args.size}, ${args.nativeQuality ?? "auto"}. Received ${asset.width}x${asset.height}, ${details.quality ?? "quality unreported"}.`,
+                )
+              if (asset.diagnostics?.blank) messages.push("Review: possible blank or uniform output.")
+              if (asset.diagnostics?.fringe) messages.push("Review: possible alpha fringe.")
+              if (asset.diagnostics?.clippedEdges.length)
+                messages.push(`Review edge contact: ${asset.diagnostics.clippedEdges.join(", ")}.`)
+              attempts.push({ ...asset, ...details, issues })
+              if (details.reportedModel || args.model)
+                messages.push(
+                  `Model requested: ${args.model ?? "server selected"}. Server label: ${details.reportedModel ?? "not reported"}. Do not infer a different model version.`,
+                )
               messages.push(
-                "Redraw skipped. Its extra instructions would exceed the prompt limit. The original was preserved.",
+                `${message} Transparent pixels: ${image.transparent}. Source checks: ${issues.join(", ") || "pass"}.`,
+              )
+              previews = thumb ? [...references, { name: `generated-${index + 1}.png`, base64: thumb }] : []
+              if (
+                !redrawable ||
+                guide ||
+                args.model ||
+                args.complexity ||
+                args.requireNative ||
+                args.nativeSize ||
+                args.nativeQuality
+              )
+                break
+              if (index === budget) break
+              prompt = `${original} Correct this previous attempt's technical issues: ${issues.join(", ")}. Use a ${background} background.`
+              if (characters(prompt) > PROMPT_LIMIT) {
+                messages.push(
+                  "Redraw skipped. Its extra instructions would exceed the prompt limit. The original was preserved.",
+                )
+                break
+              }
+            } catch (error) {
+              signal?.throwIfAborted()
+              if (!attempts.length) throw error
+              messages.push(
+                "Redraw failed. Its outcome may be unknown. Earlier images remain saved. Do not retry automatically.",
               )
               break
             }
-          } catch (error) {
-            signal?.throwIfAborted()
-            if (!attempts.length) throw error
+          }
+          const last = attempts[attempts.length - 1]
+          let exported: Asset | undefined
+          if (args.requireNative && !nativeSatisfied)
             messages.push(
-              "Redraw failed. Its outcome may be unknown. Earlier images remain saved. Do not retry automatically.",
+              "Native requirement unmet or unconfirmed. Source retained. No local conversion or retry. Do not treat as accepted.",
             )
-            break
-          }
-        }
-        const last = attempts[attempts.length - 1]
-        let exported: Asset | undefined
-        if (args.requireNative && !nativeSatisfied)
-          messages.push(
-            "Native requirement unmet or unconfirmed. Source retained. No local conversion or retry. Do not treat as accepted.",
-          )
-        if (exportNeeded && !(args.requireNative && !nativeSatisfied)) {
-          await recheckFile(last.path, directory, "read")
-          await recheckFile(target, directory, "write")
-          const flags = [
-            "convert",
-            "--input",
-            last.path,
-            "--out",
-            target,
-            "--format",
-            format,
-            "--preview",
-            String(preview ? PREVIEW_EDGE : 0),
-          ]
-          if (args.trim) flags.push("--trim")
-          if (args.resolution) flags.push("--size", args.resolution, "--fit", args.fit ?? "contain")
-          if (args.export_quality) flags.push("--quality", String(args.export_quality))
-          if (args.maxBytes) flags.push("--max-bytes", String(args.maxBytes))
-          flags.push("--background", background === "opaque" ? "#ffffff" : "transparent")
-          let delivered: Awaited<ReturnType<typeof writeImage>>
-          try {
-            delivered = await writeImage(engine, flags)
-          } catch {
-            signal?.throwIfAborted()
-            throw new Error(
-              "Local export failed. Source retained at " +
-                last.path +
-                ". Check size, output bytes and folder. Use gpt_image_convert locally. Do not regenerate.",
+          if (exportNeeded && !(args.requireNative && !nativeSatisfied)) {
+            await recheckFile(last.path, directory, "read")
+            await recheckFile(target, directory, "write")
+            const flags = [
+              "convert",
+              "--input",
+              last.path,
+              "--out",
+              target,
+              "--format",
+              format,
+              "--preview",
+              String(preview ? PREVIEW_EDGE : 0),
+            ]
+            if (args.trim) flags.push("--trim")
+            if (args.resolution) flags.push("--size", args.resolution, "--fit", args.fit ?? "contain")
+            if (args.export_quality) flags.push("--quality", String(args.export_quality))
+            if (args.maxBytes) flags.push("--max-bytes", String(args.maxBytes))
+            flags.push("--background", background === "opaque" ? "#ffffff" : "transparent")
+            let delivered: Awaited<ReturnType<typeof writeImage>>
+            try {
+              delivered = await writeImage(engine, flags)
+            } catch {
+              signal?.throwIfAborted()
+              throw new Error(
+                "Local export failed. Source retained at " +
+                  last.path +
+                  ". Check size, output bytes and folder. Use gpt_image_convert locally. Do not regenerate.",
+              )
+            }
+            const { preview: thumbnail, ...asset } = delivered
+            exported = asset
+            if (thumbnail) previews = [...references, { name: "export.png", base64: thumbnail }]
+            messages.push(
+              "Local export: " +
+                asset.path +
+                " (" +
+                asset.format +
+                ", " +
+                asset.width +
+                "x" +
+                asset.height +
+                ", " +
+                asset.bytes +
+                " bytes). Source retained. This is a local conversion.",
             )
           }
-          const { preview: thumbnail, ...asset } = delivered
-          exported = asset
-          if (thumbnail) previews = [...references, { name: "export.png", base64: thumbnail }]
-          messages.push(
-            "Local export: " +
-              asset.path +
-              " (" +
-              asset.format +
-              ", " +
-              asset.width +
-              "x" +
-              asset.height +
-              ", " +
-              asset.bytes +
-              " bytes). Source retained. This is a local conversion.",
-          )
-        }
-        const final = exported ?? last
-        messages.push(`Delivery alpha channel: ${final.alpha}. Transparent pixels: ${final.transparent}.`)
-        if (background === "transparent" && (!last.transparent || !final.transparent))
-          messages.push("WARNING: transparency request not satisfied. Transparent padding alone is insufficient.")
-        messages.push(`Redraw limit: ${budget}. Saved attempts: ${attempts.length}.`)
-        messages.push(reviewNote(previews.length > 0, previews.length > 1, args.checkText))
-        return {
-          nativeSatisfied,
-          savedPath: final.path,
-          versioned: final.versioned,
-          message: messages.join("\n"),
-          attempts,
-          previews,
-          exported,
-        }
-      })
+          const final = exported ?? last
+          messages.push(`Delivery alpha channel: ${final.alpha}. Transparent pixels: ${final.transparent}.`)
+          if (background === "transparent" && (!last.transparent || !final.transparent))
+            messages.push("WARNING: transparency request not satisfied. Transparent padding alone is insufficient.")
+          messages.push(`Redraw limit: ${budget}. Saved attempts: ${attempts.length}.`)
+          messages.push(reviewNote(previews.length > 0, previews.length > 1, args.checkText ?? args.text))
+          return {
+            nativeSatisfied,
+            savedPath: final.path,
+            versioned: final.versioned,
+            message: messages.join("\n"),
+            attempts,
+            previews,
+            exported,
+          }
+        },
+        host.priority,
+      )
     },
   }
 }

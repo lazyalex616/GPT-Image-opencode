@@ -45,6 +45,7 @@ fn run(command: Command) -> Result<()> {
         Command::InspectGif { input, preview } => {
             emit(animation::gif(&input, None, preview.preview)?)
         }
+        Command::GifReferences { input } => emit(animation::gif_references(&input)?),
         Command::InspectGrid { input } => emit(animation::grid::detect(
             &input::decode(&input::read(&input)?)?.oriented(),
         )?),
@@ -99,12 +100,43 @@ fn run(command: Command) -> Result<()> {
     }
 }
 
+// A stable status lets the plugin report disk pressure without forwarding
+// stderr, which may contain user paths. Include wrapped tempfile errors.
+fn error_code(error: &anyhow::Error) -> ExitCode {
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            )
+        })
+    }) {
+        ExitCode::from(73)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("gpt-image: {error:#}");
-            ExitCode::FAILURE
+            error_code(&error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_storage_errors_get_safe_disk_status() {
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            let err = anyhow::Error::new(io::Error::from(kind)).context("save private file");
+            assert_eq!(error_code(&err), ExitCode::from(73));
+        }
+        assert_eq!(error_code(&anyhow::anyhow!("bad PNG")), ExitCode::FAILURE);
     }
 }

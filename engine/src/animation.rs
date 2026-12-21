@@ -72,6 +72,8 @@ pub struct Report {
     once: bool,
     motion: motion::Motion,
     #[serde(skip_serializing_if = "Option::is_none")]
+    transparent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     grid: Option<grid::Grid>,
@@ -245,6 +247,7 @@ impl Report {
             frames,
             once,
             motion,
+            transparent: None,
             preview,
             warnings,
             duration_ms,
@@ -293,13 +296,19 @@ pub fn animate() -> Result<Report> {
     let sequence = order(req.frames.as_deref(), source.count())?;
     let size = source.size();
     check_canvas(size, sequence.len())?;
+    review.expect_frames(sequence.len());
     let tick = if format == Format::Gif { 10 } else { 1 };
     let times = delays(sequence.len(), req.fps, req.frame_ms.as_deref(), tick)?;
     let mut sheet = None;
+    let mut transparent = None;
+    let detected;
     let frames = sequence.into_iter().map(|idx| source.render(idx));
     let payload = if format == Format::Gif {
         let data = gif_codec::encode(size, frames, &times, plays)?;
-        let verified = gif_codec::validate(&data, false, &mut review)?;
+        detected = source.detected.take();
+        drop(source);
+        let verified = gif_codec::validate(&data, false, |_, frame| review.observe(frame))?;
+        transparent = Some(verified.transparent);
         ensure!(
             verified.size == size && times == verified.times && verified.once == once,
             "GIF encode verification failed"
@@ -313,7 +322,7 @@ pub fn animate() -> Result<Report> {
             review.observe(&pixels)?;
             Ok(pixels)
         });
-        match format {
+        let payload = match format {
             Format::Webp => Payload::File(webp::encode(size, frames, &times, plays)?),
             Format::Apng => export::apng(size, frames, &times, plays)?,
             Format::Sequence => export::sequence(&req.out, size, frames, &times, plays)?,
@@ -324,11 +333,14 @@ pub fn animate() -> Result<Report> {
                 data
             }
             Format::Gif => unreachable!(),
-        }
+        };
+        detected = source.detected;
+        payload
     };
     let mut report = Report::new(format, size, &times, once, review)?;
     report.sheet = sheet;
-    report.grid = source.detected;
+    report.transparent = transparent;
+    report.grid = detected;
     if report.grid.is_some() {
         report
             .warnings
@@ -340,8 +352,8 @@ pub fn animate() -> Result<Report> {
 pub fn gif(input_path: &Path, out: Option<&Path>, preview: u32) -> Result<Report> {
     let mut review = Review::new(preview)?;
     let bytes = input::read(input_path)?;
-    let verified =
-        gif_codec::validate(&bytes, out.is_some(), &mut review).context("invalid animated GIF")?;
+    let verified = gif_codec::validate(&bytes, out.is_some(), |_, frame| review.observe(frame))
+        .context("invalid animated GIF")?;
     let mut report = Report::new(
         Format::Gif,
         verified.size,
@@ -349,6 +361,7 @@ pub fn gif(input_path: &Path, out: Option<&Path>, preview: u32) -> Result<Report
         verified.once,
         review,
     )?;
+    report.transparent = Some(verified.transparent);
     if let Some(out) = out {
         Format::choose(out, Some(Format::Gif))?;
         let out = std::path::absolute(out)?;
@@ -363,6 +376,10 @@ pub fn gif(input_path: &Path, out: Option<&Path>, preview: u32) -> Result<Report
         };
         Ok(report)
     }
+}
+
+pub fn gif_references(path: &Path) -> Result<impl Serialize> {
+    gif_codec::references(&input::read(path)?)
 }
 
 #[cfg(test)]

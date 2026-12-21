@@ -7,6 +7,18 @@ import type { ImageGenerationDetails } from "./types"
 
 export const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex")
 export type Point = { id: string; revision: number }
+export type Approval = Point & { state: string; attempts: number; next: number | null; spec: string }
+export type ReviewLink = { plan: string; original?: Point; spec: string }
+export type Details = Omit<ImageGenerationDetails, "requestId" | "generationId"> & {
+  format?: "gif" | "png"
+  frames?: number
+  sampledReferences?: number
+  durationMs?: number
+  transparent?: boolean
+  nativeSatisfied?: boolean
+  failureKind?: string
+}
+export type Gate = { plan: string; capability: string }
 export type RecordState = "running" | "unknown" | "rejected" | "done"
 export type Revision = Point & {
   fingerprint: string
@@ -47,12 +59,18 @@ export async function openStore(scope: string, options?: Record<string, unknown>
         file TEXT DEFAULT '', sha TEXT DEFAULT '', width INTEGER DEFAULT 0, height INTEGER DEFAULT 0,
         review INTEGER DEFAULT 0, PRIMARY KEY(scope,id,revision), UNIQUE(scope,id,fingerprint));
       CREATE TABLE IF NOT EXISTS lease(scope TEXT PRIMARY KEY, owner TEXT, pid INTEGER, slots INTEGER, ceiling INTEGER);
+      CREATE INDEX IF NOT EXISTS job_equivalence ON revision(scope,fingerprint);
       CREATE TABLE IF NOT EXISTS pending_control(scope TEXT PRIMARY KEY, owner TEXT, state TEXT);
       CREATE TABLE IF NOT EXISTS progress(scope TEXT PRIMARY KEY,file TEXT,sha TEXT,config TEXT,total INTEGER,position INTEGER,submitted INTEGER,budget INTEGER,state TEXT);
       CREATE TABLE IF NOT EXISTS delivery(scope TEXT,tag TEXT,file TEXT,sha TEXT,PRIMARY KEY(scope,tag));
       CREATE TABLE IF NOT EXISTS provider_receipt(scope TEXT,id TEXT,revision INTEGER,details TEXT,PRIMARY KEY(scope,id,revision));
       CREATE TABLE IF NOT EXISTS asset_order(scope TEXT,id TEXT,PRIMARY KEY(scope,id));
       CREATE TABLE IF NOT EXISTS throttle(id INTEGER PRIMARY KEY, until_ms INTEGER);`)
+    db.exec(`CREATE TABLE IF NOT EXISTS approval(scope TEXT,plan TEXT,id TEXT,revision INTEGER,state TEXT,attempts INTEGER,next INTEGER,spec TEXT,
+      PRIMARY KEY(scope,plan,id,revision));
+      CREATE TABLE IF NOT EXISTS strict_gate(
+      scope TEXT,plan TEXT,capability TEXT,id TEXT,revision INTEGER,
+      PRIMARY KEY(scope,plan,capability,id,revision));`)
     return new Store(db, scope)
   } catch (e) {
     db.close()
@@ -116,6 +134,70 @@ export class Store {
       .get(this.scope) as Progress | undefined
   }
 
+  approval(plan: string, p: Point) {
+    return this.db
+      .prepare("SELECT * FROM approval WHERE scope=? AND plan=? AND id=? AND revision=?")
+      .get(this.scope, plan, p.id, p.revision) as Approval | undefined
+  }
+  reviews(plan: string, state: string, limit = 100, offset = 0) {
+    return this.db
+      .prepare("SELECT * FROM approval WHERE scope=? AND plan=? AND state=? ORDER BY rowid LIMIT ? OFFSET ?")
+      .all(this.scope, plan, state, limit, offset) as Approval[]
+  }
+  accept(plan: string, p: Point) {
+    this.transaction(() => {
+      if (
+        !this.db
+          .prepare(
+            "UPDATE approval SET state='accepted' WHERE scope=? AND plan=? AND id=? AND revision=? AND state='pending'",
+          )
+          .run(this.scope, plan, p.id, p.revision).changes
+      )
+        throw new Error("Not pending review")
+      if (!this.reviews(plan, "pending", 1).length)
+        this.db
+          .prepare(
+            "UPDATE progress SET state=CASE WHEN position<total THEN 'pending' ELSE 'reviewed' END WHERE scope=? AND state='awaiting_review'",
+          )
+          .run(this.scope)
+    })
+  }
+  track(p: Point, link: ReviewLink) {
+    const old = link.original && this.approval(link.plan, link.original)
+    if (old)
+      this.db
+        .prepare("UPDATE approval SET state='superseded',next=? WHERE scope=? AND plan=? AND id=? AND revision=?")
+        .run(p.revision, this.scope, link.plan, old.id, old.revision)
+    this.db
+      .prepare("INSERT OR IGNORE INTO approval VALUES (?,?,?,?,'pending',?,NULL,?)")
+      .run(this.scope, link.plan, p.id, p.revision, old?.attempts ?? 0, link.spec)
+  }
+
+  metrics(config: string, metrics: Record<string, number>) {
+    this.db
+      .prepare("UPDATE progress SET config=? WHERE scope=? AND state='running'")
+      .run(JSON.stringify({ ...JSON.parse(config), metrics }), this.scope)
+  }
+
+  gates(plan: string) {
+    return new Set(
+      this.db
+        .prepare("SELECT DISTINCT capability FROM strict_gate WHERE scope=? AND plan=?")
+        .all(this.scope, plan)
+        .map((r) => String(r.capability)),
+    )
+  }
+
+  hold(gate: Gate, p: Point) {
+    this.db
+      .prepare("INSERT OR IGNORE INTO strict_gate VALUES(?,?,?,?,?)")
+      .run(this.scope, gate.plan, gate.capability, p.id, p.revision)
+  }
+
+  private releasePilot(p: Point) {
+    this.db.prepare("DELETE FROM strict_gate WHERE scope=? AND id=? AND revision=?").run(this.scope, p.id, p.revision)
+  }
+
   begin(p: Progress, ids: string[]) {
     this.transaction(() => {
       // A host permission prompt can keep preflight open for minutes. Honor
@@ -148,14 +230,36 @@ export class Store {
       .run(position, state, this.scope)
   }
 
-  dispatch(id: string, fingerprint: string, parent?: Point) {
+  dispatch(id: string, fingerprint: string, parent?: Point, gate?: Gate, gif = false, correction?: Point) {
     return this.transaction(() => {
       if (this.retryAfterMs() > 0) throw new Error("Rate limited")
       const changed = this.db
         .prepare("UPDATE progress SET submitted=submitted+1 WHERE scope=? AND state='running' AND submitted<budget")
         .run(this.scope)
       if (!changed.changes) throw new Error("Batch is stopped or out of budget")
-      return this.start(id, fingerprint, parent)
+      const point = this.start(id, fingerprint, parent)
+      if (correction) {
+        const progress = this.progress()
+        if (
+          !progress ||
+          !this.db
+            .prepare(
+              "UPDATE approval SET attempts=attempts+1,next=? WHERE scope=? AND plan=? AND id=? AND revision=? AND state='pending' AND attempts<?",
+            )
+            .run(
+              point.revision,
+              this.scope,
+              progress.sha,
+              id,
+              correction.revision,
+              JSON.parse(progress.config).maxCorrections,
+            ).changes
+        )
+          throw new Error("Correction allowance exhausted")
+      }
+      if (gate) this.hold(gate, point)
+      this.saveDetails(point, { format: gif ? "gif" : "png" })
+      return point
     })
   }
 
@@ -172,7 +276,7 @@ export class Store {
   overview(limit: number, offset: number) {
     return this.db
       .prepare(`SELECT r.* FROM revision r JOIN
-      (SELECT id,max(revision) AS rev,min(rowid) AS first_seen FROM revision WHERE scope=? AND state='done' GROUP BY id) latest
+      (SELECT id,max(revision) AS rev,min(rowid) AS first_seen FROM revision WHERE scope=? AND state='done' AND file NOT LIKE '%.gif' GROUP BY id) latest
       ON r.id=latest.id AND r.revision=latest.rev
       LEFT JOIN asset_order a ON a.id=r.id AND a.scope=r.scope
       WHERE r.scope=? ORDER BY a.rowid, latest.first_seen LIMIT ? OFFSET ?`)
@@ -248,6 +352,17 @@ export class Store {
       .get(this.scope, id, fingerprint) as Revision | undefined
   }
 
+  equivalent(id: string, keys: string[]) {
+    for (const key of keys) {
+      const row = this.db
+        .prepare(
+          "SELECT id FROM revision WHERE scope=? AND fingerprint=? AND id<>? AND state IN ('done','running','unknown') ORDER BY rowid LIMIT 1",
+        )
+        .get(this.scope, key, id)
+      if (row) return String(row.id)
+    }
+  }
+
   start(id: string, fingerprint: string, parent?: Point) {
     const result = this.db
       .prepare(`INSERT INTO revision(scope,id,revision,fingerprint,parent,state)
@@ -258,17 +373,31 @@ export class Store {
     return { id, revision: Number(result.revision) }
   }
 
-  failed(p: Point, state: "unknown" | "rejected") {
-    this.db
-      .prepare("UPDATE revision SET state=? WHERE scope=? AND id=? AND revision=? AND state='running'")
-      .run(state, this.scope, p.id, p.revision)
+  failed(p: Point, state: "unknown" | "rejected", kind?: string) {
+    this.transaction(() => {
+      this.db
+        .prepare("UPDATE revision SET state=? WHERE scope=? AND id=? AND revision=? AND state='running'")
+        .run(state, this.scope, p.id, p.revision)
+      if (state === "rejected") this.releasePilot(p)
+      if (kind) this.saveDetails(p, { format: this.details(p).format, failureKind: kind })
+    })
   }
 
-  details(p: Point): ImageGenerationDetails {
+  details(p: Point): Details {
     const info = this.db
       .prepare("SELECT details FROM provider_receipt WHERE scope=? AND id=? AND revision=?")
       .get(this.scope, p.id, p.revision)
-    return info ? JSON.parse(String(info.details)) : {}
+    if (!info) return {}
+    const details = JSON.parse(String(info.details))
+    delete details.requestId
+    delete details.generationId
+    return details
+  }
+
+  private saveDetails(p: Point, details: Details) {
+    this.db
+      .prepare("INSERT OR REPLACE INTO provider_receipt VALUES (?,?,?,?)")
+      .run(this.scope, p.id, p.revision, JSON.stringify(details))
   }
 
   complete(
@@ -279,7 +408,8 @@ export class Store {
     height: number,
     review: boolean,
     nativeMismatch = false,
-    details?: ImageGenerationDetails,
+    details?: Details,
+    reviewLink?: ReviewLink,
   ) {
     this.transaction(() => {
       const result = this.db
@@ -287,10 +417,9 @@ export class Store {
       WHERE scope=? AND id=? AND revision=? AND state IN ('running','unknown')`)
         .run(file, sha, width, height, nativeMismatch ? 2 : Number(review), this.scope, p.id, p.revision)
       if (!result.changes) throw new Error("Receipt conflict")
-      if (details)
-        this.db
-          .prepare("INSERT INTO provider_receipt VALUES (?,?,?,?)")
-          .run(this.scope, p.id, p.revision, JSON.stringify(details))
+      if (!nativeMismatch) this.releasePilot(p)
+      if (details) this.saveDetails(p, details)
+      if (reviewLink) this.track(p, reviewLink)
     })
   }
 

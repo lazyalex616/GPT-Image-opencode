@@ -41,7 +41,31 @@ Start with a request like “Draw a folded paper boat with a transparent backgro
 | `gpt_imagegen_gif`  | Ask GPT for a looping GIF of the boat rocking on water.                       |
 | `gpt_image_convert` | Export a copy at 320 × 180 WebP, under 80 KB.                                 |
 
-### Long prompts in 0.5.1
+### Check the service before a batch
+
+Ask OpenCode to run `gpt_image_review` with `{"mode":"health"}`. The result includes the bundled engine version and hashes, optional executables, storage and active queue limits. `checkLogin: true` explicitly checks for a compatible host credential. The host may only expose a partial tool list. `mode: "capabilities"` lists plugin parameters alongside outcomes observed in the current project and route. It cannot enumerate an account's private server settings. Both checks use zero generation requests.
+
+To spend one generation on a controlled test, run `gpt_image_review` with the following arguments. Among the review modes, only `probe` sends a generation request, and it requires `maxCalls: 1`. Set the exact shape in `nativeSize` and inspect the decoded file. A missing or mismatched model label leaves the requested version unconfirmed. The direct route omits implicit model, quality and size fields. Proxy defaults remain compatible. Override with `omitDefaults` if necessary.
+
+```json
+{
+  "mode": "probe",
+  "probe": { "model": "gpt-image-2.6-sunburst", "nativeSize": "3840x2160", "nativeQuality": "max" },
+  "maxCalls": 1,
+  "out": "landscape.png"
+}
+```
+
+A strict batch tries one job per capability group before admitting the rest. An unmet pilot pauses that group across resume. Use `autoReview: true` for an agent-reviewed sample, `maxCorrections` to cap revisions per item and `maxTotalRequests` to include corrections in the batch budget. `action: "review"` lists pending checks. Accept the specific ID and revision or send explicit feedback for a single edit. Originals stay available. [Batch examples](docs/batch-roadmap.md) cover continuation and recovery.
+
+### Editing with a guide or a previous image
+
+- Use `images` and `referenceRoles` for identity, product and layout references. Share a `preset` between related jobs. Describe invariants in `preserve`, requested changes in `changes` and literal text in `text`. An edit inherits transparent pixels from the first source unless overridden. Ask a vision-capable agent to check logos and exact text.
+- Supply one matching PNG via `mask` (transparent edit region) or `markup` (annotation). The default appends it as a positioning reference and explains it to GPT. Reserve one of the five reference slots. `guideMode: "native"` sends the experimental field directly. It missed the marked circle in controlled subscription edits. Review the original and output before accepting either path.
+- For a short edit sequence opt into `keepEditContext: true`. If the service returns a state, pass the resulting receipt ID as `continueFrom` with the unmodified saved PNG first in `images`. State stays in bounded process memory and expires. Use the same project and ChatGPT connection. Resume by file alone if the state is unavailable. An accepted state does not prove it affected the result.
+- For a new native GIF, `motion` describes camera, loop and action. Request `background: "transparent"` if needed. `editGif` sends two or three sampled PNGs (first, middle and last) to generate a new GIF. The tool checks timing, dimensions and actual transparency. Local `sourceGif` processing remains separate.
+
+### Long prompts
 
 A still, native GIF or individual batch job can use **32,000 Unicode code points** across the prompt and its labeled instructions. A 527-character style fits. Aim for 8,000 characters each for style and character, 1,000 per palette entry, 2,000 per exclusion and 4,000 per reference role. These are suggestions. Each field can use the available space in the combined prompt. Palette and exclusion lists accept 64 entries each.
 
@@ -84,7 +108,7 @@ The plugin preserves the content and reports the excess before submitting a requ
 
 The subscription service decides which model, size and quality it returns. In tests, a 3840 × 2160 Sunburst request returned 1672 × 941, medium quality, labeled `gpt-image-2-codex`. That label does not identify a particular 2.6 variant. A local 4K export is always labeled as a conversion.
 
-`nativeSize` overrides the shape hint. Both edges must be multiples of 16, at most 3840 pixels, aspect ratio up to 3:1, with 655,360 to 8,294,400 pixels in total. `nativeQuality` accepts low, medium or high. Model hints include `gpt-image-2`, `gpt-image-2.6` and its `-sunburst` and `-flare` variants. Omit the model if you care only about pixels. With `requireNative`, unmet or unconfirmed requirements set `nativeSatisfied` to false. The actual source stays on disk and no conversion or retry follows.
+`nativeSize` overrides the shape hint. Both edges must be multiples of 16, at most 3840 pixels, aspect ratio up to 3:1, with 655,360 to 8,294,400 pixels in total. `nativeQuality` accepts low, medium, high, xhigh or max. Model hints include `gpt-image-2`, `gpt-image-2.6` and its `-sunburst` and `-flare` variants. Omit the model if you care only about pixels. With `requireNative`, unmet or unconfirmed requirements set `nativeSatisfied` to false. The actual source stays on disk and no conversion or retry follows.
 
 ### Review existing work
 
@@ -130,6 +154,8 @@ Grids can have up to 240 rows or columns and 256 cells total. Select 2–240 fra
 
 ## Limits and privacy
 
-Default concurrency is 3. Keep it at 1–3 on small laptops. An explicit ceiling up to 32 is available for batch work. The service can rate-limit requests at any level. Automatic redraws require both `redraws` and `maxRedraws`, defaulting to zero and capped at two. Errors with uncertain outcomes never trigger an automatic replay. Existing outputs are preserved under versioned filenames. External directories require host authorization.
+The host shares scheduling and temporary throttling per route in `~/.local/state/gpt-image-opencode/requests.sqlite` or the configured `batchStateDir`. Use a private local directory and separate it for separate accounts. The journal holds technical receipts and temporarily retains original bytes while saving or after a save failure. After successful delivery it clears those bytes. Use `gpt_image_review` with `mode: "history"`, then `{"mode":"recover","receiptId":"…","out":"restored.png"}` for a recoverable original. If an outcome is unknown, inspect the folder and history before considering a new request. Enable `deduplicate: true` to reject simultaneous identical requests in the same project. No background retry service runs.
+
+The default `balanced` profile chooses 1–3 concurrent requests. Set `profile` to `eco` for one and no default previews, `performance` for eight or `adaptive` for a memory-based ceiling up to 32. An explicit `concurrency` overrides this choice. An explicit ceiling up to 32 is available for batch work. The service can rate-limit requests at any level. Automatic redraws require both `redraws` and `maxRedraws`, defaulting to zero and capped at two. Errors with uncertain outcomes never trigger an automatic replay. Existing outputs are preserved under versioned filenames. External directories require host authorization.
 
 The optional `baseURL` proxy receives the prompt and references, never the host's ChatGPT credentials. Leave it unset for direct subscription access. `enginePath` or `GPT_IMAGE_BIN` can point to a matching absolute executable. Set `convert: false` to disable the standalone converter. See [NOTICE](NOTICE.md) for credits.

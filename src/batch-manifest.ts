@@ -2,7 +2,7 @@ import { z } from "zod"
 import { digest, type Progress } from "./batch-store"
 import { briefFields } from "./brief"
 import { filePath, modelHint, nativeFields } from "./options"
-import { deliverySize, type ImageSize, inferSize, sizeHint } from "./size"
+import { deliverySize, dimensions, type ImageSize, inferSize, sizeHint } from "./size"
 import { validationMessage } from "./validation"
 
 // Names are opaque database keys, not path components. Keep them byte-for-byte stable.
@@ -29,6 +29,10 @@ const defaults = z.strictObject({
   ...briefFields,
   model: modelHint,
   ...nativeFields,
+  nativeSize: dimensions.optional(),
+  complexity: z.enum(["low", "medium", "high"]).optional(),
+  frame_count: z.int().min(2).max(16).optional(),
+  frame_duration_ms: z.int().min(20).max(2000).optional(),
   size: sizeHint.optional(),
   background: z.enum(["opaque", "transparent"]).optional(),
   alpha: z.boolean().optional(),
@@ -42,7 +46,7 @@ const jobSchema = defaults.extend({
     .string()
     .max(32000)
     .refine((s) => !!s.trim()),
-  out: output,
+  out: filePath.regex(/\.(png|webp|jpe?g|gif)$/i),
   parent: z
     .strictObject({ id: name, revision })
     .optional()
@@ -62,7 +66,7 @@ const manifest = z.strictObject({ defaults: defaults.optional(), presets, jobs: 
 export const schema = z.strictObject({
   batch: name.describe("Stable local batch name. Never include secrets."),
   action: z
-    .enum(["run", "history", "restore", "reconcile", "status", "pause", "resume", "cancel", "overview"])
+    .enum(["run", "history", "restore", "reconcile", "status", "pause", "resume", "cancel", "overview", "review"])
     .optional()
     .describe(
       "Default run. Resume an external manifest or resubmit inline jobs. Use overview for a local PNG contact sheet.",
@@ -86,6 +90,16 @@ export const schema = z.strictObject({
     .optional()
     .describe("Starting zero-based index of selected jobs. Use resume to continue automatically."),
   concurrency: z.int().min(1).max(32).optional(),
+  priority: z
+    .enum(["interactive", "normal", "background"])
+    .optional()
+    .describe("Batch priority in the shared scheduler. Defaults to background."),
+  duplicatePolicy: z
+    .enum(["allow", "skip", "reject"])
+    .optional()
+    .describe(
+      "Compare equivalent generation requests in this batch including prior segments. Default allow. Skip does not create a second file.",
+    ),
   startIntervalMs: z
     .int()
     .min(0)
@@ -94,6 +108,24 @@ export const schema = z.strictObject({
     .describe("Minimum time between batch slot launches in milliseconds."),
   maxCalls: z.int().min(0).max(100).optional().describe("Maximum new requests this call. Zero is a dry run."),
   budget: z.int().min(1).max(10000).optional().describe("Cumulative request ceiling for the current plan."),
+  autoReview: z
+    .boolean()
+    .optional()
+    .describe("Pause for agent review of the first sample and subsequent segments. No automatic redraw."),
+  maxTotalRequests: z.int().min(1).max(10000).optional(),
+  maxCorrections: z.int().min(0).max(3).optional(),
+  preferEdit: z.boolean().optional(),
+  preserveOriginal: z.literal(true).optional().describe("Original files are always preserved."),
+  decision: z.enum(["accept", "revise"]).optional(),
+  feedback: z
+    .string()
+    .trim()
+    .min(1)
+    .max(32000)
+    .optional()
+    .describe(
+      "For revise only. Edits use the old PNG or sampled GIF stills. Supply the complete prompt when generating again.",
+    ),
   localOnly: z.boolean().optional().describe("Reuse and export existing assets without requesting new images."),
   select: z.array(name).min(1).max(100).optional().describe("Target these asset IDs only."),
   rework: name
@@ -106,15 +138,23 @@ export const schema = z.strictObject({
   page: z.int().min(1).max(100000).optional(),
   pageSize: z.int().min(1).max(100).optional(),
   out: filePath
-    .regex(/\.png$/i)
+    .regex(/\.(png|gif)$/i)
     .optional()
-    .describe("Restore or overview destination, or user-confirmed PNG for reconciliation."),
+    .describe("Restore or reconcile using the original PNG/GIF format. Overview requires PNG."),
   cols: z.int().min(1).max(16).optional(),
 })
 export type Input = z.infer<typeof schema>
-export type Job = z.infer<typeof jobSchema> & { size: ImageSize }
+export type Job = z.infer<typeof jobSchema> & { size: ImageSize; editGif?: string }
 export type Export = z.infer<typeof extra>
-type Plan = { jobs: Job[]; progress: Progress; rework?: string; labels: string[] }
+export type Plan = {
+  jobs: Job[]
+  progress: Progress
+  rework?: string
+  labels: string[]
+  priority: NonNullable<Input["priority"]>
+  duplicatePolicy: NonNullable<Input["duplicatePolicy"]>
+  autoReview: boolean
+}
 
 export function batchValidation(error: z.ZodError, input: unknown) {
   const issue = error.issues[0]
@@ -149,7 +189,8 @@ function parseManifest(source: { file: string; data: Buffer }) {
 
 export function segment(args: Input, previous: Progress | undefined, source?: { file: string; data: Buffer }): Plan {
   const resume = args.action === "resume"
-  const saved: Pick<Input, "segmentSize" | "select" | "rework"> = resume && previous ? JSON.parse(previous.config) : {}
+  const saved: Pick<Input, "segmentSize" | "select" | "rework" | "priority" | "duplicatePolicy"> =
+    resume && previous ? JSON.parse(previous.config) : {}
   if (resume && !previous) throw new Error("No previous plan. Use run first.")
   if (resume && (args.offset != null || args.select || args.rework))
     throw new Error("Use run to change offset or selection")
@@ -157,7 +198,8 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
   const rework = args.rework ?? saved.rework
   if (rework && !select) throw new Error("Rework requires an explicit selection")
   const segmentSize = args.segmentSize ?? saved.segmentSize ?? 100
-  const config = JSON.stringify({ segmentSize, select, rework })
+  const priority = args.priority ?? saved.priority ?? "background"
+  const duplicatePolicy = args.duplicatePolicy ?? saved.duplicatePolicy ?? "allow"
   let input = { jobs: args.jobs, defaults: args.defaults, presets: args.presets }
   if (source) {
     if (args.jobs || args.defaults || args.presets || args.maxCalls == null)
@@ -184,6 +226,22 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
   const file = source?.file ?? ""
   const sha = digest(JSON.stringify([file, source ? digest(source.data) : input, select, rework]))
   const same = previous?.sha === sha
+  const prior: Input = same ? JSON.parse(previous.config) : {}
+  const autoReview = prior.autoReview === true || args.autoReview === true
+  const maxCorrections = args.maxCorrections ?? prior.maxCorrections ?? 0
+  const preferEdit = args.preferEdit ?? prior.preferEdit ?? true
+  const maxTotalRequests = args.maxTotalRequests ?? prior.maxTotalRequests ?? 10000
+  const config = JSON.stringify({
+    segmentSize,
+    select,
+    rework,
+    priority,
+    duplicatePolicy,
+    autoReview,
+    maxCorrections,
+    preferEdit,
+    maxTotalRequests,
+  })
   if (resume && !same) throw new Error("Manifest changed. Review it and use run for a new plan.")
   const position = resume ? (previous?.position ?? 0) : (args.offset ?? 0)
   if (!resume && position >= total) throw new Error("Offset exceeds selected jobs")
@@ -198,6 +256,26 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
     const merged = { ...inherited, ...job }
     if (job.alpha != null && job.background == null) delete merged.background
     if (job.background != null && job.alpha == null) delete merged.alpha
+    if (/\.gif$/i.test(job.out)) {
+      if (merged.nativeSize && !merged.nativeSize.split("x").every((v) => Number(v) >= 16 && Number(v) <= 2048))
+        throw new Error(`${label}.nativeSize: GIF edges must be 16–2048 pixels`)
+      if (
+        merged.output_format ||
+        merged.fit ||
+        merged.trim ||
+        merged.maxBytes ||
+        merged.export_quality ||
+        merged.resolution ||
+        merged.exports?.length ||
+        merged.cutout
+      )
+        throw new Error(`${label}. Native GIF jobs cannot use still image delivery options or cutouts.`)
+      merged.size ??= "1254x1254"
+    } else if (!nativeFields.nativeSize.safeParse(merged.nativeSize).success) {
+      throw new Error(`${label}.nativeSize is outside the still-image size limits`)
+    } else if (merged.frame_count || merged.frame_duration_ms || merged.motion) {
+      throw new Error(`${label}. Frame and motion settings require a GIF job.`)
+    }
     merged.size ??= inferSize(merged.nativeSize ?? merged.resolution)
     if (!merged.size)
       throw new Error(
@@ -208,6 +286,14 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
     return { ...merged, size: merged.size }
   })
   const submitted = same ? previous.submitted : 0
-  const budget = args.budget ?? (same ? previous.budget : 10000)
-  return { jobs, labels, rework, progress: { file, sha, config, total, position, submitted, budget, state: "running" } }
+  const budget = Math.min(args.budget ?? (same ? previous.budget : 10000), maxTotalRequests)
+  return {
+    jobs,
+    labels,
+    rework,
+    priority,
+    duplicatePolicy,
+    autoReview,
+    progress: { file, sha, config, total, position, submitted, budget, state: "running" },
+  }
 }

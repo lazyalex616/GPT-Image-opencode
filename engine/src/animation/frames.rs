@@ -136,6 +136,9 @@ impl<'a> Source<'a> {
                     image.dimensions() == self.first.dimensions(),
                     "all input images must have the same oriented size"
                 );
+                if self.inset == 0 {
+                    return self.prepare(image);
+                }
                 (0, 0, &image)
             }
             _ => (
@@ -161,7 +164,10 @@ impl<'a> Source<'a> {
                 cut(y, self.grid.1, source.height()),
             )
         };
-        let mut cell = imageops::crop_imm(source, left, top, w, h).to_image();
+        self.prepare(imageops::crop_imm(source, left, top, w, h).to_image())
+    }
+
+    fn prepare(&self, mut cell: RgbaImage) -> Result<RgbaImage> {
         if let Some(rgb) = self.key {
             let tolerance = u16::from(self.req.tolerance.unwrap_or(60));
             for pixel in cell.pixels_mut() {
