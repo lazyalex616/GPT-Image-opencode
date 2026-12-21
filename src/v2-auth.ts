@@ -1,4 +1,5 @@
 import type { Context } from "@opencode/plugin/promise/plugin"
+import { SignInError } from "./codex"
 import type { OpenAIAuth } from "./types"
 
 export async function loadOpenAIAuth(
@@ -11,8 +12,13 @@ export async function loadOpenAIAuth(
     credential.type !== "oauth" ||
     (credential.methodID !== "chatgpt-browser" && credential.methodID !== "chatgpt-headless")
   ) {
-    const method = credential.type === "oauth" ? credential.methodID : credential.type
-    throw new Error(
+    const method =
+      credential.type === "oauth"
+        ? credential.methodID === "chatgpt-token-sharing"
+          ? "chatgpt-token-sharing"
+          : "other"
+        : credential.type
+    throw new SignInError(
       `The OpenAI connection's sign-in method (${method}) cannot generate images. In OpenCode, connect OpenAI and choose "Codex browser (legacy)" or "Codex device code (legacy)".`,
     )
   }

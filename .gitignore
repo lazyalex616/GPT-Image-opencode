@@ -4,3 +4,10 @@ dist/
 .DS_Store
 *.tsbuildinfo
 bun.lock
+engine/target/
+artifacts/
+*.tgz
+*.tar.gz
+*.zip
+*.gif
+*.mp4

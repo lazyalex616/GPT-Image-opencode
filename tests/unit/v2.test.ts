@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import type { Context } from "@opencode/plugin/promise/plugin"
@@ -14,7 +14,7 @@ const originalAuthContent = process.env.OPENCODE_AUTH_CONTENT
 let dir: string
 
 beforeEach(async () => {
-  dir = await mkdtemp(path.join(os.tmpdir(), "v2-"))
+  dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "v2-")))
 })
 
 afterEach(async () => {
@@ -28,6 +28,7 @@ type Connection = Context["integration"]["connection"]
 type Credential = NonNullable<Awaited<ReturnType<Connection["resolve"]>>>
 type TestHost = Pick<Connection, "active" | "resolve"> & {
   options?: Context["options"]
+  modelInput?: string[]
   getSession: Context["session"]["get"]
 }
 
@@ -54,6 +55,9 @@ async function registerTool(host: TestHost, directory: string): Promise<Info> {
     },
     integration: { connection: { active: host.active, resolve: host.resolve } },
     session: { get: host.getSession },
+    model: {
+      list: async () => ({ data: [{ providerID: "fixture", id: "chat", capabilities: { input: host.modelInput } }] }),
+    },
   } as unknown as Context
   await setup(context)
   const tool = registered.find((entry) => entry.name === "gpt_imagegen")
@@ -62,6 +66,37 @@ async function registerTool(host: TestHost, directory: string): Promise<Info> {
 }
 
 describe("setup", () => {
+  test.each([
+    { vision: true, preview: undefined, expected: true },
+    { vision: true, preview: false, expected: false },
+    { vision: false, preview: true, expected: false },
+  ])("vision=$vision and preview=$preview returns an attachment: $expected", async ({ vision, preview, expected }) => {
+    const tool = await registerTool(
+      {
+        options: { baseURL: "https://mock.example.test", preview },
+        active: async () => undefined,
+        resolve: async () => undefined,
+        getSession: async () =>
+          ({ ...createSession(dir), model: { id: "chat", providerID: "fixture" } }) as unknown as ReturnType<
+            typeof createSession
+          >,
+        modelInput: vision ? ["text", "image"] : ["text"],
+      },
+      dir,
+    )
+    globalThis.fetch = mock(async () => Response.json({ data: [{ b64_json: PNG_BASE64 }] })) as unknown as typeof fetch
+    const result = await tool.execute({ prompt: "example", size: "1254x1254", out: "result.png" }, {
+      sessionID: "fixture",
+    } as unknown as ToolContext)
+    if (expected)
+      expect(result.content).toMatchObject([
+        { type: "text" },
+        { type: "file", uri: expect.stringContaining("data:image/png;base64,") },
+      ])
+    else expect(typeof result.content).toBe("string")
+    expect(JSON.stringify(result.metadata)).not.toContain("base64")
+  })
+
   test("uses ChatGPT OAuth credentials and returns the saved image's content and metadata (#136)", async () => {
     const access = "tok"
     const accountId = "acct"
@@ -88,8 +123,8 @@ describe("setup", () => {
 
     const savedPath = path.join(dir, out)
     expect(await readFile(savedPath)).toEqual(PNG_BUFFER)
-    expect(result).toEqual({
-      content: `Generated image saved to ${savedPath}. The image is 1x1 pixels.`,
+    expect(result).toMatchObject({
+      content: expect.stringContaining(`Generated image saved to ${savedPath}. The image is 1x1 pixels.`),
       metadata: { out: savedPath, versioned: false },
     })
     expect(active.mock.calls).toEqual([["openai"]])
@@ -105,7 +140,7 @@ describe("setup", () => {
     })
   })
 
-  test("forwards the abort signal to fetch and propagates cancellation errors (#136)", async () => {
+  test("propagates pre-cancellation without contacting the endpoint (#136)", async () => {
     const error = new DOMException("Generation cancelled", "AbortError")
     const signal = AbortSignal.abort(error)
     const fetchMock = mock(async (_url: string, _init: RequestInit) => {
@@ -128,8 +163,7 @@ describe("setup", () => {
     } as ToolContext)
 
     await expect(result).rejects.toBe(error)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock.mock.calls[0][1].signal).toBe(signal)
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   test("registers the shared description and schema as plain JSON Schema (#136)", async () => {

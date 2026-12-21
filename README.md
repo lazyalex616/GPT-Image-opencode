@@ -1,170 +1,55 @@
-# opencode-gpt-imagegen
+# GPT-Image-opencode
 
-> **🎉 Starting with `1.2.1`, this plugin supports both OpenCode V1 and V2!** Sorry for the long wait. On V2, sign in to OpenAI with **Codex browser (legacy)** or **Codex device code (legacy)**, because **Sign in with ChatGPT** cannot generate images. See [Installation](#installation) and the [release notes](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen/releases/tag/v1.2.1).
+Generate and edit images with an existing ChatGPT connection in OpenCode. The Rust engine validates every generated PNG, preserves earlier versions and handles local exports. A vision-capable OpenCode 2 agent can review a small preview before handing over the file.
 
-> **📣 `1.0.0` changes how `gpt_imagegen` is used.** `size` now accepts only seven fixed sizes, and `quality` is removed. See the [release notes](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen/releases/tag/v1.0.0) for all changes.
+[Releases](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [CLI](engine/README.md) · [Batch research](docs/batch-roadmap.md) · [Contributing](CONTRIBUTING.md)
 
-> **📣 OpenAI API key support is on hold.** This plugin uses Codex OAuth with a ChatGPT subscription. If you need API key support, please share your use case in [#120](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen/issues/120).
+## 安装
 
-<p align="center"><img src="./ogp.png" alt="opencode-gpt-imagegen" /></p>
-
-> Generate images in [OpenCode](https://opencode.ai) through the Codex image backend with your **ChatGPT subscription**.
-
-[![OpenCode plugin](https://img.shields.io/badge/OpenCode-plugin-blue.svg)](https://opencode.ai/docs/plugins/)
-[![npm version](https://img.shields.io/npm/v/opencode-gpt-imagegen.svg)](https://www.npmjs.com/package/opencode-gpt-imagegen)
-[![CI](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen/actions/workflows/ci.yml/badge.svg)](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen/actions/workflows/ci.yml)
-[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-
-## Highlights
-
-- **Subscription-friendly.** Generations ride on the same Codex backend channel OpenCode already uses for ChatGPT subscription chat — billed against your existing ChatGPT Plus, Pro, or Business plan, not your API credits.
-- **Reference images.** Pass up to five input images alongside the prompt for style guidance, edit targets, or compositing inputs.
-- **Transparent backgrounds.** Ask for a transparent background, a cutout, or background removal, and the agent passes `background: "transparent"` to get an RGBA PNG. The cutout edges can be rough, with a faint semi-transparent halo. For a clean cutout, generate the image on a plain background and remove the background yourself.
-
-## Installation
-
-The same package supports OpenCode V1 (1.18.29 or newer) and V2 (2.0.0 or newer).
-
-For V2, install this plugin with the [OpenCode CLI](https://opencode.ai/v2/docs/plugins/#manage):
-
-```sh
-opencode plugin add opencode-gpt-imagegen
-```
-
-For V1, add this plugin to your [OpenCode config](https://opencode.ai/docs/plugins/) with the singular `plugin` field:
+1. 从 GitHub Releases 下载适合本机的压缩包，核对 SHA256SUMS 后解压到固定目录。Windows 选 win32-x64，Linux 选 linux-x64 或 linux-arm64，macOS 选 darwin-arm64 或 darwin-x64。
+2. 在 OpenCode 2 的 `opencode.jsonc` 中，把原来的 `opencode-gpt-imagegen@latest` 替换为下方的本地插件目录，保留其他配置。示例路径相对于配置文件。请保留 `dist/index.js` 和同目录的 `gpt-image` 或 `gpt-image.exe`。
+3. 使用现有 OpenAI 连接，选择支持图像接口的 Codex browser 或 device code 登录方式。重新加载后用 `opencode plugin list` 确认 `gpt-image-opencode` 已启用。不要让两个插件同时注册 `gpt_imagegen`。
 
 ```json
 {
-  "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-gpt-imagegen"]
+  "plugins": [{ "package": "./installed/gpt-image-opencode/dist", "options": { "concurrency": 3, "maxRedraws": 0 } }]
 }
 ```
 
-OpenCode installs the package automatically. Unless you use a proxy, sign in to OpenAI with Codex OAuth. On V2, run `/connect`, select OpenAI, and choose **Codex browser (legacy)** or **Codex device code (legacy)**. The **Sign in with ChatGPT** option uses token sharing, which [does not support image generation](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
+## 可以这样说
 
-### Sending requests through a proxy
+- 画一把青绿色茶壶贴纸，橙色壶嘴，透明底，正中写 TEA。画完检查实际文字、壶嘴方向和边缘。
+- 参考刚才那张图，把字改成「茶」，保留形状和颜色。对比原图和成品缩略图，指出偏差，保留两个版本。
+- 把这两张图本地导成 320×180 的透明 WebP，完整保留主体，每张不超过 80 KB。
 
-Set `baseURL` if you reach ChatGPT through a gateway rather than signing OpenCode in to ChatGPT yourself, for example a local proxy that holds one or more ChatGPT sign-ins and spreads requests across them. In that setup OpenCode's `auth.json` usually has no ChatGPT sign-in, and calling chatgpt.com directly would bypass the gateway.
+生成和重画会使用所选服务的额度。转换、压缩和校验在本机完成。开启缩略图后，图片会进入当前对话模型的上下文，模型可能与画图账号属于不同服务。处理私密图片时可将 `preview` 设为 `false`。文字、构图和人物细节由支持视觉的 Agent 核对。小字应查看原图，必要时只在授权次数内修正。
 
-On V2, pass options with the package object in your [OpenCode config](https://opencode.ai/v2/docs/plugins/#configure):
+## Tools
 
-```json
-{
-  "plugins": [{ "package": "opencode-gpt-imagegen", "options": { "baseURL": "http://127.0.0.1:3457/v1" } }]
-}
-```
+| Tool                | Contract                                                                                                                                                                                                                                                                                                 |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gpt_imagegen`      | Required `prompt`, `out` ending in .png, and `size`. Optional `images` (up to five), `background` opaque or transparent, `review`, `checkText`, and `redraws`. The result includes the actual output path, dimensions, transparency, per-attempt findings and reported quality and usage when available. |
+| `gpt_image_convert` | Local conversion of 1–16 `inputs` into `outDir` as `png`, `jpeg` or `webp`. Use `size` or `preset`, `fit` (cover, contain or stretch), `background`, `quality` and `maxBytes`. Files are individually versioned. Check the list of failures on partial success.                                          |
 
-On V1, use the package-and-options tuple:
+The original seven size hints are 1254x1254, 1536x1024, 1024x1536, 1448x1086, 1086x1448, 1672x941 and 941x1672. The subscription backend chooses its output. Only the aspect and size request in the prompt guide it. A 4K preset produces a local resize. It makes no claim of native 4K generation.
 
-```json
-{
-  "plugin": [["opencode-gpt-imagegen", { "baseURL": "http://127.0.0.1:3457/v1" }]]
-}
-```
+Static PNG, JPEG and WebP references are fully decoded before upload. The plugin permits 12 MiB per input and 24 MiB total for a generation. Native limits include 16,777,216 pixels per file. A request with references uses the edits route. During conversion the re-encoded image omits source metadata. An original generated image retains its exact bytes.
 
-With `baseURL` set, the plugin skips authentication lookup and sends the proxy no credentials on both versions. It sends the same requests it would send to ChatGPT, to `<baseURL>/images/generations`, or to `<baseURL>/images/edits` when reference images are given. Your proxy works with this option if it:
+## Review and reliability
 
-- accepts those two `POST` routes without an `Authorization` header;
-- forwards the JSON body unchanged to the Codex images endpoints (`https://chatgpt.com/backend-api/codex/images/generations` and `/edits`), signed in with a ChatGPT account. The body has `prompt`, `model`, `quality`, `size` and `background`, plus `images` (a list of `{ "image_url": "data:..." }`) for edits;
-- answers with the backend's JSON, in which `data[0].b64_json` holds the PNG. Any non-2xx status is reported as an error together with the start of the response body.
+- On OpenCode 2 the agent gets a thumbnail up to 256 px for known vision models. Set `preview: true` for unknown vision capabilities or `false` to disable. Known text-only models and the V1 adapter get text only. Explicit `review: true` adds at most the first two reference thumbnails for comparison. `checkText` gives the agent exact strings for visual review. The engine has no OCR model.
+- The engine checks completeness, decoded size and actual transparent pixels. A mismatch beyond one pixel or unexpected transparency can trigger bounded redraws. Both plugin option `maxRedraws` and request `redraws` must permit them. Each defaults to zero and the lower value wins, up to two. Each attempt gets its own file. Visual corrections are directed by the agent and count toward the user's overall budget.
+- One plugin instance runs up to `concurrency` tasks (1–8, default 3) with 96 waiting slots. Waiting calls are cancellable. The HTTP timeout `timeoutMs` defaults to 180000 per attempt. No automatic replay of an unknown outcome, a transport failure, a malformed image, or a rate limit. Check for saved files before resubmitting.
+- Independent writers use collision-safe names from the requested name through `-v999`. No silent file replacement. Keep trusted local directories for source and output. The host controls external directory access.
+- The optional `baseURL` proxy must implement the Codex image routes and is sent the prompt and reference data without ChatGPT credentials. No automatic fallback. Install only trusted builds. Engine overrides via `enginePath` or `GPT_IMAGE_BIN` must be absolute. Disable local tool registration with `convert: false`.
 
-The request takes as long as the backend needs to draw the image, often 30 seconds or more, so the proxy must not time it out early.
+## Milestones
 
-### Updating the plugin
+| Version      | Delivery                                                                                                           |
+| ------------ | ------------------------------------------------------------------------------------------------------------------ |
+| 0.1          | OpenCode V1/V2 adapter, Rust validation and atomic publication, cancellation, bounded transport and error handling |
+| 0.2          | Local image CLI, batch conversion, compression, metadata removal on export, presets and thumbnails                 |
+| 0.3          | Vision review, reference comparison, text checklist, bounded technical redraws, platform archives                  |
+| 0.4 research | Offline scheduler, revision and recovery design. The release has no live manifest-driven generation tool.          |
 
-On V2, update this plugin with the OpenCode CLI:
-
-```sh
-opencode plugin update opencode-gpt-imagegen
-```
-
-See [OpenCode's plugin management guide](https://opencode.ai/v2/docs/plugins/#manage).
-
-On V1, OpenCode caches npm plugins, so restarting it may keep an older version. To update this plugin:
-
-1. Check the `plugin` entry in your OpenCode config. Use `"opencode-gpt-imagegen"` or `"opencode-gpt-imagegen@latest"` to request the latest version. If you pinned a version, remove the version suffix or change it to the version you want to install.
-2. Quit OpenCode completely.
-3. If your entry is unversioned or uses `@latest`, delete the cached directory `~/.cache/opencode/packages/opencode-gpt-imagegen@latest/`.
-4. Restart OpenCode to install the requested version.
-
-If you use an unversioned entry or `@latest` but do not have that directory, see [OpenCode's cache-clearing instructions](https://opencode.ai/docs/troubleshooting/#clear-the-cache) for other cache layouts.
-
-## Usage
-
-Just ask your agent in natural language and `gpt_imagegen` will be picked up.
-
-The four examples below are the **actual prompts and outputs of this repo's e2e test suite** — see [`tests/e2e/gpt_imagegen.test.ts`](./tests/e2e/gpt_imagegen.test.ts) for the assertions. The e2e prompts name the tool and the output path explicitly to keep the test runs predictable. In normal use, you can just describe the image you want.
-
-### Example A — generate
-
-> Use the gpt_imagegen tool to generate an image at character.png. Content: a man wearing a navy-blue samue and a red hachimaki headband, standing in a garden of cherry blossoms in full bloom. Style: hand-drawn 90s Japanese animation style. Size: 1024x1536 (portrait).
-
-<p align="center"><img src="./assets/character.png" alt="Example A output: man in samue, portrait" width="320" /></p>
-
-### Example B — auto-versioning
-
-`gpt_imagegen` never overwrites an existing file: when the `out` path is already taken, it picks `-v2`, `-v3`, … instead.
-
-> Use the gpt_imagegen tool to generate an image at character.png. Content: a woman wearing a yellow yukata and holding a red wagasa parasol, standing in a garden at night with fireflies dancing around her. Style: hand-drawn 90s Japanese animation style. Size: 1536x1024 (landscape).
-
-The previous `character.png` is left untouched; the new image lands at `character-v2.png`.
-
-<p align="center"><img src="./assets/character-v2.png" alt="Example B output: woman in yukata, landscape (auto-versioned)" width="480" /></p>
-
-### Example C — feed existing image files as input
-
-Pass up to five image paths via the `images` argument and the model uses them as references for the next generation — for style guidance, characters to keep, scenes to extend, and so on.
-
-> Use the gpt_imagegen tool to generate an image at together.png. Pass ./character.png and ./character-v2.png in the images argument. Content: the man from Image 1 (navy samue + red hachimaki) and the woman from Image 2 (yellow yukata + red wagasa) standing side by side on the engawa veranda of an old Japanese house, smiling at the viewer. Preserve each character's outfit, hairstyle, and props exactly. Style: hand-drawn 90s Japanese animation style. Size: 1672x941.
-
-<p align="center"><img src="./assets/together.png" alt="Example C output: both characters composed onto an engawa" width="640" /></p>
-
-### Example D — transparent background
-
-Ask for a transparent background, and the agent passes `background: "transparent"` to get an RGBA PNG.
-
-> Use the gpt_imagegen tool to generate an image at sticker.png. Content: a sticker of a red paper lantern with a transparent background. Style: hand-drawn 90s Japanese animation style. Size: 1254x1254.
-
-<p align="center"><img src="./assets/sticker.png" alt="Example D output: red paper lantern sticker with a transparent background" width="320" /></p>
-
-### Sizes
-
-`gpt_imagegen` accepts these seven sizes:
-
-- `1254x1254` (1:1)
-- `1536x1024` (3:2)
-- `1024x1536` (2:3)
-- `1448x1086` (4:3)
-- `1086x1448` (3:4)
-- `1672x941` (16:9)
-- `941x1672` (9:16)
-
-The tool adds the requested dimensions and aspect ratio to the prompt. In our tests with newly generated images ([#107](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen/issues/107#issuecomment-6020015062)), the output closely matched the requested aspect ratio and was about 1.57 megapixels. For example, asking for `2048x1152` in the prompt produced a `1672x941` image at roughly 16:9.
-
-The tool reports the dimensions of the saved image. If you need exact dimensions, generate at the closest aspect ratio, then resize or crop the image with a tool such as ImageMagick.
-
-## How it works
-
-This plugin calls the image generation endpoints of the OpenAI Codex backend (`images/generations`, or `images/edits` when reference images are given), the same endpoints the Codex CLI uses, and writes the returned PNG to disk. V1 reads `OPENCODE_AUTH_CONTENT` first, then OpenCode's `auth.json`. V2 resolves the active OpenAI connection through OpenCode's integration API.
-
-With Codex OAuth, this plugin has the same limits as the Codex CLI's built-in image generation. The backend chooses the model and quality, so the request's `model` and `quality` fields cannot override them. The request's `size` field does not let you set exact pixel dimensions either.
-
-## Contributing
-
-Small bug fixes are welcome as direct pull requests. For features, refactors, or behavior changes, please open an issue first. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
-
-## Disclaimer
-
-This is an **unofficial, third-party** plugin, not affiliated with or endorsed by OpenAI or OpenCode.
-
-It calls the same Codex backend that OpenCode itself uses for ChatGPT subscription chat, through the image generation endpoints that the Codex CLI uses. Use must comply with OpenAI's [Terms of Use](https://openai.com/policies/row-terms-of-use/) and [Usage Policies](https://openai.com/policies/usage-policies/).
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=yuji-hatakeyama%2Fopencode-gpt-imagegen&type=date&legend=bottom-right">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=yuji-hatakeyama/opencode-gpt-imagegen&type=date&theme=dark&legend=bottom-right" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=yuji-hatakeyama/opencode-gpt-imagegen&type=date&legend=bottom-right" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=yuji-hatakeyama/opencode-gpt-imagegen&type=date&legend=bottom-right" />
- </picture>
-</a>
+This independent MIT fork builds on [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). Its npm package and version series are separate from this distribution. See [NOTICE.md](NOTICE.md).

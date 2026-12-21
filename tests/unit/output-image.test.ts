@@ -1,17 +1,17 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { existsSync } from "node:fs"
-import * as fs from "node:fs/promises"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { buildSavedMessage, pickNonOverwritePath, saveGeneratedImage } from "../../src/output-image"
+import { buildSavedMessage, saveGeneratedImage } from "../../src/output-image"
 import { PNG_BASE64, PNG_BUFFER } from "./fixtures"
 
 let dir: string
 
 function useTempDirectory(): void {
   beforeEach(async () => {
-    dir = await mkdtemp(path.join(os.tmpdir(), "out-image-"))
+    dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "out-image-")))
   })
 
   afterEach(async () => {
@@ -20,46 +20,34 @@ function useTempDirectory(): void {
   })
 }
 
-// Place a real PNG at the path so it is occupied; pickNonOverwritePath only checks existence.
-function occupy(p: string): Promise<void> {
-  return writeFile(p, PNG_BUFFER)
-}
-
-describe("pickNonOverwritePath", () => {
+describe("native non-overwrite paths", () => {
   useTempDirectory()
 
-  test("returns the requested path when nothing exists", async () => {
-    const requested = path.join(dir, "image.png")
-    expect(await pickNonOverwritePath(requested)).toBe(requested)
+  test("allows one winner per name when many concurrent writers target the same file", async () => {
+    const files = await Promise.all(Array.from({ length: 12 }, () => saveGeneratedImage("图.jpg.png", dir, PNG_BASE64)))
+    const expected = Array.from({ length: 12 }, (_, i) => path.join(dir, `图.jpg${i ? `-v${i + 1}` : ""}.png`))
+    expect(new Set(files.map((r) => r.savedPath))).toEqual(new Set(expected))
+    for (const file of files) expect(await readFile(file.savedPath)).toEqual(PNG_BUFFER)
   })
 
-  test("appends -v2 when the requested path exists", async () => {
-    const requested = path.join(dir, "image.png")
-    await occupy(requested)
-    expect(await pickNonOverwritePath(requested)).toBe(path.join(dir, "image-v2.png"))
+  test("preserves the requested name and fills the first gap", async () => {
+    for (const name of ["my.photo.png", "my.photo-v2.png", "my.photo-v4.png"])
+      await writeFile(path.join(dir, name), "existing")
+    const result = await saveGeneratedImage("my.photo.png", dir, PNG_BASE64)
+    expect(result.savedPath).toBe(path.join(dir, "my.photo-v3.png"))
+    expect(await readFile(path.join(dir, "my.photo.png"), "utf8")).toBe("existing")
   })
 
-  test("skips to the first free suffix when earlier versions exist", async () => {
-    const requested = path.join(dir, "image.png")
-    await occupy(requested)
-    await occupy(path.join(dir, "image-v2.png"))
-    expect(await pickNonOverwritePath(requested)).toBe(path.join(dir, "image-v3.png"))
-  })
-
-  test("preserves the extension and stem in the versioned name", async () => {
-    const requested = path.join(dir, "my.photo.jpeg")
-    await occupy(requested)
-    expect(await pickNonOverwritePath(requested)).toBe(path.join(dir, "my.photo-v2.jpeg"))
-  })
-
-  test("throws once every version up to the limit is taken", async () => {
-    // maxVersion is lowered to 2 so we can fill the suffix space without writing 999 files.
-    const requested = path.join(dir, "image.png")
-    await occupy(requested)
-    await occupy(path.join(dir, "image-v2.png"))
-    expect(pickNonOverwritePath(requested, 2)).rejects.toThrow(
-      `could not find a non-conflicting filename under ${dir}/image-vN.png (tried up to v2)`,
-    )
+  test("rejects invalid base64, malformed or incomplete PNGs without a partial output", async () => {
+    for (const value of [
+      "",
+      `${PNG_BASE64}!`,
+      Buffer.from("not an image").toString("base64"),
+      PNG_BUFFER.subarray(0, 24).toString("base64"),
+    ]) {
+      await expect(saveGeneratedImage("bad.png", dir, value)).rejects.toThrow()
+      expect(existsSync(path.join(dir, "bad.png"))).toBe(false)
+    }
   })
 })
 
@@ -162,19 +150,14 @@ describe("saveGeneratedImage", () => {
     expect(existsSync(first.savedPath)).toBe(true)
   })
 
-  test("saves into an existing directory even when mkdir rejects it with EEXIST (#121)", async () => {
-    // Bun on Windows before 1.4.0 throws EEXIST for an existing ReadOnly directory such as Desktop.
-    const eexist = Object.assign(new Error("EEXIST: file already exists, mkdir"), { code: "EEXIST" })
-    const mkdirSpy = spyOn(fs, "mkdir").mockRejectedValueOnce(eexist)
+  test("the Rust writer accepts an existing output directory (#121)", async () => {
     const result = await saveGeneratedImage("image.png", dir, PNG_BASE64)
-    expect(mkdirSpy).toHaveBeenCalledWith(dir, expect.anything())
-    expect(result.savedPath).toBe(path.join(dir, "image.png"))
-    const written = await readFile(result.savedPath)
-    expect(written.equals(PNG_BUFFER)).toBe(true)
+    expect(await readFile(result.savedPath)).toEqual(PNG_BUFFER)
   })
 
-  test("rejects with EEXIST when a file occupies the output directory path", async () => {
-    await occupy(path.join(dir, "occupied"))
-    await expect(saveGeneratedImage("occupied/image.png", dir, PNG_BASE64)).rejects.toMatchObject({ code: "EEXIST" })
+  test("fails when a file occupies the output directory path", async () => {
+    await writeFile(path.join(dir, "occupied"), "existing")
+    await expect(saveGeneratedImage("occupied/image.png", dir, PNG_BASE64)).rejects.toThrow()
+    expect(await readFile(path.join(dir, "occupied"), "utf8")).toBe("existing")
   })
 })

@@ -179,13 +179,13 @@ describe("requestCodexImage", () => {
     expect(init.headers).toEqual({ "Content-Type": "application/json", originator: "opencode" })
   })
 
-  test("throws with the status and response body when the request fails", async () => {
+  test("reports status without echoing the untrusted response body", async () => {
     const fetchMock = mock(async (_url: string, _init: RequestInit) => new Response("upstream boom", { status: 500 }))
     globalThis.fetch = fetchMock as unknown as typeof fetch
 
     const act = requestCodexImage({}, loadAuth, imageRequest())
 
-    await expect(act).rejects.toThrow("codex images request failed: 500 upstream boom")
+    await expect(act).rejects.toThrow(/^codex images request failed: 500\. Check the endpoint and request settings\.$/)
   })
 
   test("throws when the response contains no image", async () => {

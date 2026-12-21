@@ -6,7 +6,7 @@ import { setup } from "../../src/v2"
 describe("plugin", () => {
   test("exposes the V1 and V2 adapters under the plugin ID (#136)", () => {
     expect(plugin).toEqual({
-      id: "opencode-gpt-imagegen",
+      id: "gpt-image-opencode",
       server,
       setup,
     })

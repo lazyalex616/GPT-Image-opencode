@@ -1,21 +1,65 @@
 name: Checks
-
 on:
   workflow_call:
-
+permissions:
+  contents: read
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: windows-latest
+            platform: win32-x64
+          - host: ubuntu-24.04
+            platform: linux-x64
+          - host: ubuntu-24.04-arm
+            platform: linux-arm64
+          - host: macos-15-intel
+            platform: darwin-x64
+          - host: macos-15
+            platform: darwin-arm64
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: "24"
+          node-version: "26"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: npm ci
-      - run: npm audit --omit=dev
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: rustup component add rustfmt clippy
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            engine/target
+          key: engine-${{ matrix.platform }}-${{ hashFiles('engine/Cargo.lock') }}-v1
+      - run: npm ci --no-audit
+      - if: matrix.platform == 'linux-x64'
+        run: npm audit --omit=dev
       - run: npm run typecheck
       - run: npm run lint
+      - run: cargo fmt --manifest-path engine/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path engine/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path engine/Cargo.toml
+      - run: npm run build
       - run: npm test
+      - run: npm run test:package
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.platform+"-"+process.arch')" = "${{ matrix.platform }}"
+          mkdir -p artifacts
+          archive="gpt-image-opencode-$(node -p 'require("./package.json").version')-${{ matrix.platform }}.tar.gz"
+          tar -czf "artifacts/$archive" dist package.json README.md LICENSE NOTICE.md engine/README.md docs/batch-roadmap.md CONTRIBUTING.md
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: gpt-image-opencode-${{ matrix.platform }}
+          if-no-files-found: error
+          path: artifacts/*.tar.gz

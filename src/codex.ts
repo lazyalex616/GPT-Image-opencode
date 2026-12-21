@@ -38,7 +38,13 @@ async function resolveImagesTarget(
   if (connection.baseURL) {
     return { baseURL: connection.baseURL, headers: {} }
   }
-  const auth = await loadOpenAIAuth()
+  let auth: Awaited<ReturnType<LoadOpenAIAuth>>
+  try {
+    auth = await loadOpenAIAuth()
+  } catch (error) {
+    if (error instanceof SignInError) throw error
+    throw new Error("Could not resolve OpenAI credentials. Check the active connection.")
+  }
   if (!auth) {
     throw new Error("OpenAI ChatGPT OAuth credentials not configured.")
   }
@@ -55,47 +61,119 @@ function imagesEndpoint(baseURL: string, operation: "generations" | "edits"): st
   return new URL(`images/${operation}`, baseURL.endsWith("/") ? baseURL : `${baseURL}/`).toString()
 }
 
-// `connection.baseURL` sends the request to a proxy instead of ChatGPT itself.
+export class SignInError extends Error {}
+
+const RESPONSE_LIMIT = 46 * 1024 * 1024
+
+// Host credential resolution can outlive a cancelled turn. Stop waiting
+// promptly and ensure a late credential never initiates a generation.
+async function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(signal.reason)
+    signal.addEventListener("abort", cancel, { once: true })
+    if (signal.aborted) cancel()
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel))
+  })
+}
+
+async function readResponse(res: Response, signal: AbortSignal): Promise<CodexImagesResponse> {
+  const limitError = new Error("Codex image response exceeds 46 MiB")
+  if (Number(res.headers.get("content-length")) > RESPONSE_LIMIT) {
+    await res.body?.cancel().catch(() => {})
+    throw limitError
+  }
+  if (!res.body) throw new Error("no image returned by codex images endpoint")
+  const reader = res.body.getReader()
+  const cancel = () => void reader.cancel().catch(() => {})
+  signal.addEventListener("abort", cancel, { once: true })
+  if (signal.aborted) cancel()
+  const decoder = new TextDecoder()
+  const parts: string[] = []
+  let count = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      count += value.byteLength
+      if (count > RESPONSE_LIMIT) {
+        await reader.cancel().catch(() => {})
+        throw limitError
+      }
+      parts.push(decoder.decode(value, { stream: true }))
+    }
+    parts.push(decoder.decode())
+    return JSON.parse(parts.join(""))
+  } catch (error) {
+    if (error === limitError) throw error
+    throw new Error(
+      "Incomplete or malformed Codex image response. Request outcome unknown. Do not retry automatically.",
+    )
+  } finally {
+    signal.removeEventListener("abort", cancel)
+    reader.releaseLock()
+  }
+}
+
+// No automatic replay. An interrupted response may already have used quota.
 export async function requestCodexImage(
-  connection: { baseURL?: string },
+  connection: { baseURL?: string; timeoutMs?: number },
   loadOpenAIAuth: LoadOpenAIAuth,
   request: CodexImageRequest,
   signal?: AbortSignal,
 ): Promise<CodexImageResult> {
-  const target = await resolveImagesTarget(connection, loadOpenAIAuth)
-  const isEdit = request.images.length > 0
-  const body = {
-    prompt: appendSizeToPrompt(request.prompt, request.size),
-    ...CODEX_REQUEST_DEFAULTS,
-    background: request.background,
-    ...(isEdit ? { images: request.images.map((dataUrl) => ({ image_url: dataUrl })) } : {}),
-  }
-
-  const res = await fetch(imagesEndpoint(target.baseURL, isEdit ? "edits" : "generations"), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...target.headers,
-      originator: "opencode",
-    },
-    body: JSON.stringify(body),
-    signal,
-  })
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "")
-    throw new Error(`codex images request failed: ${res.status} ${detail.slice(0, 500)}`)
-  }
-  const response = (await res.json()) as CodexImagesResponse
-  const base64 = response.data?.[0]?.b64_json
-  // Reject an empty image too: decoding it would write a 0-byte file and report success.
-  if (!base64) {
-    throw new Error("no image returned by codex images endpoint")
-  }
-  const { quality, usage } = response
-  const outputTokens = usage?.output_tokens
-  return {
-    base64,
-    quality: typeof quality === "string" ? quality : undefined,
-    outputTokens: typeof outputTokens === "number" ? outputTokens : undefined,
+  signal?.throwIfAborted()
+  const timeout = AbortSignal.timeout(connection.timeoutMs ?? 180_000)
+  const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
+  try {
+    const target = await untilStopped(resolveImagesTarget(connection, loadOpenAIAuth), stop)
+    stop.throwIfAborted()
+    const isEdit = request.images.length > 0
+    const body = {
+      prompt: appendSizeToPrompt(request.prompt, request.size),
+      ...CODEX_REQUEST_DEFAULTS,
+      background: request.background,
+      ...(isEdit ? { images: request.images.map((dataUrl) => ({ image_url: dataUrl })) } : {}),
+    }
+    const res = await untilStopped(
+      fetch(imagesEndpoint(target.baseURL, isEdit ? "edits" : "generations"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...target.headers, originator: "opencode" },
+        body: JSON.stringify(body),
+        redirect: "error",
+        signal: stop,
+      }),
+      stop,
+    ).catch(() => {
+      throw new Error("Codex image connection failed. Request outcome unknown. Do not retry automatically.")
+    })
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      const hint =
+        res.status === 401 || res.status === 403
+          ? "Check the active connection and access."
+          : res.status === 429
+            ? "Rate limit or quota reached."
+            : "Check the endpoint and request settings."
+      throw new Error(`codex images request failed: ${res.status}. ${hint}`)
+    }
+    const response = await readResponse(res, stop)
+    stop.throwIfAborted()
+    const base64 = response?.data?.[0]?.b64_json
+    if (!base64 || typeof base64 !== "string") throw new Error("no image returned by codex images endpoint")
+    const { quality, usage } = response
+    const outputTokens = usage?.output_tokens
+    return {
+      base64,
+      quality: typeof quality === "string" && ["low", "medium", "high", "auto"].includes(quality) ? quality : undefined,
+      outputTokens:
+        typeof outputTokens === "number" && Number.isSafeInteger(outputTokens) && outputTokens >= 0
+          ? outputTokens
+          : undefined,
+    }
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (timeout.aborted)
+      throw new Error("Codex image request timed out. Request outcome unknown. Do not retry automatically.")
+    throw error
   }
 }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { z } from "zod"
@@ -11,7 +11,7 @@ const originalFetch = globalThis.fetch
 let dir: string
 
 beforeEach(async () => {
-  dir = await mkdtemp(path.join(os.tmpdir(), "imagegen-"))
+  dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "imagegen-")))
 })
 
 afterEach(async () => {
@@ -76,8 +76,12 @@ describe("createImagegenTool", () => {
     const savedPath = path.join(dir, out)
     expect(await readFile(savedPath)).toEqual(PNG_BUFFER)
     // PNG_BASE64 is a 1x1 image. The message reports the size of the saved image, not the requested size.
-    expect(result).toEqual({
-      message: `Generated image saved to ${savedPath}. The image is 1x1 pixels (quality: low, output_tokens: 515).`,
+    expect(result).toMatchObject({
+      message: expect.stringContaining(
+        `Generated image saved to ${savedPath}. The image is 1x1 pixels (quality: low, output_tokens: 515).`,
+      ),
+      attempts: [{ path: savedPath, width: 1, height: 1, transparent: true, quality: "low", outputTokens: 515 }],
+      previews: [],
       savedPath,
       versioned: false,
     })
@@ -250,7 +254,7 @@ describe("createImagegenTool", () => {
 
     const act = imagegen.execute({ prompt: "a cat", out: "cat.png", size: "1254x1254" }, dir)
 
-    await expect(act).rejects.toThrow("invalid opencode-gpt-imagegen options: ✖ Invalid URL\n  → at baseURL")
+    await expect(act).rejects.toThrow("invalid gpt-image-opencode options: ✖ Invalid URL\n  → at baseURL")
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })

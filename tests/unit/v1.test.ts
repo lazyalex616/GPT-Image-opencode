@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import type { PluginInput, ToolContext } from "@opencode-ai/plugin"
@@ -12,7 +12,7 @@ const originalAuthContent = process.env.OPENCODE_AUTH_CONTENT
 let dir: string
 
 beforeEach(async () => {
-  dir = await mkdtemp(path.join(os.tmpdir(), "v1-"))
+  dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "v1-")))
 })
 
 afterEach(async () => {
@@ -39,8 +39,8 @@ describe("server", () => {
 
     const savedPath = path.join(dir, out)
     expect(await readFile(savedPath)).toEqual(PNG_BUFFER)
-    expect(result).toEqual({
-      output: `Generated image saved to ${savedPath}. The image is 1x1 pixels.`,
+    expect(result).toMatchObject({
+      output: expect.stringContaining(`Generated image saved to ${savedPath}. The image is 1x1 pixels.`),
       metadata: { out: savedPath, versioned: false },
     })
     const [url, init] = fetchMock.mock.calls[0]
@@ -53,7 +53,7 @@ describe("server", () => {
     })
   })
 
-  test("forwards the abort signal to fetch and propagates cancellation errors (#136)", async () => {
+  test("propagates pre-cancellation without contacting the endpoint (#136)", async () => {
     const error = new DOMException("Generation cancelled", "AbortError")
     const signal = AbortSignal.abort(error)
     const fetchMock = mock(async (_url: string, _init: RequestInit) => {
@@ -66,8 +66,7 @@ describe("server", () => {
     const result = hooks.tool?.gpt_imagegen?.execute({ prompt: "a cat", out: "cat.png", size: "1254x1254" }, context)
 
     await expect(result).rejects.toBe(error)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock.mock.calls[0][1].signal).toBe(signal)
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   test("registers the shared description and Zod shape (#136)", async () => {

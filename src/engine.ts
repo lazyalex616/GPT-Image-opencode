@@ -1,0 +1,97 @@
+import { execFile } from "node:child_process"
+import * as path from "node:path"
+import { fileURLToPath } from "node:url"
+import { z } from "zod"
+
+export const PREVIEW_EDGE = 256
+const ENGINE_NAME = process.platform === "win32" ? "gpt-image.exe" : "gpt-image"
+const DEFAULT_ENGINE = fileURLToPath(new URL(`./${ENGINE_NAME}`, import.meta.url))
+const engineOutput = z.object({
+  path: z.string().nullish(),
+  width: z.int().positive(),
+  height: z.int().positive(),
+  bytes: z.int().positive(),
+  alpha: z.boolean(),
+  transparent: z.boolean(),
+  versioned: z.boolean().optional().default(false),
+  format: z.enum(["png", "jpeg", "webp"]),
+  preview: z
+    .string()
+    .max(384 * 1024)
+    .nullish(),
+})
+
+export type EngineOptions = { enginePath?: string; signal?: AbortSignal }
+
+function invoke(settings: EngineOptions, args: string[], input?: Buffer): Promise<string> {
+  const binary = settings.enginePath ?? process.env.GPT_IMAGE_BIN ?? DEFAULT_ENGINE
+  if (!path.isAbsolute(binary)) throw new Error("GPT-Image requires an absolute engine path")
+  const { signal } = settings
+  signal?.throwIfAborted()
+  // A child only needs the operating-system directories. Do not forward inherited
+  // host tokens, proxies, package-manager settings or prompts to the engine.
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of ["SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"]) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
+  return new Promise<string>((resolve, reject) => {
+    const child = execFile(
+      binary,
+      args,
+      {
+        windowsHide: true,
+        shell: false,
+        signal,
+        env,
+        cwd: path.dirname(binary),
+        timeout: 60_000,
+        maxBuffer: 512 * 1024,
+        encoding: "utf8",
+      },
+      (error, stdout) => {
+        if (signal?.aborted) return reject(signal.reason)
+        if (!error) return resolve(stdout)
+        if (error.code === "ENOENT" || error.code === "EACCES") {
+          return reject(new Error("GPT-Image engine missing or not executable. Check enginePath and platform."))
+        }
+        if (error.killed)
+          return reject(new Error("GPT-Image exceeded its time or output limit. Check the output before retrying."))
+        // Neither stderr nor error.message is safe to echo to the model.
+        const hint =
+          args[0] === "inspect"
+            ? "Expected a valid static PNG, JPEG or WebP within the image limits."
+            : "Check image integrity, size limits, output location and free space."
+        reject(new Error(`GPT-Image ${args[0]} failed. ${hint}`))
+      },
+    )
+    child.stdin?.on("error", (error: NodeJS.ErrnoException) => {
+      // On rejected inputs the engine can exit before stdin finishes. Its
+      // exit code above is authoritative, including an early broken pipe.
+      if (error.code !== "EPIPE" && !signal?.aborted) {
+        child.kill()
+        reject(new Error("GPT-Image could not read its image input"))
+      }
+    })
+    child.stdin?.end(input)
+  })
+}
+
+export async function checkEngine(settings: EngineOptions): Promise<void> {
+  const version = await invoke(settings, ["--version"])
+  if (!/^gpt-image \d+\.\d+\.\d+/.test(version)) throw new Error("Unrecognized GPT-Image engine")
+}
+
+export async function runEngine(settings: EngineOptions, args: string[], input?: Buffer) {
+  const output = await invoke(settings, args, input)
+  try {
+    return engineOutput.parse(JSON.parse(output))
+  } catch {
+    throw new Error("Invalid GPT-Image response. Check output files before retrying.")
+  }
+}
+
+export async function writeImage(settings: EngineOptions, args: string[], input?: Buffer) {
+  const { path: out, ...result } = await runEngine(settings, args, input)
+  if (!out || !path.isAbsolute(out)) throw new Error("Missing GPT-Image output path. Check files before retrying.")
+  return { ...result, path: out }
+}

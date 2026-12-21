@@ -1,7 +1,7 @@
 {
-  "name": "opencode-gpt-imagegen",
-  "version": "1.2.7",
-  "description": "Generate images in OpenCode through the Codex image backend with your ChatGPT subscription.",
+  "name": "gpt-image-opencode",
+  "version": "0.3.0",
+  "description": "GPT-Image-opencode: ChatGPT images, visual review and local processing with Rust",
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
@@ -12,18 +12,17 @@
   "files": [
     "dist",
     "README.md",
+    "NOTICE.md",
     "LICENSE"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "biome ci .",
     "fix": "biome check --write .",
-    "build": "rm -rf dist && bun build ./src/index.ts --outdir ./dist --target node --format esm --packages external",
-    "test": "bun test tests/unit",
-    "test:e2e": "OPENCODE_MODEL=openai/gpt-6-sol bun test tests/e2e/gpt_imagegen.test.ts",
-    "release:patch": "bash scripts/prepare-release.sh patch && git push --follow-tags",
-    "release:minor": "bash scripts/prepare-release.sh minor && git push --follow-tags",
-    "release:major": "bash scripts/prepare-release.sh major && git push --follow-tags"
+    "build": "bun scripts/build.mjs",
+    "test": "bun test tests/unit experiments",
+    "test:package": "node --test tests/package.test.mjs",
+    "test:e2e": "bun test tests/e2e/gpt_imagegen.test.ts"
   },
   "keywords": [
     "opencode",
@@ -44,11 +43,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yuji-hatakeyama/opencode-gpt-imagegen.git"
+    "url": "git+https://github.com/lazyalex616/GPT-Image-opencode.git"
   },
-  "homepage": "https://github.com/yuji-hatakeyama/opencode-gpt-imagegen#readme",
+  "homepage": "https://github.com/lazyalex616/GPT-Image-opencode#readme",
   "bugs": {
-    "url": "https://github.com/yuji-hatakeyama/opencode-gpt-imagegen/issues"
+    "url": "https://github.com/lazyalex616/GPT-Image-opencode/issues"
   },
   "devEngines": {
     "packageManager": {
@@ -65,11 +64,14 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "file-type": "^22.0.1",
     "xdg-basedir": "^5.1.0",
     "zod": "4.6.7"
   },
   "overrides": {
     "zod": "$zod"
-  }
+  },
+  "private": true,
+  "contributors": [
+    "lazyalex616"
+  ]
 }
