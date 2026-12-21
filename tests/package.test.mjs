@@ -1,13 +1,14 @@
 // Exercises only the release files, using a synthetic proxy and real native processes.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { cpSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
 import { pathToFileURL } from "node:url"
 
-const base = mkdtempSync(path.join(os.tmpdir(), "gpt-image-package-"))
+// macOS exposes /var via /private/var. Compare the same canonical path as OpenCode.
+const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "gpt-image-package-")))
 const dir = path.join(base, "插件 tests")
 cpSync("dist", dir, { recursive: true })
 writeFileSync(path.join(dir, "package.json"), JSON.stringify({ type: "module" }))
