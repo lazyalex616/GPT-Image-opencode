@@ -102,8 +102,13 @@ test("history, parent edits, independent branches and restoration never store ra
   const history = await tool.execute({ batch: "art", action: "history" }, dir)
   expect(rows(history)).toHaveLength(3)
   expect(rows(history)[0].parent).toEqual(parent)
-  expect(JSON.stringify(history)).not.toContain("private")
-  expect((await fs.readFile(path.join(batchStateDir, "batch.sqlite"))).includes("private")).toBeFalse()
+  // macOS resolves temporary directories under /private/var. Check the
+  // entire canary prompts, including the edit, independently of file paths.
+  const database = await fs.readFile(path.join(batchStateDir, "batch.sqlite"))
+  for (const prompt of [make(0).prompt, "private correction", make(1).prompt]) {
+    expect(JSON.stringify(history)).not.toContain(prompt)
+    expect(database.includes(prompt)).toBeFalse()
+  }
   expect(rows(await tool.execute({ batch: "art", action: "history", id: "item0", before: 2 }, dir))).toHaveLength(1)
   const r = await tool.execute({ batch: "art", action: "restore", ...parent, out: make(0).out }, dir)
   expect(rows(r)[0].out).not.toBe(rows(a)[0].out)
