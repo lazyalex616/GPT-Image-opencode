@@ -1,8 +1,10 @@
 mod animation;
 mod cli;
+mod contact;
 mod encode;
 mod input;
 mod output;
+mod review;
 mod transform;
 
 use std::{
@@ -35,8 +37,17 @@ fn emit(report: impl serde::Serialize) -> Result<()> {
 
 fn run(command: Command) -> Result<()> {
     match command {
+        Command::Contact => emit(contact::create()?),
         Command::Animate => emit(animation::animate()?),
-        Command::SaveGif { out } => emit(animation::save_gif(&out)?),
+        Command::SaveGif { out, preview } => {
+            emit(animation::gif(Path::new("-"), Some(&out), preview.preview)?)
+        }
+        Command::InspectGif { input, preview } => {
+            emit(animation::gif(&input, None, preview.preview)?)
+        }
+        Command::InspectGrid { input } => emit(animation::grid::detect(
+            &input::decode(&input::read(&input)?)?.oriented(),
+        )?),
         Command::Inspect { input, preview } => {
             let bytes = input::read(&input)?;
             let frame = input::decode(&bytes)?;

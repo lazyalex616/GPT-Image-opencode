@@ -19,6 +19,8 @@ const schema = z.object({
     }, "Size must fit 16383 pixels per edge and 16 megapixels")
     .nullish()
     .describe("Exact local size, e.g. 1280x720. Use either size or preset."),
+  centerAlpha: z.boolean().optional().describe("Center visible pixels on the original canvas. Exclusive with trim."),
+  trim: z.boolean().optional().describe("Trim transparent margins before resizing."),
   preset: z.enum(["avatar", "thumbnail", "wallpaper", "phone", "poster", "square", "4k"]).nullish(),
   fit: z
     .enum(["cover", "contain", "stretch"])
@@ -52,6 +54,9 @@ export function createConvertTool(
         throw new Error("JPEG cannot retain transparency")
       return queue.run(signal, async () => {
         const flags = ["--format", args.format]
+        if (args.centerAlpha && args.trim) throw new Error("Choose trim or centerAlpha")
+        if (args.centerAlpha) flags.push("--center-alpha")
+        if (args.trim) flags.push("--trim")
         for (const key of ["size", "preset", "fit", "background", "quality", "maxBytes"] as const) {
           const value = args[key]
           if (value != null) flags.push(key === "maxBytes" ? "--max-bytes" : `--${key}`, String(value))

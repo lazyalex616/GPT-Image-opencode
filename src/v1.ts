@@ -6,6 +6,7 @@ import { createBatchTool } from "./batch"
 import { createConvertTool } from "./convert"
 import { createImagegenTool } from "./imagegen"
 import { ImageQueue } from "./queue"
+import { createReviewTool } from "./review"
 import type { HostAccess } from "./types"
 import { loadOpenAIAuth } from "./v1-auth"
 
@@ -26,6 +27,7 @@ export const server: Plugin = async (_input, options) => {
   const imagegen = createImagegenTool(options, auth, queue)
   const animation = createAnimationTool(options, auth, queue)
   const batch = createBatchTool(imagegen, options)
+  const review = createReviewTool(options, queue)
   const convert = createConvertTool(options, queue)
   return {
     tool: {
@@ -39,10 +41,19 @@ export const server: Plugin = async (_input, options) => {
             metadata: {
               out: result.savedPath,
               versioned: result.versioned,
+              nativeSatisfied: !!result.nativeSatisfied,
               attempts: result.attempts,
               ...(result.exported ? { exported: result.exported } : {}),
             },
           }
+        },
+      },
+      gpt_image_review: {
+        description: review.description,
+        args: review.schema.shape,
+        async execute(input: unknown, context: ToolContext) {
+          const r = await review.execute(input, context.directory, context.abort, hostAccess(context))
+          return { output: r.message, metadata: r.metadata }
         },
       },
       gpt_imagegen_gif: {

@@ -17,12 +17,28 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Assemble a GIF or animated WebP from a JSON request on stdin.
+    /// Assemble a local PNG contact sheet from JSON on stdin.
+    Contact,
+    /// Inspect an animated GIF from a file or stdin, without saving.
+    InspectGif {
+        #[arg(long)]
+        input: PathBuf,
+        #[command(flatten)]
+        preview: Preview,
+    },
+    /// Detect a regular sprite grid with clear gutters.
+    InspectGrid {
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Assemble an animation, sprite sheet or sequence from JSON on stdin.
     Animate,
     /// Validate an animated GIF from stdin and publish the original bytes.
     SaveGif {
         #[arg(long)]
         out: PathBuf,
+        #[command(flatten)]
+        preview: Preview,
     },
     /// Validate a complete PNG from stdin and save its original bytes.
     Save {
@@ -72,6 +88,12 @@ pub struct Preview {
 
 #[derive(Args, Debug)]
 pub struct Options {
+    /// Remove fully transparent outside rows and columns before resizing.
+    #[arg(long, conflicts_with = "center_alpha")]
+    pub trim: bool,
+    /// Center the alpha bounding rectangle while keeping the canvas.
+    #[arg(long)]
+    pub center_alpha: bool,
     /// Exact output size, e.g. 1280x720.
     #[arg(long, value_parser = parse_size, conflicts_with = "preset")]
     pub size: Option<(u32, u32)>,

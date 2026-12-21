@@ -12,13 +12,12 @@ pub(super) fn encode(
     (width, height): (u32, u32),
     images: impl Iterator<Item = Result<RgbaImage>>,
     times: &[u32],
-    repeats: u16,
+    loops: u16,
 ) -> Result<Vec<u8>> {
     let mut data = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0".to_vec();
     data.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
     data.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
     data.extend_from_slice(b"ANIM\x06\0\0\0\0\0\0\0");
-    let loops = if repeats == 0 { 0 } else { repeats + 1 };
     data.extend_from_slice(&loops.to_le_bytes());
     for (frame, &ms) in images.zip(times) {
         let frame = frame?;

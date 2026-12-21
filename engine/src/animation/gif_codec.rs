@@ -14,14 +14,14 @@ pub(super) fn encode(
     (w, h): (u32, u32),
     images: impl Iterator<Item = Result<RgbaImage>>,
     times: &[u32],
-    repeats: u16,
+    plays: u16,
 ) -> Result<Vec<u8>> {
     let mut writer = Encoder::new(Vec::new(), w as u16, h as u16, &[])?;
-    writer.set_repeat(if repeats == 0 {
-        Repeat::Infinite
-    } else {
-        Repeat::Finite(repeats)
-    })?;
+    match plays {
+        0 => writer.set_repeat(Repeat::Infinite)?,
+        1 => {} // Missing loop extension signals a single play.
+        n => writer.set_repeat(Repeat::Finite(n - 1))?,
+    }
     for (image, &ms) in images.zip(times) {
         let mut image = image?;
         // GIF has a single transparent palette index. Use a deterministic
@@ -41,12 +41,20 @@ pub(super) fn encode(
     Ok(writer.into_inner()?)
 }
 
-type Dimensions = (u32, u32);
+pub(super) struct Verified {
+    pub size: (u32, u32),
+    pub times: Vec<u32>,
+    pub once: bool,
+}
 
 // Decode each indexed frame so invalid palette references are rejected.
 // A provider response must also contain a visible change, including when it
 // expresses that change with a partial frame or a disposal operation.
-pub(super) fn validate(data: &[u8], require_motion: bool) -> Result<(Dimensions, Vec<u32>)> {
+pub(super) fn validate(
+    data: &[u8],
+    require_motion: bool,
+    review: &mut super::motion::Review,
+) -> Result<Verified> {
     ensure!(
         data.starts_with(b"GIF89a") || data.starts_with(b"GIF87a"),
         "invalid GIF signature"
@@ -62,11 +70,7 @@ pub(super) fn validate(data: &[u8], require_motion: bool) -> Result<(Dimensions,
     let size = (u32::from(reader.width()), u32::from(reader.height()));
     check_canvas(size, 2)?;
     let mut pixels = Vec::new();
-    let mut canvas = if require_motion {
-        vec![[0_u8; 4]; (size.0 * size.1) as usize]
-    } else {
-        Vec::new()
-    };
+    let mut canvas = RgbaImage::new(size.0, size.1);
     let mut first = None;
     let mut changed = !require_motion;
     let mut times = Vec::new();
@@ -106,38 +110,39 @@ pub(super) fn validate(data: &[u8], require_motion: bool) -> Result<(Dimensions,
             pixels.iter().all(|&p| usize::from(p) < colors),
             "invalid GIF palette index"
         );
-        if changed {
-            continue;
-        }
         let restore = (dispose == DisposalMethod::Previous).then(|| canvas.clone());
         for (row, indices) in pixels.chunks_exact(w).enumerate() {
-            let pos = (y + row) * stride + x;
-            for (dst, &index) in canvas[pos..pos + w].iter_mut().zip(indices) {
+            for (dx, &index) in indices.iter().enumerate() {
                 if Some(index) != transparent {
                     let at = usize::from(index) * 3;
-                    *dst = [palette[at], palette[at + 1], palette[at + 2], 255];
+                    canvas[((x + dx) as u32, (y + row) as u32)] =
+                        image::Rgba([palette[at], palette[at + 1], palette[at + 2], 255]);
                 }
             }
         }
-        if let Some(previous) = &first {
-            changed = *previous != canvas
-        } else {
-            first = Some(canvas.clone())
+        if !changed {
+            if let Some(previous) = &first {
+                changed = *previous != canvas
+            } else {
+                first = Some(canvas.clone())
+            }
         }
+        review.observe(&canvas)?;
         if let Some(previous) = restore {
             canvas = previous
         } else if dispose == DisposalMethod::Background {
             for row in y..y + h {
                 let pos = row * stride + x;
-                canvas[pos..pos + w].fill([0; 4]);
+                canvas.as_mut()[4 * pos..4 * (pos + w)].fill(0);
             }
         }
     }
+    let once = reader.repeat() == Repeat::Finite(0);
     ensure!(
         reader.into_inner().stream_position()? == data.len() as u64,
         "trailing bytes after GIF trailer"
     );
     check_canvas(size, times.len())?;
     ensure!(changed, "GIF has no visible frame changes");
-    Ok((size, times))
+    Ok(Verified { size, times, once })
 }

@@ -2,7 +2,7 @@
 
 Use npm 11.10 or later for the lockfile, Bun for the plugin build and unit tests, and stable Rust for the engine. See CONTRIBUTING.md. Keep all paths relative to this repository. Never publish to the upstream npm package.
 
-- src/ contains OpenCode adapters, the two tool schemas, auth, permissions and bounded transport.
+- src/ contains OpenCode adapters, the five tool schemas, auth, permissions and bounded transport.
 - engine/ contains the native image CLI. The engine gets bytes and local paths only.
 - tests/unit/ and tests/package.test.mjs are offline. tests/e2e/ needs explicit approval for the real account.
 - experiments/ is research only. No experimental provider calls in shipped code.

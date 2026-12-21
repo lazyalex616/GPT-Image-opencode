@@ -1,7 +1,9 @@
-# Current development state
+# Development state
 
-GPT-Image-opencode 0.4.2 combines the batch and animation milestones. The four tools are documented in README.md. Production scheduling uses src/batch.ts and the SQLite receipt store. The experimental scheduler is a simulation only. See docs/batch-roadmap.md for recovery rules and future composition work.
+Codex · 2026-12-21 · GPT-Image-opencode 0.5.0
 
-Use the matching bundled Rust executable. The optional Python entry is copied to dist at build time. Run the tests in CONTRIBUTING.md and python/README.md. Set GPT_IMAGE_TEST_PYTHON to an absolute virtual environment interpreter with the flow dependencies to include the packaged Python integration test.
+The release combines the remaining 0.4.x changes. See README.md, README.zh-CN.md, docs/batch-roadmap.md, engine/README.md and python/README.md for the shipped interfaces. The five tools share a plugin queue. Batch dispatch records an attempt only at the network boundary. Never replay an ambiguous submission. Preserve the original MIT notice.
 
-Report the backend model label separately from the request hint. Test an actual GIF by decoding its frames. Visual review, encoded timing and physical playback represent different checks. For future work investigate automatic grid recognition, motion artifact detection, shared style planning and independent page composition. Keep private environments, image data and receipts out of public artifacts.
+Use the matching engine and bundle. Run the checks in CONTRIBUTING.md. Set GPT_IMAGE_TEST_PYTHON and GPT_IMAGE_TEST_FFMPEG to absolute paths to include optional integrations. Verify downloaded platform archives separately. Never publish credentials, personal paths, private prompts, receipts or session identifiers.
+
+Next milestone is research only. Recheck the subscription contract for model labels, native pixels, GIF timing and reference edits using explicit request budgets. Prioritize reliability and constrained machines. Avoid local AI inference. See docs/roadmap-0.6.md.

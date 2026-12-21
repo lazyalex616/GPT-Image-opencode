@@ -6,6 +6,7 @@ import { createBatchTool } from "./batch"
 import { createConvertTool } from "./convert"
 import { createImagegenTool } from "./imagegen"
 import { ImageQueue } from "./queue"
+import { createReviewTool } from "./review"
 import type { Attachment, HostAccess } from "./types"
 import { loadOpenAIAuth } from "./v2-auth"
 
@@ -56,6 +57,7 @@ export const setup: Plugin["setup"] = async (context) => {
   const imagegen = createImagegenTool(context.options, auth, queue)
   const animation = createAnimationTool(context.options, auth, queue)
   const batch = createBatchTool(imagegen, context.options)
+  const review = createReviewTool(context.options, queue)
   const convert = createConvertTool(context.options, queue)
   // Use the plugin's own Zod registry so that descriptions survive host version differences.
   await context.tool.transform((editor) => {
@@ -73,6 +75,7 @@ export const setup: Plugin["setup"] = async (context) => {
           metadata: {
             out: result.savedPath,
             versioned: result.versioned,
+            nativeSatisfied: !!result.nativeSatisfied,
             attempts: JSON.parse(JSON.stringify(result.attempts)),
             ...(result.exported ? { exported: result.exported } : {}),
           },
@@ -80,6 +83,7 @@ export const setup: Plugin["setup"] = async (context) => {
       },
     })
     for (const [name, tool] of [
+      ["gpt_image_review", review],
       ["gpt_imagegen_gif", animation],
       ["gpt_image_batch", batch],
     ] as const) {
@@ -93,7 +97,7 @@ export const setup: Plugin["setup"] = async (context) => {
           const r = await tool.execute(args, directory, execution.signal, host)
           // OpenCode persists JSON values only. Missing optional fields must
           // be absent, including those nested in per-job receipts.
-          return { content: r.message, metadata: JSON.parse(JSON.stringify(r.metadata)) }
+          return { content: content(r.message, r.previews ?? []), metadata: JSON.parse(JSON.stringify(r.metadata)) }
         },
       })
     }

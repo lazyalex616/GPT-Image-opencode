@@ -23,6 +23,14 @@ pub struct Frame {
     pub orientation: Orientation,
 }
 
+impl Frame {
+    pub fn oriented(self) -> RgbaImage {
+        let mut image = DynamicImage::ImageRgba8(self.pixels);
+        image.apply_orientation(self.orientation);
+        image.into_rgba8()
+    }
+}
+
 pub fn read(path: &Path) -> Result<Vec<u8>> {
     if path == Path::new("-") {
         return read_bounded(io::stdin().lock(), MAX_INPUT);
@@ -130,8 +138,8 @@ pub fn decode_png(data: &[u8]) -> Result<Frame> {
         for i in 0..raw.len() / 2 {
             let value = u16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
             let scale = ((u32::from(value) + 128) / 257) as u8;
-            raw[i] = if alpha && (i + 1) % channels == 0 && value != u16::MAX {
-                scale.min(254)
+            raw[i] = if alpha && (i + 1) % channels == 0 && (1..u16::MAX).contains(&value) {
+                scale.clamp(1, 254)
             } else {
                 scale
             };

@@ -1,7 +1,8 @@
 use std::path::Path;
 
+use super::grid::{self, Grid};
 use anyhow::{Result, bail, ensure};
-use image::{DynamicImage, RgbaImage, imageops};
+use image::{RgbaImage, imageops};
 
 use super::{MAX_EDGE, MAX_FRAMES, Request};
 use crate::{input, transform};
@@ -15,10 +16,7 @@ fn load(path: &Path, remaining: &mut u64) -> Result<RgbaImage> {
         "animation read budget exceeded"
     );
     *remaining -= bytes.len() as u64;
-    let frame = input::decode(&bytes)?;
-    let mut image = DynamicImage::ImageRgba8(frame.pixels);
-    image.apply_orientation(frame.orientation);
-    Ok(image.into_rgba8())
+    Ok(input::decode(&bytes)?.oriented())
 }
 
 pub(super) struct Source<'a> {
@@ -26,6 +24,7 @@ pub(super) struct Source<'a> {
     first: RgbaImage,
     remaining: u64,
     grid: (u32, u32),
+    pub(super) detected: Option<Grid>,
     inset: u32,
     size: (u32, u32),
     key: Option<[u8; 3]>,
@@ -33,7 +32,13 @@ pub(super) struct Source<'a> {
 
 impl<'a> Source<'a> {
     pub(super) fn open(req: &'a Request) -> Result<Self> {
+        let auto = req.auto_grid.unwrap_or(false);
+        ensure!(
+            !auto || (req.sheet.is_some() && req.cols.is_none() && req.rows.is_none()),
+            "autoGrid requires a sheet without explicit rows or columns"
+        );
         let (files, grid) = match (&req.sheet, &req.inputs) {
+            (Some(sheet), None) if auto => (std::slice::from_ref(sheet), (1, 1)),
             (Some(sheet), None) => {
                 let (Some(c), Some(r)) = (req.cols, req.rows) else {
                     bail!("sheet requires cols and rows")
@@ -72,7 +77,13 @@ impl<'a> Source<'a> {
         ensure!(inset <= 40, "inset must be 0..40");
         let mut remaining = MAX_TOTAL_BYTES;
         let first = load(&files[0], &mut remaining)?;
-        let (w, h) = (first.width() / grid.0, first.height() / grid.1);
+        let detected = auto.then(|| grid::detect(&first)).transpose()?;
+        let grid = detected.as_ref().map_or(grid, |g| (g.cols, g.rows));
+        let (w, h) = detected
+            .as_ref()
+            .map_or((first.width() / grid.0, first.height() / grid.1), |g| {
+                (g.cell_width, g.cell_height)
+            });
         ensure!(
             w > inset * 2 && h > inset * 2,
             "grid or inset leaves an empty cell"
@@ -101,6 +112,7 @@ impl<'a> Source<'a> {
             first,
             remaining,
             grid,
+            detected,
             inset,
             size,
             key,
@@ -140,8 +152,18 @@ impl<'a> Source<'a> {
             let end = ((pos + 1) * len + n / 2) / n;
             (start + self.inset, end - start - 2 * self.inset)
         };
-        let (left, w) = cut(x, self.grid.0, source.width());
-        let (top, h) = cut(y, self.grid.1, source.height());
+        let ((left, w), (top, h)) = if let Some(g) = &self.detected {
+            let ((l, width), (t, height)) = g.region(x, y);
+            (
+                (l + self.inset, width - 2 * self.inset),
+                (t + self.inset, height - 2 * self.inset),
+            )
+        } else {
+            (
+                cut(x, self.grid.0, source.width()),
+                cut(y, self.grid.1, source.height()),
+            )
+        };
         let mut cell = imageops::crop_imm(source, left, top, w, h).to_image();
         if let Some(rgb) = self.key {
             let tolerance = u16::from(self.req.tolerance.unwrap_or(60));
@@ -156,6 +178,9 @@ impl<'a> Source<'a> {
                     pixel.0 = [0; 4];
                 }
             }
+        }
+        if self.req.center_alpha.unwrap_or(false) {
+            cell = transform::align_alpha(cell, false);
         }
         if cell.dimensions() == self.size {
             Ok(cell)

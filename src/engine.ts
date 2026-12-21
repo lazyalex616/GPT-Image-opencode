@@ -14,6 +14,16 @@ const engineOutput = z.object({
   alpha: z.boolean(),
   transparent: z.boolean(),
   versioned: z.boolean().optional().default(false),
+  diagnostics: z
+    .object({
+      blank: z.boolean(),
+      clippedEdges: z.array(z.string()),
+      fringe: z.boolean(),
+      transparentRatio: z.number(),
+      fingerprint: z.string().regex(/^[0-9a-f]{16}$/i),
+      meanRgb: z.array(z.number()).length(3),
+    })
+    .optional(),
   format: z.enum(["png", "jpeg", "webp"]),
   preview: z
     .string()
@@ -48,7 +58,7 @@ export function invoke(settings: EngineOptions, args: string[], input?: Buffer, 
         maxBuffer: 512 * 1024,
         encoding: "utf8",
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (signal?.aborted) return reject(signal.reason)
         if (!error) return resolve(stdout)
         if (error.code === "ENOENT" || error.code === "EACCES") {
@@ -56,6 +66,19 @@ export function invoke(settings: EngineOptions, args: string[], input?: Buffer, 
         }
         if (error.killed)
           return reject(new Error("GPT-Image exceeded its time or output limit. Check the output before retrying."))
+        if (
+          python &&
+          [
+            "FFmpeg failed. Check APNG, libx264 and libvpx-vp9 support.",
+            "ffmpegPath must name an installed local FFmpeg executable",
+            "output exceeds maxBytes",
+            "sequence exceeds maxBytes",
+            "video exceeds maxBytes",
+            "interpolate requires requirements-flow.txt",
+            "preserving duration at this fps requires 2..240 output frames",
+          ].includes(stderr.trim())
+        )
+          return reject(new Error(stderr.trim()))
         if (python)
           return reject(
             new Error(

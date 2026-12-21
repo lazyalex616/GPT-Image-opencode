@@ -70,7 +70,7 @@ jobs:
           test "$(node -p 'process.platform+"-"+process.arch')" = "${{ matrix.platform }}"
           mkdir -p artifacts
           archive="gpt-image-opencode-$(node -p 'require("./package.json").version')-${{ matrix.platform }}.tar.gz"
-          tar -czf "artifacts/$archive" dist package.json README.md LICENSE NOTICE.md engine/README.md docs/batch-roadmap.md CONTRIBUTING.md python/README.md python/requirements.txt python/requirements-flow.txt python/test_sprite_gif.py python/sprite_gif.py
+          tar -czf "artifacts/$archive" dist package.json README.md README.zh-CN.md LICENSE NOTICE.md engine/README.md docs/batch-roadmap.md CONTRIBUTING.md python/README.md python/requirements.txt python/requirements-flow.txt python/test_sprite_gif.py python/sprite_gif.py
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: gpt-image-opencode-${{ matrix.platform }}

@@ -249,7 +249,7 @@ describe("per-plugin queue", () => {
   })
 
   test("queues 96 callers in order and rejects excess work before it starts", async () => {
-    for (const limit of [0, 9, 1.25]) expect(() => new ImageQueue(limit)).toThrow()
+    for (const limit of [0, 33, 1.25]) expect(() => new ImageQueue(limit)).toThrow()
     const queue = new ImageQueue(1)
     const wait = Promise.withResolvers<void>()
     const active = queue.run(undefined, () => wait.promise)

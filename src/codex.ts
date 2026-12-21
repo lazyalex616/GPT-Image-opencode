@@ -23,6 +23,8 @@ type CodexImageResult = { base64: string } & ImageGenerationDetails
 export type CodexImageRequest = {
   prompt: string
   size: ImageSize
+  nativeSize?: string | null
+  nativeQuality?: string | null
   model?: string | null
   gif?: { frame_count: number; frame_duration_ms: number }
   background: "opaque" | "transparent"
@@ -123,6 +125,7 @@ export async function requestCodexImage(
   loadOpenAIAuth: LoadOpenAIAuth,
   request: CodexImageRequest,
   signal?: AbortSignal,
+  beforeSubmit?: () => void,
 ): Promise<CodexImageResult> {
   signal?.throwIfAborted()
   const timeout = AbortSignal.timeout(connection.timeoutMs ?? 180_000)
@@ -132,18 +135,29 @@ export async function requestCodexImage(
     stop.throwIfAborted()
     const isEdit = request.images.length > 0
     const body = {
-      prompt: request.gif ? request.prompt : appendSizeToPrompt(request.prompt, request.size),
+      prompt: request.gif
+        ? request.prompt
+        : request.nativeSize
+          ? `${request.prompt} Generate at ${request.nativeSize} pixels.`
+          : appendSizeToPrompt(request.prompt, request.size),
       ...CODEX_REQUEST_DEFAULTS,
+      ...(request.nativeSize ? { size: request.nativeSize } : {}),
+      ...(request.nativeQuality ? { quality: request.nativeQuality } : {}),
       ...(request.model ? { model: request.model } : {}),
       ...(request.gif ? { output_format: "gif", ...request.gif } : {}),
       background: request.background,
       ...(isEdit ? { images: request.images.map((dataUrl) => ({ image_url: dataUrl })) } : {}),
     }
+    const payload = JSON.stringify(body)
+    const endpoint = imagesEndpoint(target.baseURL, isEdit ? "edits" : "generations")
+    stop.throwIfAborted()
+    beforeSubmit?.()
+    stop.throwIfAborted()
     const res = await untilStopped(
-      fetch(imagesEndpoint(target.baseURL, isEdit ? "edits" : "generations"), {
+      fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...target.headers, originator: "opencode" },
-        body: JSON.stringify(body),
+        body: payload,
         redirect: "error",
         signal: stop,
       }),
@@ -159,7 +173,12 @@ export async function requestCodexImage(
           : res.status === 429
             ? "Rate limit or quota reached."
             : "Check the endpoint and request settings."
-      throw new Error(`codex images request failed: ${res.status}. ${hint}`)
+      const retry = res.headers.get("retry-after")?.trim()
+      const ms = retry ? (/^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : NaN
+      throw Object.assign(new Error(`codex images request failed: ${res.status}. ${hint}`), {
+        status: res.status,
+        retryAfterMs: Number.isFinite(ms) ? Math.max(ms, 0) : undefined,
+      })
     }
     const response = await readResponse(res, stop)
     stop.throwIfAborted()
@@ -170,6 +189,8 @@ export async function requestCodexImage(
     const outputTokens = usage?.output_tokens
     return {
       base64,
+      ...(request.nativeSize ? { requestedSize: request.nativeSize } : {}),
+      ...(request.nativeQuality ? { requestedQuality: request.nativeQuality } : {}),
       ...(request.model ? { requestedModel: request.model } : {}),
       ...(typeof actual === "string" && /^gpt-image-[a-z0-9.-]{1,64}$/.test(actual) ? { reportedModel: actual } : {}),
       quality: typeof quality === "string" && ["low", "medium", "high", "auto"].includes(quality) ? quality : undefined,

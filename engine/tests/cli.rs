@@ -490,3 +490,6 @@ fn batch_failure_does_not_replace_existing_outputs() {
 
 #[path = "cases/animation.rs"]
 mod animation;
+
+#[path = "cases/review.rs"]
+mod review;

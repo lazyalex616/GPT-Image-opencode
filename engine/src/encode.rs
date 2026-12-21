@@ -10,7 +10,7 @@ use image::{
 use crate::cli::{Format, MAX_OUTPUT, Options};
 use crate::transform;
 
-fn png(pixels: &RgbaImage, compression: CompressionType) -> Result<Vec<u8>> {
+pub(crate) fn png(pixels: &RgbaImage, compression: CompressionType) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     PngEncoder::new_with_quality(&mut bytes, compression, FilterType::Adaptive).write_image(
         pixels,

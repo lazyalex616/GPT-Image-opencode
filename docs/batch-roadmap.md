@@ -1,45 +1,146 @@
-# Batch generation, version history and page composition
+# Batch generation and version history
 
-## The released tool
+## Quick start
 
-GPT-Image-opencode 0.4.2 provides `gpt_image_batch` on OpenCode V1 and V2.
-One call can plan or generate 1–100 PNGs. Use the same batch name and stable
-job IDs when resuming. Choose distinct output names for clarity. The native
-engine versions collisions and keeps earlier PNG files intact.
+OpenCode V1 and V2 expose `gpt_image_batch`. A batch belongs to the current
+project directory. Use stable, non-sensitive batch and job names. Inline calls
+accept 1–100 jobs. A local JSON manifest can hold 1–10,000 jobs.
+
+Start with a pilot. A zero budget for this call (`maxCalls: 0`) preflights the
+segment without generation, export or updating the progress cursor. With
+`maxCalls: 1`, inspect the first PNG before requesting the rest.
 
 ```json
 {
   "batch": "field-guide",
   "action": "run",
-  "concurrency": 3,
   "maxCalls": 1,
+  "defaults": { "size": "1024x1536", "palette": ["sage", "ochre"] },
+  "presets": {
+    "chapter": { "style": "watercolor", "avoid": ["lettering"] },
+    "map": { "style": "fine ink lines", "size": "1536x1024" }
+  },
   "jobs": [
-    { "id": "cover", "prompt": "A blue watercolor landscape", "size": "1024x1536", "out": "cover.png" },
-    { "id": "map", "prompt": "An ink drawing of the same valley", "size": "1536x1024", "out": "map.png" }
+    { "id": "cover", "preset": "chapter", "prompt": "A river valley", "out": "cover.png" },
+    { "id": "trail", "preset": "map", "prompt": "A mountain pass", "out": "trail.webp", "resolution": "1200x800" }
   ]
 }
 ```
 
-This example authorizes at most one new attempt. Change `maxCalls` to 0 for
-local preflight and to 2 to finish both jobs. Repeating the same run after the
-first output is signed off reuses it. The tool checks reference bytes, PNG
-targets and external directory permissions before starting. It runs one pilot,
-then refills each free slot as an image completes. It reports results in input
-order even if the call order differs.
+Repeat the call with the same jobs and a higher `maxCalls` to reuse verified
+outputs and finish missing work. The first **new** image in each segment runs
+alone. Once its source file passes decoding and storage checks, the remaining
+slots can fill. A review flag signals technical or visual issues. Inspect the
+actual art before approving it. Batch generation has no automatic redraws.
 
-A completed image has passed decoding and storage checks. A `review` flag
-indicates technical differences such as dimensions or transparency, or an
-image attached through manual reconciliation. The pilot lets the batch proceed
-when it has a valid saved file. Use `maxCalls: 1` and inspect the first result
-before continuing when the art direction needs confirmation. Images require
-visual review. Batch mode disables inline thumbnails and automatic redraws.
+## Long series
 
-## Edit and recover
+Supply a UTF-8 JSON file up to 16 MiB. Its root is an array of jobs or an object
+with `jobs`, optional `defaults` and optional `presets`. Paths resolve against
+the OpenCode project, including paths in the file. Use a private location for
+files containing prompts. External paths require the host's permission.
 
-The following are separate tool calls. First edit the cover using its completed
-first revision. Fork an alternative from that same revision by giving it a new
-ID. Then inspect the history and export a copy of the original without a
-provider call.
+Each of the following examples represents a separate tool call.
+
+```json
+{ "batch": "catalog", "manifest": "catalog.json", "segmentSize": 80, "maxCalls": 20, "budget": 240, "pageSize": 10 }
+```
+
+```json
+{ "batch": "catalog", "action": "status" }
+```
+
+```json
+{ "batch": "catalog", "action": "resume", "maxCalls": 40, "pageSize": 10 }
+```
+
+- A file run or resume **requires** `maxCalls` from 0 to 100. This is an upper
+  bound on new submissions in one invocation. `budget` caps cumulative submissions
+  for the current plan. Rejected and uncertain attempts consume that budget.
+  A changed manifest, selection or rework label starts a new plan. Keep the same
+  identifiers to benefit from earlier receipts. These are request counts,
+  independent of the provider's billing.
+- One invocation handles one segment of at most 100 selected jobs. `offset` is
+  zero-based within the selection. Resume uses the saved cursor and checks the
+  file digest. When a file changes, review it and explicitly use `run` again.
+  For inline plans, pass the original jobs, defaults and presets on resume.
+- `status` shows cursor, submission count, active budget and history totals.
+  The cursor tracks processed entries. A rejected or unknown entry can still
+  need attention after the cursor advances. `totals` includes previous revisions.
+- From another session in the same project, use `pause` to stop new requests
+  while submitted ones finish. Use `cancel` to also signal active requests.
+  Cancellation cannot guarantee that the server stopped processing a request.
+  Resume after the active invocation returns.
+- `page` starts at 1. `pageSize` is 1–100. For a run these fields limit only
+  the visible results. To limit actual work, use `segmentSize` and `maxCalls`.
+  The system keeps no background worker alive after a call.
+
+## Shared settings and local exports
+
+Merge precedence is `defaults` → named `preset` → job. Up to 100 named presets
+can be defined. Lists are replaced together. Missing preset names fail validation.
+Use `character`, `style`, `palette`, `avoid`, `images` and `referenceRoles` to share
+instructions across pages. Assign one role per reference in order, including any
+parent revision as image 1. Up to five reference images are allowed, with
+12 MiB per reference and 24 MiB total per job.
+
+```json
+{
+  "batch": "cards",
+  "defaults": { "size": "1254x1254", "output_format": "webp", "resolution": "512x512", "fit": "contain" },
+  "presets": {
+    "speaker": {
+      "character": "Blue tabletop speaker",
+      "images": ["speaker.png"],
+      "referenceRoles": ["Preserve the exact product shape"],
+      "cutout": "shadow"
+    }
+  },
+  "jobs": [
+    {
+      "id": "front",
+      "preset": "speaker",
+      "prompt": "Front view",
+      "out": "front.webp",
+      "trim": true,
+      "exports": [{ "out": "front-icon.png", "resolution": "96x96", "trim": true }]
+    }
+  ]
+}
+```
+
+- `size` is the generation shape hint. `model`, `nativeSize` and `nativeQuality`
+  request provider capabilities subject to availability. `requireNative` keeps
+  the source but blocks delivery conversion when the result misses that requirement.
+- `background` or `alpha` selects transparency. Edits inherit the first reference's
+  transparency by default. `cutout` accepts `subject` or `shadow` and requires
+  a reference and transparent output. JPEG cannot preserve transparency.
+- Local delivery settings are `resolution`, `fit`, `output_format`, `export_quality`,
+  `maxBytes` and `trim`. The format can also be inferred from the output extension.
+  Each job can request up to eight additional `exports`. Trim removes fully
+  transparent outside rows and columns before resizing.
+- Generation always saves a PNG source first. Local derivatives have independent
+  receipts. Changing only delivery settings can reuse the original. Set
+  `localOnly: true` to guarantee zero new remote calls when exporting. A failed
+  local conversion leaves the source available. Earlier files are never overwritten.
+
+## Review, edit and recover
+
+```json
+{ "batch": "field-guide", "action": "overview", "out": "contact.png", "cols": 4, "page": 1, "pageSize": 16 }
+```
+
+The Rust contact sheet uses each asset's latest completed source. Its default
+page size is 16. Use `select` to order specific IDs. A vision-capable host may
+receive one thumbnail. Identical files are flagged by digest. A perceptual hash
+distance up to four bits and mean RGB differences up to eight per channel flag
+possible similarities on the same page. Review these manually. Nothing is
+deleted or regenerated by the check.
+
+Use `select` on a run to process only named IDs. Add a stable `rework` string
+to request a fresh take. Repeating the same label and inputs reuses that take.
+Changing prompts, reference contents, style, model hints or parent revision
+creates a new revision. Changing only the output filename reuses the original.
 
 ```json
 {
@@ -48,7 +149,7 @@ provider call.
     {
       "id": "cover",
       "parent": { "id": "cover", "revision": 1 },
-      "prompt": "Keep the framing, change the sky to sunset.",
+      "prompt": "Change the sky to sunset.",
       "size": "1024x1536",
       "out": "cover.png"
     }
@@ -56,20 +157,9 @@ provider call.
 }
 ```
 
-```json
-{
-  "batch": "field-guide",
-  "jobs": [
-    {
-      "id": "alternate",
-      "parent": { "id": "cover", "revision": 1 },
-      "prompt": "Use a misty morning palette instead.",
-      "size": "1024x1536",
-      "out": "mist.png"
-    }
-  ]
-}
-```
+Use a new ID with the same parent to create a branch. The parent must already
+be signed off before the segment starts. For history, `before: N` filters the
+specified ID to revisions earlier than N.
 
 ```json
 { "batch": "field-guide", "action": "history", "id": "cover" }
@@ -79,84 +169,51 @@ provider call.
 { "batch": "field-guide", "action": "restore", "id": "cover", "revision": 1, "out": "cover-original.png" }
 ```
 
-- `action` defaults to `run`. Each job requires `id`, `prompt`, `size` and a
-  PNG `out`. A job can also supply `model` as a request hint, `background`,
-  `images` and a completed `parent` in this batch. Parent images come first.
-  A parent must already exist before the call starts. Up to five references
-  can be used per job, including its parent. Limits are 12 MiB per image and
-  24 MiB per job. Transparency defaults to that of the first reference.
-- Job fingerprints cover the selected route, model hint, prompt, size,
-  background, parent revision and ordered reference content hashes. Reusing
-  the same ID with changed inputs records a new revision. Changing only the
-  output filename reuses the original. Use `restore` to export it elsewhere.
-- `history` reads the last 100 receipts. For an individual ID supply
-  `before: N` to show revisions older than N. History reports the paths
-  relative to this project and hides external file locations. It does not
-  check file contents until the image is reused.
-- `restore` reads the original PNG, verifies the recorded digest and saves it
-  under a non-conflicting name. Keep the actual files. The database contains
-  receipts and cannot reconstruct a deleted image.
+| Status                   | Next step                                                                            |
+| ------------------------ | ------------------------------------------------------------------------------------ |
+| done, reused             | Use the returned path and review the image.                                          |
+| held, cancelled, notSent | Resume when ready. Fix local settings if needed.                                     |
+| running                  | Check status before starting another call.                                           |
+| rejected                 | Correct the request or explicitly use `retryRejected: true` for a confirmed refusal. |
+| unknown                  | Check for an existing output. Never automatically replay the request.                |
+| unverified               | The original is missing, unreadable or changed. Recover it first.                    |
+| exportPending            | Retry local export with `localOnly: true`.                                           |
 
-| Status          | Next step                                                                               |
-| --------------- | --------------------------------------------------------------------------------------- |
-| done, reused    | Use the returned path and review the image.                                             |
-| held, cancelled | Resume with the same job list when ready.                                               |
-| running         | Check history before starting another call.                                             |
-| rejected        | Correct the request or use `retryRejected: true` to explicitly retry a known refusal.   |
-| unknown         | Check for an existing output. Never replay automatically.                               |
-| unverified      | The original output is missing, unreadable or changed. Recover the original file first. |
-
-If a crash occurred after saving a file but before recording its digest, first
-verify that the recovered PNG belongs to the unresolved request. With user
-confirmation, attach it with the following local operation. This records a
-digest and marks the result for review. The tool cannot prove which request
-produced an unsigned file.
+If a crash occurred after saving a PNG but before recording the digest, confirm
+that the recovered file belongs to the unresolved request. Attach it locally
+with `reconcile`. The result is marked for review because the tool cannot
+determine which request produced an unsigned file.
 
 ```json
-{ "batch": "field-guide", "action": "reconcile", "id": "map", "revision": 1, "out": "map.png" }
+{ "batch": "field-guide", "action": "reconcile", "id": "cover", "revision": 2, "out": "cover-v2.png" }
 ```
 
 ## Limits and privacy
 
-- The plugin option `concurrency` defaults to 3, with a maximum of 8. A call
-  can choose a lower limit. To use more than 3, increase both the option and
-  the tool argument. The minimum active plugin ceiling applies across batches
-  sharing the state database. The single-image tool shares the queue inside
-  a plugin instance. The batch lease does not govern other applications.
-- A 429 stops new dispatches and starts a shared 60-second hold. Check the
-  provider's quota and any longer retry instructions before trying again.
-  Authentication errors, lost responses and pilot failures also stop the
-  affected run. In-flight submissions may still finish. `calls` counts local
-  dispatch attempts, including failures before transmission. Billing may differ.
+- Default concurrency is 3. Higher limits up to 32 require both the plugin
+  option and the invocation's `concurrency`. The minimum active plugin ceiling
+  applies to batches sharing a database. Start small. A healthy rolling pool
+  doubles its window after enough successful calls. After a significant latency
+  spike exceeding twice the recent baseline, it halves the window and spaces
+  launches. `startIntervalMs` adds a minimum slot interval.
+- A 429 stops new dispatches. The shared cooldown uses positive `Retry-After`
+  values or 60 seconds when absent or invalid. For the first five minutes after
+  the hold, new slots are spaced by at least 750 ms. No automatic resubmission,
+  account switching or paid fallback occurs.
 - The private journal defaults to `~/.local/state/gpt-image-opencode/batch.sqlite`.
-  The plugin option `batchStateDir` can select another absolute directory. Use
-  one local directory per OS user. The host needs `node:sqlite` support. This
-  is a single-machine scheduler. Avoid network shares or syncing a live database.
-- The project real path and batch name scope the history. Keep the same project
-  location and active sign-in while working. Credentials remain with OpenCode.
-  The journal stores fingerprints, IDs, parent links, paths, image digests,
-  dimensions and states. Prompts and image bytes stay out of the journal.
-  Keep names and IDs free of secrets. OpenCode can retain tool inputs in its
-  own session history.
-- Resumption requires resubmitting the manifest. A committed submission without
-  a receipt becomes unknown on the next run. The application never switches
-  accounts or providers to bypass a hold.
+  `batchStateDir` can select another absolute directory. Use one local directory
+  per OS user. The host needs `node:sqlite` support. This is a single-machine
+  scheduler. Avoid network shares and syncing a live database.
+- The journal holds fingerprints, identifiers, parent links, file paths,
+  manifest digest and position, budgets, image digests and statuses. Keep names,
+  rework labels and IDs free of secrets. Prompts, credentials and image bytes
+  stay out of the journal. OpenCode may retain tool inputs in its own history.
+  Keep the actual PNGs. A receipt cannot reconstruct a deleted file.
 
-## Future page layout
+## Future page composition
 
-Bind each page slot to an asset ID and revision. A cover and two article pages
-can share an illustration. Changing a caption should require zero generations.
-Changing that illustration requires one new asset and three local renders.
-Preserve the page order and leave explicit placeholders for unresolved jobs.
-
-## Scheduling research
-
-The separate [offline simulator](../experiments/batch.ts) exercises scheduling
-tradeoffs. Its test-only limits and retry policy do not configure the released
-tool. Run `bun test experiments/batch.test.ts`. A synthetic example starts with
-a 45-second pilot, then 168 jobs in sequences of seven 45-second jobs and one
-120-second job. At 56 simulated slots, seven fixed groups of eight take
-405 seconds including the pilot. The rolling window takes 300 seconds. The
-simulation assumes zero start interval, no network overhead, no throttling
-and no failures. It measures queue behavior. Actual speed and service limits
-require separate measurements.
+Bind page slots to stable asset IDs and revisions. Several pages can share
+one illustration. A spelling correction should only render text locally. A
+new illustration should only require generating its changed asset. The separate
+[offline simulator](../experiments/batch.ts) studies scheduling tradeoffs.
+Its synthetic limits and retries do not configure the released tool.

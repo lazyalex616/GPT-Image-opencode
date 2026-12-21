@@ -1,9 +1,10 @@
 import path from "node:path"
 import { z } from "zod"
+import { applyBrief, briefFields } from "./brief"
 import { requestCodexImage } from "./codex"
 import { checkEngine, PREVIEW_EDGE, writeImage } from "./engine"
 import { readReferenceImages } from "./input-image"
-import { filePath, modelHint, parseOptions, wantsPreview } from "./options"
+import { filePath, modelHint, nativeFields, parseOptions, wantsPreview } from "./options"
 import { saveGeneratedImage } from "./output-image"
 import { recheckFile, resolveFile } from "./paths"
 import { ImageQueue } from "./queue"
@@ -12,6 +13,8 @@ import type { Asset, Attachment, Attempt, HostAccess, ImagegenResult, LoadOpenAI
 
 // https://developers.openai.com/api/docs/guides/image-generation
 const argsShape = {
+  ...briefFields,
+  ...nativeFields,
   model: modelHint,
   output_format: z
     .enum(["png", "jpeg", "webp"])
@@ -28,6 +31,7 @@ const argsShape = {
     })
     .nullish()
     .describe("Exact local output in pixels, e.g. 1920x1080. Use size for the nearest generation aspect ratio."),
+  trim: z.boolean().optional().describe("Trim fully transparent margins in a separate local export before resizing."),
   alpha: z
     .boolean()
     .nullish()
@@ -114,11 +118,12 @@ const argsShape = {
 // so execute validates them against the same schema.
 const argsSchema = z.object(argsShape)
 
-function checks(asset: Asset, size: ImageSize, background: "opaque" | "transparent"): string[] {
+function checks(asset: Asset, size: string, background: "opaque" | "transparent", exact: boolean): string[] {
   const [width, height] = size.split("x").map(Number)
   const issues: string[] = []
-  if (Math.abs(asset.width - width) > 1 || Math.abs(asset.height - height) > 1)
-    issues.push(`expected ${size} ±1px, received ${asset.width}x${asset.height}`)
+  const margin = exact ? 0 : 1
+  if (Math.abs(asset.width - width) > margin || Math.abs(asset.height - height) > margin)
+    issues.push(`expected ${size}${exact ? "" : " ±1px"}, received ${asset.width}x${asset.height}`)
   if (background === "transparent" && !asset.transparent) issues.push("no transparent pixels")
   if (background === "opaque" && asset.transparent) issues.push("unexpected transparent pixels")
   return issues
@@ -133,7 +138,7 @@ function reviewNote(available: boolean, compare: boolean, checkText?: string[] |
     compare
       ? "Earlier thumbnails are references in input order. Compare subject identity, colors and composition."
       : "",
-    `Review layout, clipping, anatomy and lettering.${text} Open the saved PNG for small details. No automated OCR or visual approval.`,
+    `Review layout, clipping, anatomy, clothing, identity, logos and lettering.${text} Open the saved PNG for small details. No automated OCR or visual approval.`,
     "Report acceptance or list corrections. Further generations require user authorization.",
   ]
     .filter(Boolean)
@@ -165,7 +170,7 @@ export function createImagegenTool(
       "Before generating, decide the size. For a specific output resolution use the closest size hint and set resolution to the exact requested dimensions. Ask only if the shape cannot be inferred.",
       "In that question, offer every supported size as an option labeled like `1672x941 (16:9)`, put the one you recommend first with ` (Recommended)` appended to its label, and give each option a short description of what it suits.",
       "Do not add catch-all options such as 'Other' or 'Let me decide'.",
-      "In the question text, say that other sizes cannot be generated directly and that the image can be resized or cropped to an exact size afterwards, with local conversion.",
+      "For explicit native resolution requests use nativeSize and requireNative. Never substitute a local resize for native output. For cutouts use cutout and a reference image.",
       "If the use clearly implies a shape, such as a YouTube thumbnail or an app icon, pick the matching size without asking.",
       "The service decides the final pixels, model and quality. Report actual results. For exact pixels use local conversion. Never auto-replay a failed request.",
     ].join(" "),
@@ -175,6 +180,11 @@ export function createImagegenTool(
       const parsed = argsSchema.safeParse(input)
       if (!parsed.success) throw new Error(z.prettifyError(parsed.error))
       const args = parsed.data
+      if (args.referenceRoles && args.referenceRoles.length !== (args.images?.length ?? 0))
+        throw new Error("Provide one reference role per image")
+      const original = applyBrief(args.prompt, args)
+      if (args.requireNative && args.resolution && args.resolution !== (args.nativeSize ?? args.size))
+        throw new Error("requireNative conflicts with an alternate local resolution")
       return queue.run(signal, async () => {
         const options = parseOptions(optionsInput)
         const preview = wantsPreview(options.preview, host)
@@ -189,7 +199,9 @@ export function createImagegenTool(
           )
         if (args.alpha != null && args.background != null && args.alpha !== (args.background === "transparent"))
           throw new Error("alpha conflicts with background")
-        const background = args.background ?? (args.alpha ? "transparent" : "opaque")
+        if (args.cutout && (!args.images?.length || args.alpha === false || args.background === "opaque"))
+          throw new Error("Cutout requires a reference image and a transparent background")
+        const background = args.background ?? (args.alpha || args.cutout ? "transparent" : "opaque")
         if (
           background === "opaque" &&
           /(?:chroma[ -]?key|green screen|绿幕|绿底抠图|#00b140)/i.test(args.prompt) &&
@@ -201,7 +213,8 @@ export function createImagegenTool(
         if (format === "jpeg" && background === "transparent")
           throw new Error("JPEG cannot retain transparency. Choose PNG or WebP.")
         if (args.fit && !args.resolution) throw new Error("fit requires resolution")
-        const exportNeeded = format !== "png" || !!args.resolution || !!args.export_quality || !!args.maxBytes
+        const exportNeeded =
+          !!args.trim || format !== "png" || !!args.resolution || !!args.export_quality || !!args.maxBytes
         const target = await resolveFile(args.out, directory, "write", host)
         const out = exportNeeded
           ? await resolveFile(`${target.slice(0, -path.extname(target).length)}-source.png`, directory, "write", host)
@@ -219,31 +232,59 @@ export function createImagegenTool(
         const attempts: Attempt[] = []
         const messages: string[] = []
         let previews: Attachment[] = []
-        let prompt = args.prompt
+        let prompt = original
+        let nativeSatisfied = false
 
         for (let index = 0; index <= budget; index++) {
           try {
             const { base64, ...details } = await requestCodexImage(
               options,
               loadOpenAIAuth,
-              { prompt, size: args.size, background, images, model: args.model },
+              {
+                prompt,
+                size: args.size,
+                background,
+                images,
+                model: args.model,
+                nativeSize: args.nativeSize,
+                nativeQuality: args.nativeQuality,
+              },
               signal,
+              host.beforeSubmit,
             )
             await recheckFile(out, directory, "write")
             const { image, message } = await saveGeneratedImage(out, directory, base64, details, engine)
             const { preview: thumb, ...asset } = image
-            const issues = checks(asset, args.size, background)
+            const issues = checks(
+              asset,
+              args.nativeSize ?? args.size,
+              background,
+              !!args.nativeSize || !!args.requireNative,
+            )
+            const redrawable = issues.length > 0
+            if (args.model && details.reportedModel !== args.model) issues.push("requested model unconfirmed")
+            if (args.nativeQuality && details.quality !== args.nativeQuality)
+              issues.push("requested quality unconfirmed")
+            nativeSatisfied = issues.length === 0
+            if (args.nativeSize || args.nativeQuality || args.requireNative)
+              messages.push(
+                `Native request: ${args.nativeSize ?? args.size}, ${args.nativeQuality ?? "auto"}. Received ${asset.width}x${asset.height}, ${details.quality ?? "quality unreported"}.`,
+              )
+            if (asset.diagnostics?.blank) messages.push("Review: possible blank or uniform output.")
+            if (asset.diagnostics?.fringe) messages.push("Review: possible alpha fringe.")
+            if (asset.diagnostics?.clippedEdges.length)
+              messages.push(`Review edge contact: ${asset.diagnostics.clippedEdges.join(", ")}.`)
             attempts.push({ ...asset, ...details, issues })
             if (details.reportedModel || args.model)
               messages.push(
                 `Model requested: ${args.model ?? "gpt-image-2"}. Server label: ${details.reportedModel ?? "not reported"}. Do not infer a different model version.`,
               )
             messages.push(
-              `${message} Transparent pixels: ${image.transparent}. Size and transparency: ${issues.join(", ") || "pass"}.`,
+              `${message} Transparent pixels: ${image.transparent}. Source checks: ${issues.join(", ") || "pass"}.`,
             )
             previews = thumb ? [...references, { name: `generated-${index + 1}.png`, base64: thumb }] : []
-            if (issues.length === 0) break
-            prompt = `${args.prompt} Correct this previous attempt's technical issues: ${issues.join(", ")}. Use a ${background} background.`
+            if (!redrawable || args.requireNative || args.nativeSize || args.nativeQuality) break
+            prompt = `${original} Correct this previous attempt's technical issues: ${issues.join(", ")}. Use a ${background} background.`
           } catch (error) {
             signal?.throwIfAborted()
             if (!attempts.length) throw error
@@ -255,7 +296,11 @@ export function createImagegenTool(
         }
         const last = attempts[attempts.length - 1]
         let exported: Asset | undefined
-        if (exportNeeded) {
+        if (args.requireNative && !nativeSatisfied)
+          messages.push(
+            "Native requirement unmet or unconfirmed. Source retained. No local conversion or retry. Do not treat as accepted.",
+          )
+        if (exportNeeded && !(args.requireNative && !nativeSatisfied)) {
           await recheckFile(last.path, directory, "read")
           await recheckFile(target, directory, "write")
           const flags = [
@@ -269,6 +314,7 @@ export function createImagegenTool(
             "--preview",
             String(preview ? PREVIEW_EDGE : 0),
           ]
+          if (args.trim) flags.push("--trim")
           if (args.resolution) flags.push("--size", args.resolution, "--fit", args.fit ?? "contain")
           if (args.export_quality) flags.push("--quality", String(args.export_quality))
           if (args.maxBytes) flags.push("--max-bytes", String(args.maxBytes))
@@ -308,6 +354,7 @@ export function createImagegenTool(
         messages.push(`Redraw limit: ${budget}. Saved attempts: ${attempts.length}.`)
         messages.push(reviewNote(previews.length > 0, previews.length > 1, args.checkText))
         return {
+          nativeSatisfied,
           savedPath: final.path,
           versioned: final.versioned,
           message: messages.join("\n"),

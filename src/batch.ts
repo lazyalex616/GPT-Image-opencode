@@ -1,67 +1,34 @@
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { z } from "zod"
+import { type Input, type Job, schema, segment } from "./batch-manifest"
+import { deliver, destinations, type Outputs } from "./batch-output"
 import { digest, openStore, type Point, type Revision, type Store } from "./batch-store"
+import { applyBrief } from "./brief"
 import { type EngineOptions, runEngine, writeImage } from "./engine"
 import type { ImagegenTool } from "./imagegen"
-import { filePath, modelHint, parseOptions } from "./options"
+import { parseOptions } from "./options"
 import { recheckFile, resolveFile } from "./paths"
-import { IMAGE_SIZES, type ImageSize } from "./size"
-import type { HostAccess } from "./types"
 
-const name = z.string().regex(/^[\p{L}\p{N}._-]{1,64}$/u)
-const revision = z.int().min(1)
-const png = filePath.regex(/\.png$/i)
-const jobSchema = z.strictObject({
-  id: name.describe("Stable asset ID within this batch. Keep the ID when editing."),
-  prompt: z
-    .string()
-    .max(32000)
-    .refine((s) => !!s.trim()),
-  out: png,
-  model: modelHint,
-  size: z.enum(Object.keys(IMAGE_SIZES) as [ImageSize, ...ImageSize[]]),
-  background: z.enum(["opaque", "transparent"]).optional(),
-  images: z.array(filePath).max(5).optional(),
-  parent: z
-    .strictObject({ id: name, revision })
-    .optional()
-    .describe("Previously completed revision in this batch. Added as the first edit reference."),
-})
-const schema = z.strictObject({
-  batch: name.describe("Stable local batch name. Never include secrets."),
-  action: z
-    .enum(["run", "history", "restore", "reconcile"])
-    .optional()
-    .describe(
-      "Default run. History lists up to 100 receipts. Restore exports an old PNG. Reconcile attaches a confirmed output to an unknown request.",
-    ),
-  jobs: z.array(jobSchema).min(1).max(100).optional(),
-  concurrency: z.int().min(1).max(8).optional(),
-  maxCalls: z.int().min(0).max(100).optional().describe("Maximum new requests. Zero for a dry run."),
-  retryRejected: z.boolean().optional().describe("Explicitly retry confirmed rejections only, never unknown outcomes."),
-  id: name.optional(),
-  revision: revision.optional(),
-  before: revision.optional().describe("For history of a specific ID, show revisions earlier than this number."),
-  out: png.optional().describe("Restore destination, or existing verified PNG for user-approved reconciliation."),
-})
-type Job = z.infer<typeof jobSchema>
-type Input = z.infer<typeof schema>
-type Context = { directory: string; host: HostAccess; engine: EngineOptions; store: Store }
+import type { Attachment, HostAccess, ImageGenerationDetails } from "./types"
+
+type Context = { convert: boolean; directory: string; host: HostAccess; engine: EngineOptions; store: Store }
 type Planned = { job: Job; fingerprint: string; refs: Map<string, string>; index: number }
-type Row = {
+type Row = ImageGenerationDetails & {
   id: string
   revision?: number
   state: string
   out?: string
   parent?: Point
+  source?: string
+  exports?: Awaited<ReturnType<typeof deliver>>
   reason?: string
-  requestedModel?: string
-  reportedModel?: string
   width?: number
   height?: number
   review?: boolean
+  duplicateOf?: string
+  similarTo?: string
+  nativeSatisfied?: boolean
 }
 
 function permissionCache(host: HostAccess): HostAccess {
@@ -97,16 +64,18 @@ async function read(file: string, directory: string, limit = 32 * 1024 * 1024) {
   }
 }
 
-function receipt(row: Revision, directory: string): Row {
+function receipt(row: Revision, directory: string, store: Store): Row {
   const { id, revision, state, file, width, height, parent, review } = row
   const result: Row = { id, revision, state }
   if (parent) result.parent = JSON.parse(parent) as Point
   if (state === "done") {
+    Object.assign(result, store.details(row))
     const rel = path.relative(directory, file)
     result.out = rel.startsWith("..") || path.isAbsolute(rel) ? "[external PNG]" : rel
     result.width = width
     result.height = height
     result.review = Boolean(review)
+    if (review === 2) result.nativeSatisfied = false
   }
   return result
 }
@@ -124,7 +93,8 @@ async function localAction(args: Input, c: Context) {
   if (args.jobs) throw new Error("Only run accepts jobs")
   if (args.action === "history") {
     if (before && !id) throw new Error("History pagination requires an ID")
-    return c.store.history(id, before).map((row) => receipt(row, c.directory))
+    const { size, start } = paging(args)
+    return c.store.history(id, before, size, start).map((row) => receipt(row, c.directory, c.store))
   }
   if (!id || !revision || !out) throw new Error("Provide id, revision and out")
   const point = { id, revision }
@@ -135,7 +105,8 @@ async function localAction(args: Input, c: Context) {
     const data = await read(file, c.directory)
     const result = await runEngine(c.engine, ["inspect", "--input", "-", "--preview", "0"], data)
     if (result.format !== "png") throw new Error("Reconciliation requires a PNG")
-    c.store.complete(point, file, digest(data), result.width, result.height, true)
+    // A recovered file does not attest the provider's native size or quality.
+    c.store.complete(point, file, digest(data), result.width, result.height, true, true)
     return [{ ...point, state: "reconciled", out, review: true }]
   }
   const { data } = await verified(row, c)
@@ -145,10 +116,8 @@ async function localAction(args: Input, c: Context) {
   return [{ ...point, state: "restored", out: asset.path }]
 }
 
-async function plan(args: Input, c: Context, route: string) {
-  const jobs = args.jobs
-  if (!jobs || new Set(jobs.map((job) => job.id)).size !== jobs.length)
-    throw new Error("Provide 1–100 jobs with distinct IDs")
+async function plan(jobs: Job[], c: Context, route: string, limit: number, rework?: string, retryRejected?: boolean) {
+  const outputs = new Map<number, Outputs>()
   const rows: Row[] = []
   const todo: Planned[] = []
   const files = new Map<string, { sha: string; bytes: number; transparent: boolean }>()
@@ -182,23 +151,42 @@ async function plan(args: Input, c: Context, route: string) {
       refs.set(file, cached.sha)
       images.push(file)
     }
-    const out = await resolveFile(job.out, c.directory, "write", c.host)
-    const background = job.background ?? (files.get(images[0])?.transparent ? "transparent" : "opaque")
+    if (job.alpha != null && job.background != null && job.alpha !== (job.background === "transparent"))
+      throw new Error("alpha conflicts with background")
+    if (job.cutout && (!images.length || job.alpha === false || job.background === "opaque"))
+      throw new Error("Cutout needs a reference image and transparent output")
+    const background = job.cutout
+      ? "transparent"
+      : (job.background ?? ((job.alpha ?? files.get(images[0])?.transparent) ? "transparent" : "opaque"))
+    if (job.referenceRoles && job.referenceRoles.length !== images.length)
+      throw new Error("Provide one reference role per image including the parent")
+    const target = await destinations(job, background, c.directory, c.host)
+    if (target.list.length) {
+      if (!c.convert) throw new Error("Local conversion disabled")
+      outputs.set(rows.length, target)
+    }
+    const out = target.source
+    const brief = applyBrief(prompt, job)
+    if (brief.length > 32000) throw new Error("Prompt and shared brief exceed the length limit")
     const fingerprint = digest(
       JSON.stringify([
         route,
         job.model ?? "gpt-image-2",
-        prompt,
+        brief,
         size,
         background,
         parent?.id,
         parent?.revision,
         images.map((f) => refs.get(f)),
+        ...(job.nativeSize || job.nativeQuality || job.requireNative
+          ? [{ nativeSize: job.nativeSize, nativeQuality: job.nativeQuality, requireNative: job.requireNative }]
+          : []),
+        ...(rework ? [{ rework }] : []),
       ]),
     )
     const old = c.store.find(id, fingerprint)
-    if (old && !(old.state === "rejected" && args.retryRejected)) {
-      const entry = receipt(old, c.directory)
+    if (old && !(old.state === "rejected" && retryRejected)) {
+      const entry = receipt(old, c.directory, c.store)
       if (old.state === "done") {
         try {
           await verified(old, c)
@@ -209,116 +197,317 @@ async function plan(args: Input, c: Context, route: string) {
       }
       rows.push(entry)
     } else {
-      if (todo.length < (args.maxCalls ?? jobs.length))
+      if (todo.length < limit)
         todo.push({ job: { ...job, out, images, background }, index: rows.length, fingerprint, refs })
       rows.push({ id, state: "held" })
     }
   }
-  return { todo, rows }
+  return { todo, rows, outputs }
 }
 
 async function generate(imagegen: ImagegenTool, args: Input, c: Context, route: string, concurrency: number) {
-  const { todo, rows } = await plan(args, c, route)
-  const {
-    store,
-    directory,
-    host,
-    engine: { signal },
-  } = c
-  let cursor = 0
+  const { directory, store, host } = c
+  const previous = store.progress()
+  const manifest = args.manifest ?? (args.action === "resume" ? previous?.file : undefined)
+  let source: { file: string; data: Buffer } | undefined
+  if (manifest) {
+    const file = await resolveFile(manifest, directory, "read", host)
+    source = { file, data: await read(file, directory, 16 * 1024 * 1024) }
+  }
+  const selected = segment(args, previous, source)
+  const { jobs, progress } = selected
+  const dry = args.maxCalls === 0
+  const limit = args.localOnly ? 0 : Math.min(args.maxCalls ?? 100, Math.max(0, progress.budget - progress.submitted))
+  const controller = new AbortController()
+  const signal = c.engine.signal ? AbortSignal.any([c.engine.signal, controller.signal]) : controller.signal
+  const active = { ...c, engine: { ...c.engine, signal } }
+  if (!dry)
+    store.begin(
+      progress,
+      jobs.map((job) => job.id),
+    )
+  const monitor = dry
+    ? undefined
+    : setInterval(() => {
+        try {
+          if (store.progress()?.state === "cancelled") controller.abort()
+        } catch {
+          controller.abort()
+        }
+      }, 250)
   let calls = 0
-  let stopped = false
-  async function worker(pilot = false) {
+  const scheduling = { peak: 0, slowdowns: 0 }
+  try {
+    const { todo, rows, outputs } = await plan(jobs, active, route, limit, selected.rework, args.retryRejected)
+    if (dry) return { rows, calls, scheduling }
+    let cursor = 0
+    let stopped = false
+    let window = Math.min(concurrency, 3)
+    let successes = 0
+    let activeRequests = 0
+    let baseline = 0
+    let recoverAt = 0
+    const check = () => store.progress()?.state === "running"
+    const worker = async (item: Planned, pilot = false) => {
+      const { job, index, refs, fingerprint } = item
+      const {
+        id,
+        parent,
+        preset: _preset,
+        trim: _trim,
+        exports: _exports,
+        resolution: _resolution,
+        fit: _fit,
+        output_format: _format,
+        maxBytes: _maxBytes,
+        export_quality: _quality,
+        ...request
+      } = job
+      let point: Point | undefined
+      let changed = false
+      let started = 0
+      try {
+        const result = await imagegen.execute(request, directory, signal, {
+          ...host,
+          vision: false,
+          verifyInput(file, bytes) {
+            if (refs.get(file) !== digest(bytes)) {
+              changed = true
+              throw new Error("Reference changed during this batch")
+            }
+            host.verifyInput?.(file, bytes)
+          },
+          beforeSubmit() {
+            signal.throwIfAborted()
+            if (stopped || point) throw new Error("Batch stopped or duplicate dispatch")
+            host.beforeSubmit?.()
+            point = store.dispatch(id, fingerprint, parent)
+            calls++
+            started = performance.now()
+            scheduling.peak = Math.max(scheduling.peak, ++activeRequests)
+          },
+        })
+        const asset = result.attempts.at(-1)
+        if (!asset || !point) throw new Error("Missing result or submission receipt")
+        const data = await read(result.savedPath, directory)
+        const nativeMismatch =
+          !!(job.nativeSize || job.nativeQuality || job.requireNative) && result.nativeSatisfied !== true
+        const review = Boolean(
+          nativeMismatch ||
+            asset.issues.length ||
+            asset.diagnostics?.blank ||
+            asset.diagnostics?.fringe ||
+            asset.diagnostics?.clippedEdges.length,
+        )
+        const details = {
+          requestedModel: job.model ?? "gpt-image-2",
+          reportedModel: asset.reportedModel,
+          requestedSize: job.nativeSize ?? job.size,
+          requestedQuality: job.nativeQuality ?? "auto",
+          quality: asset.quality,
+          outputTokens: asset.outputTokens,
+        }
+        store.complete(
+          point,
+          result.savedPath,
+          digest(data),
+          asset.width,
+          asset.height,
+          review,
+          nativeMismatch,
+          details,
+        )
+        rows[index] = {
+          ...point,
+          state: "done",
+          out: result.savedPath,
+          width: asset.width,
+          height: asset.height,
+          review,
+          parent,
+          ...details,
+          nativeSatisfied: result.nativeSatisfied,
+        }
+        const now = performance.now()
+        const elapsed = now - started
+        if (!pilot && now >= recoverAt && elapsed > Math.max(500, baseline * 2)) {
+          window = Math.max(1, Math.floor(window / 2))
+          successes = 0
+          scheduling.slowdowns++
+          recoverAt = now + Math.min(60_000, Math.max(2000, baseline))
+        } else if (!pilot && now >= recoverAt && ++successes >= window) {
+          window = Math.min(concurrency, window * 2)
+          successes = 0
+        }
+        baseline = baseline === 0 ? elapsed : 0.85 * baseline + 0.15 * elapsed
+      } catch (error) {
+        const http = error as { status?: number; retryAfterMs?: number }
+        const code = Number(
+          http?.status ??
+            (error instanceof Error ? /^codex images request failed: (\d{3})\./.exec(error.message)?.[1] : undefined),
+        )
+        const rejected = [400, 401, 403, 413, 422, 429].includes(code)
+        if (!point) {
+          // No durable send intent means the adapter never entered fetch.
+          rows[index] = {
+            id,
+            state: signal.aborted ? "cancelled" : changed ? "rejected" : "notSent",
+            reason: changed ? "reference changed" : "before submission",
+          }
+        } else {
+          const state = rejected ? "rejected" : "unknown"
+          store.failed(point, state)
+          rows[index] = { ...point, state, reason: Number.isFinite(code) ? String(code) : undefined }
+        }
+        if (code === 429) store.cooldown(http?.retryAfterMs)
+        if (!point || !rejected || code === 429 || code === 401 || code === 403 || pilot) stopped = true
+        window = Math.max(1, Math.floor(window / 2))
+        successes = 0
+      } finally {
+        if (point) activeRequests--
+        store.release()
+      }
+    }
+    // Keep a single task per open slot. Wait for every outstanding receipt before
+    // releasing the plan, even when a concurrent store write fails.
+    const inflight = new Set<Promise<void>>()
+    let fatal: unknown
     try {
-      while (!stopped && !signal?.aborted && cursor < todo.length) {
-        const slot = store.acquire()
+      while (cursor < todo.length && !stopped && !signal.aborted && check()) {
+        if (inflight.size >= window) {
+          await Promise.race(inflight)
+          continue
+        }
+        const slot = store.acquire(Math.max(args.startIntervalMs ?? 0, performance.now() < recoverAt ? 250 : 0))
         if (slot === "limited") {
           for (const job of todo.slice(cursor)) rows[job.index].reason = "cooldown"
-          stopped = true
-          return
+          break
         }
         if (slot === "busy") {
           await sleep(125, undefined, { signal }).catch(() => {})
           continue
         }
-        try {
-          const { job, index, refs, fingerprint } = todo[cursor++]
-          const { id, parent, ...request } = job
-          const point = store.start(id, fingerprint, parent)
-          calls++
-          let changed = false
-          try {
-            const result = await imagegen.execute(request, directory, signal, {
-              ...host,
-              vision: false,
-              verifyInput(file, bytes) {
-                if (refs.get(file) !== digest(bytes)) {
-                  changed = true
-                  throw new Error("Reference changed during this batch")
-                }
-                host.verifyInput?.(file, bytes)
-              },
-            })
-            const asset = result.attempts.at(-1)
-            if (!asset) throw new Error("Missing result")
-            const data = await read(result.savedPath, directory)
-            const review = Boolean(asset.issues.length)
-            store.complete(point, result.savedPath, digest(data), asset.width, asset.height, review)
-            rows[index] = {
-              ...point,
-              state: "done",
-              out: result.savedPath,
-              width: asset.width,
-              height: asset.height,
-              review,
-              parent,
-              requestedModel: asset.requestedModel,
-              reportedModel: asset.reportedModel,
-            }
-          } catch (error) {
-            const code =
-              error instanceof Error
-                ? /^codex images request failed: (400|401|403|413|422|429)\./.exec(error.message)?.[1]
-                : undefined
-            const state = code || changed ? "rejected" : "unknown"
-            store.failed(point, state)
-            rows[index] = { ...point, state, reason: changed ? "reference changed" : code }
-            if (code === "429") store.cooldown()
-            if (!code || code === "429" || code === "401" || code === "403" || pilot) stopped = true
-          }
-        } finally {
-          store.release()
+        const pilot = cursor === 0
+        const item = todo[cursor++]
+        if (pilot) {
+          await worker(item, true)
+          continue
         }
-        if (pilot) return
+        const task = worker(item)
+          .catch((err) => {
+            stopped = true
+            fatal = err
+          })
+          .finally(() => inflight.delete(task))
+        inflight.add(task)
       }
-    } catch (e) {
-      stopped = true
-      throw e
+    } finally {
+      await Promise.allSettled(inflight)
     }
+    if (fatal) throw fatal
+
+    for (const [index, row] of rows.entries()) {
+      if (jobs[index].requireNative && row.nativeSatisfied === false)
+        row.reason = "native requirement unmet; source retained"
+    }
+    for (const [index, settings] of outputs) {
+      const row = rows[index]
+      if (!row.revision || !["done", "reused"].includes(row.state)) continue
+      if (jobs[index].requireNative && row.nativeSatisfied === false) continue
+      if (signal.aborted || !check()) {
+        row.state = "exportPending"
+        continue
+      }
+      try {
+        const source = store.lookup({ id: row.id, revision: row.revision })
+        if (!source) throw new Error("Missing receipt")
+        const { file, data } = await verified(source, active)
+        row.source = file
+        row.exports = await deliver(settings, data, source.sha, { ...active, read })
+        row.out = row.exports.find((item) => item.primary)?.out ?? file
+      } catch {
+        row.state = "exportPending"
+        row.reason = "source retained; retry locally"
+      }
+    }
+    if (signal.aborted) for (const row of rows) if (row.state === "held") row.state = "cancelled"
+    const firstIncomplete = rows.findIndex((r) => ["held", "cancelled", "notSent", "exportPending"].includes(r.state))
+    const position = progress.position + (firstIncomplete < 0 ? rows.length : firstIncomplete)
+    const warning = rows.some((r) => ["unknown", "rejected", "unverified"].includes(r.state))
+    store.finish(
+      position,
+      signal.aborted ? "cancelled" : position < progress.total ? "pending" : warning ? "review" : "finished",
+    )
+    return { rows, calls, scheduling }
+  } catch (error) {
+    if (!dry) store.finish(progress.position, signal.aborted ? "cancelled" : "interrupted")
+    throw error
+  } finally {
+    if (monitor) clearInterval(monitor)
   }
-  if (todo.length) await worker(true)
-  const settled = await Promise.allSettled(
-    Array.from({ length: Math.min(concurrency, todo.length - cursor) }, () => worker()),
-  )
-  for (const entry of settled) if (entry.status === "rejected") throw entry.reason
-  if (signal?.aborted) for (const row of rows) if (row.state === "held") row.state = "cancelled"
-  return { rows, calls }
+}
+function paging(args: Input) {
+  const size = args.pageSize ?? (args.action === "overview" ? 16 : 100)
+  const page = args.page ?? 1
+  return { size, page, start: (page - 1) * size }
+}
+
+async function overview(args: Input, c: Context) {
+  if (!args.out) throw new Error("Provide a PNG out path for the contact sheet")
+  const { size, start } = paging(args)
+  const sources = args.select
+    ? args.select.slice(start, start + size).map((id) => c.store.latest(id))
+    : c.store.overview(size, start)
+  if (!sources.length) throw new Error("No completed images for this page")
+  const inputs: string[] = []
+  const rows: Row[] = []
+  const seen: { id: string; sha: string; fingerprint?: string; rgb?: number[] }[] = []
+  for (const item of sources) {
+    if (!item) throw new Error("A selected ID has no completed image")
+    const { file, data } = await verified(item, c)
+    inputs.push(file)
+    const row = receipt(item, c.directory, c.store)
+    const same = seen.find((other) => other.sha === item.sha)
+    if (same) {
+      row.duplicateOf = same.id
+    } else {
+      const { diagnostics } = await runEngine(c.engine, ["inspect", "--input", "-", "--preview", "0"], data)
+      if (diagnostics) {
+        const a = BigInt(`0x${diagnostics.fingerprint}`)
+        const close = seen.find(
+          (o) =>
+            o.fingerprint &&
+            o.rgb?.every((value, i) => Math.abs(value - diagnostics.meanRgb[i]) <= 8) &&
+            (a ^ BigInt(`0x${o.fingerprint}`)).toString(2).replaceAll("0", "").length <= 4,
+        )
+        if (close) row.similarTo = close.id
+      }
+      seen.push({ id: item.id, sha: item.sha, fingerprint: diagnostics?.fingerprint, rgb: diagnostics?.meanRgb })
+    }
+    rows.push(row)
+  }
+  const out = await resolveFile(args.out, c.directory, "write", c.host)
+  for (const file of inputs) await recheckFile(file, c.directory, "read")
+  await recheckFile(out, c.directory, "write")
+  const payload = Buffer.from(JSON.stringify({ inputs, out, cols: args.cols, preview: c.host.vision ? 256 : 0 }))
+  const result = await writeImage(c.engine, ["contact"], payload)
+  return { rows, out: result.path, previews: result.preview ? [{ name: "overview.png", base64: result.preview }] : [] }
 }
 
 export function createBatchTool(imagegen: ImagegenTool, options?: Record<string, unknown>) {
   return {
     description:
-      "Generate or edit 1–100 PNGs. Use stable batch and job IDs, a pilot and bounded concurrency. Repeat the same run to resume. Never automatically replace an unknown job. Inspect history by ID, edit with parent:{id,revision}, restore to a new out without a new request. Use reconcile only with a user-confirmed existing PNG after interruption. maxCalls:0 previews the plan. No automatic quality retries.",
+      "Batch generation and edits. Up to 100 inline jobs or a local JSON manifest of up to 10000 jobs in segments. Use maxCalls:0 for preflight. Use run, status, pause, cancel or resume with the same batch name. Never replay unknown submissions. Edit with parent:{id,revision}, review history, restore original PNGs, or reconcile user-confirmed files. Use overview with out for a local contact sheet. localOnly re-exports verified sources without generation.",
     schema,
     async execute(
       input: unknown,
       directory: string,
       signal?: AbortSignal,
       host: HostAccess = {},
-    ): Promise<{ message: string; metadata: Record<string, unknown> }> {
+    ): Promise<{ message: string; metadata: Record<string, unknown>; previews?: Attachment[] }> {
       signal?.throwIfAborted()
       const parsed = schema.safeParse(input)
-      if (!parsed.success) throw new Error("Invalid batch arguments. Check action, IDs, image sizes and PNG paths.")
+      if (!parsed.success) throw new Error("Invalid batch arguments. Check action, IDs, image sizes and paths.")
       const args = parsed.data
       const settings = parseOptions(options)
       const ceiling = settings.concurrency
@@ -332,41 +521,102 @@ export function createBatchTool(imagegen: ImagegenTool, options?: Record<string,
         )
       })
       try {
-        if (action !== "history") store.claim(ceiling)
-        const context = {
+        store.recover()
+        if (["run", "resume", "restore", "reconcile"].includes(action)) store.claim(ceiling)
+        const context: Context = {
           store,
-          host: permissionCache(host),
+          host: { ...permissionCache(host), vision: host.vision === true && settings.preview !== false },
           directory: root,
           engine: { enginePath: settings.enginePath, signal },
+          convert: settings.convert,
         }
-        const { rows, calls } =
-          action === "run"
-            ? await generate(imagegen, args, context, settings.baseURL ?? "direct", concurrency)
-            : { rows: await localAction(args, context), calls: 0 }
-        const summary = rows
-          .map((row) =>
-            [
-              row.id,
-              row.revision ? `r${row.revision}` : "",
-              row.state,
-              row.reason,
-              row.review ? "review" : "",
-              row.parent ? `from ${row.parent.id}/r${row.parent.revision}` : "",
-              row.requestedModel
-                ? `requested ${row.requestedModel}, server ${row.reportedModel ?? "not reported"}`
-                : "",
-              row.out,
-            ]
-              .filter(Boolean)
-              .join(" "),
-          )
-          .join("\n")
-        const warning = rows.some((row) => row.state === "unknown" || row.state === "unverified")
-          ? " Check the files. Never automatically repeat unresolved requests."
+        let rows: Row[] = []
+        let calls = 0
+        let scheduling: { peak: number; slowdowns: number } | undefined
+        let out: string | undefined
+        let previews: Attachment[] | undefined
+        if (action === "pause" || action === "cancel") store.control(action === "pause" ? "paused" : "cancelled")
+        else if (action === "run" || action === "resume") {
+          const result = await generate(imagegen, args, context, settings.baseURL ?? "direct", concurrency)
+          rows = result.rows
+          calls = result.calls
+          scheduling = result.scheduling
+        } else if (action === "overview") {
+          const result = await overview(args, context)
+          rows = result.rows
+          previews = result.previews
+          out = result.out
+        } else if (action !== "status") rows = await localAction(args, context)
+        const { page, size, start } = paging(args)
+        const counts: Record<string, number> = {}
+        for (const row of rows) counts[row.state] = (counts[row.state] ?? 0) + 1
+        const warning = rows.some((r) => r.state === "unknown" || r.state === "unverified")
+          ? " Check files before proceeding. Never automatically repeat unresolved requests."
           : ""
+        const visible = action === "run" || action === "resume" ? rows.slice(start, start + size) : rows
+        const line = (row: Row) =>
+          [
+            row.id,
+            row.revision ? `r${row.revision}` : "",
+            row.state,
+            row.reason,
+            row.duplicateOf ? `identical to ${row.duplicateOf}` : "",
+            row.similarTo ? `possibly similar to ${row.similarTo}` : "",
+            row.review ? "review" : "",
+            row.parent ? `from ${row.parent.id}/r${row.parent.revision}` : "",
+            row.requestedModel ? `requested ${row.requestedModel}, server ${row.reportedModel ?? "not reported"}` : "",
+            row.out,
+            ...(row.exports?.filter((e) => !e.primary).map((e) => e.out) ?? []),
+          ]
+            .filter(Boolean)
+            .join(" ")
+        const resultText = visible.map(line).join("\n")
+        const summary =
+          resultText.length > 16000
+            ? `${resultText.slice(0, 15900)}\nTruncated. Choose smaller pages or inspect metadata.`
+            : resultText
+        const state = store.progress()
+        const progress = state
+          ? {
+              state: state.state,
+              total: state.total,
+              position: state.position,
+              submitted: state.submitted,
+              budget: state.budget,
+              manifest: !!state.file,
+            }
+          : undefined
+        const retryAfterMs = store.retryAfterMs()
+        const totals = store.totals()
+        const message = [
+          `Batch ${args.batch} | ${action} | ${calls} new submission(s) | page ${page}.\n${JSON.stringify(counts)}${warning}`,
+          progress
+            ? `Plan ${progress.state}, cursor ${progress.position}/${progress.total}, submitted ${progress.submitted}/${progress.budget}.`
+            : "",
+          action === "status" ? `History totals ${JSON.stringify(totals)}` : "",
+          retryAfterMs ? `Shared hold. Wait at least ${retryAfterMs} ms.` : "",
+          out ? `Contact sheet ${out} in row order.` : "",
+          summary,
+        ]
+          .filter(Boolean)
+          .join("\n")
         return {
-          message: `Batch ${args.batch} | ${action} | ${calls} new attempt(s).${warning}\n${summary}`.trim(),
-          metadata: { batch: args.batch, action, calls, rows },
+          message,
+          metadata: {
+            batch: args.batch,
+            action,
+            calls,
+            rows: visible,
+            counts,
+            page,
+            pageSize: size,
+            totals,
+            progress,
+            retryAfterMs,
+            scheduling,
+            ...(out ? { out } : {}),
+          },
+          ...(previews ? { previews } : {}),
         }
       } finally {
         store.close()

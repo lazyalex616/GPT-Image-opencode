@@ -41,7 +41,7 @@ const saved = () => readdirSync(path.join(base, "images"))
 
 test("standalone release has no host dependency or credential requirement", async () => {
   assert.equal(plugin.id, "gpt-image-opencode")
-  assert.equal(tools.size, 4)
+  assert.equal(tools.size, 5)
   assert.equal(img.width, 64)
   assert.match(readFileSync(path.join(dir, "THIRD-PARTY.txt"), "utf8"), /libwebp/)
   const v1 = await plugin.server({}, options)
@@ -257,5 +257,211 @@ test("published V2 bundle supports batch completion and local reuse", async () =
   assert.equal(r.metadata.rows[0].state, "done")
   const reuse = await batch(req)
   assert.equal(reuse.metadata.rows[0].state, "reused")
+  const history = await batch({ batch: "icons", action: "history" })
+  const first = history.metadata.rows[0]
+  assert.deepEqual([first.requestedModel, first.requestedSize, first.quality], ["gpt-image-2", "1254x1254", "medium"])
   assert.equal(calls, 1)
+})
+
+test("strict native request preserves actual source, skips local resize and does not chase the model label", async () => {
+  let calls = 0
+  globalThis.fetch = async (_url, opt) => {
+    calls++
+    const body = JSON.parse(opt.body)
+    assert.deepEqual([body.size, body.quality, body.model], ["3840x2160", "high", "gpt-image-2.6-sunburst"])
+    assert.match(body.prompt, /3840x2160/)
+    assert.doesNotMatch(body.prompt, /1254/)
+    return Response.json({ data: [{ b64_json: fixture }], quality: "medium", model: "gpt-image-2-codex" })
+  }
+  const native = {
+    nativeSize: "3840x2160",
+    nativeQuality: "high",
+    model: "gpt-image-2.6-sunburst",
+    requireNative: true,
+    redraws: 2,
+    out: "wanted.webp",
+    output_format: "webp",
+  }
+  const r = await generate(native)
+  assertJson(r.metadata)
+  assert.equal(r.metadata.nativeSatisfied, false)
+  assert.equal(r.metadata.exported, undefined)
+  assert.equal(r.metadata.out, path.join(base, "wanted-source.png"))
+  assert.deepEqual(readFileSync(r.metadata.out), bytes)
+  const a = r.metadata.attempts[0]
+  assert.deepEqual(
+    [a.requestedSize, a.requestedQuality, a.width, a.reportedModel, a.quality],
+    ["3840x2160", "high", 64, "gpt-image-2-codex", "medium"],
+  )
+  assert.match(r.content[0].text, /requirement unmet/)
+  for (const nativeSize of ["1x1", "3856x2160", "3840x2176", "3840x720", "2000x2001"])
+    await assert.rejects(generate({ ...native, nativeSize }))
+  await assert.rejects(generate({ ...native, resolution: "2048x2048" }))
+  assert.equal(calls, 1)
+})
+
+test("reference roles and background removal use one edit and check the actual pixels", async () => {
+  let calls = 0
+  globalThis.fetch = async (url, opt) => {
+    calls++
+    assert.ok(url.endsWith("/edits"))
+    const body = JSON.parse(opt.body)
+    assert.equal(body.background, "transparent")
+    for (const part of [
+      "delicate hair",
+      "shadow",
+      "Image 1: product",
+      "watercolor",
+      "tangerine",
+      "logo",
+      "avoid reflections",
+    ])
+      assert.ok(body.prompt.includes(part))
+    return reply(fixture)
+  }
+  const edit = {
+    images: ["sample.png"],
+    referenceRoles: ["product"],
+    cutout: "shadow",
+    style: "watercolor",
+    palette: ["tangerine"],
+    character: "logo",
+    avoid: ["avoid reflections"],
+  }
+  await generate(edit)
+  for (const args of [
+    { referenceRoles: [] },
+    { alpha: false },
+    { images: [], referenceRoles: [] },
+    { background: "opaque" },
+  ])
+    await assert.rejects(generate({ ...edit, ...args }))
+  assert.equal(calls, 1)
+})
+
+test("offline still and GIF review keeps contact previews out of metadata", async () => {
+  globalThis.fetch = async () => {
+    throw new Error("no networking")
+  }
+  const review = (input) => tools.get("gpt_image_review").execute(input, execution)
+  const r = await review({ inputs: ["sample.png", "sample.png"], checkText: ["春天"], out: "compare.png" })
+  assertJson(r.metadata)
+  assert.equal(r.metadata.assets[1].duplicateOf, 1)
+  assert.match(r.metadata.assets[0].diagnostics.fingerprint, /^[a-f0-9]{16}$/)
+  assert.match(r.content[0].text, /春天/)
+  assert.equal(r.content[1].mime, "image/png")
+  assert.equal(r.metadata.contact.preview, undefined)
+  assert.equal(execute("inspect", "--input", r.metadata.contact.path).width, 512)
+  writeFileSync(path.join(base, "review.gif"), Buffer.from(gif64, "base64"))
+  const gif = await review({ mode: "gif", inputs: ["review.gif"] })
+  assert.equal(gif.metadata.gif.frames, 2)
+  assert.equal(gif.metadata.gif.preview, undefined)
+  assert.equal(gif.content[1].mime, "image/png")
+  options.preview = false
+  try {
+    const r = await review({ inputs: ["sample.png"] })
+    assert.equal(typeof r.content, "string")
+    const a = await animate({ inputs: ["sample.png", "sample.png"], out: "silent.gif" })
+    assert.equal(typeof a.content, "string")
+  } finally {
+    options.preview = true
+  }
+})
+
+test("APNG, sequence and sheet work with the bundled Rust executable and no network", async () => {
+  const inputs = ["sample.png", "sample.png", "sample.png"]
+  for (const [format, out] of [
+    ["apng", "a.apng"],
+    ["sheet", "sheet.png"],
+    ["sequence", "film"],
+  ]) {
+    const r = await animate({ format, out, inputs, once: true, frame_ms: "50,150,100" })
+    assertJson(r.metadata)
+    assert.equal(r.metadata.route, "rust")
+    assert.equal(r.metadata.durationMs, 300)
+    assert.equal(r.metadata.format, format)
+    assert.equal(r.metadata.preview, undefined)
+    assert.equal(r.content[1].mime, "image/png")
+    assert.ok(r.metadata.motion.duplicates.length > 0)
+    if (format === "sequence") assert.ok(readdirSync(r.metadata.path).includes("timeline.json"))
+  }
+  for (const fields of [
+    { once: true, loop: 0 },
+    { autoGrid: true },
+    { playback: "reverse", engine: "rust" },
+    { format: "mp4", out: "v.mp4", loop: 1 },
+    { ffmpegPath: "/tmp/untrusted" },
+  ])
+    await assert.rejects(animate({ inputs, out: "invalid.gif", ...fields }))
+})
+
+test("configured Python exports videos only with an explicit trusted encoder", async () => {
+  if (!process.env.GPT_IMAGE_TEST_PYTHON) return
+  options.pythonPath = process.env.GPT_IMAGE_TEST_PYTHON
+  const inputs = ["sample.png", "sample.png", "sample.png"]
+  await assert.rejects(animate({ inputs, out: "missing.mp4" }), /ffmpegPath/)
+  const a = await animate({ inputs, out: "return.apng", frame_ms: "100", playback: "pingpong", once: true })
+  assert.equal(a.metadata.route, "python")
+  assert.equal(a.metadata.preview, undefined)
+  assert.equal(a.content[1].mime, "image/png")
+  if (!process.env.GPT_IMAGE_TEST_FFMPEG) return
+  options.ffmpegPath = process.env.GPT_IMAGE_TEST_FFMPEG
+  for (const format of ["mp4", "webm"]) {
+    const r = await animate({ inputs, out: `return.${format}`, frame_ms: "100" })
+    assertJson(r.metadata)
+    assert.equal(r.metadata.frames, 3)
+    assert.equal(r.metadata.format, format)
+  }
+})
+
+test("native acceptance requires the decoded source and confirmed server fields", async () => {
+  const source = execute(
+    "convert",
+    "--input",
+    img.path,
+    "--out",
+    path.join(base, "synthetic.png"),
+    "--size",
+    "1024x1024",
+    "--background",
+    "#ffffff",
+  )
+  const data = readFileSync(source.path).toString("base64")
+  let count = 0
+  globalThis.fetch = async () =>
+    Response.json({
+      data: [{ b64_json: data }],
+      quality: "high",
+      model: ++count === 1 ? "gpt-image-2.6-flare" : undefined,
+    })
+  const input = {
+    model: "gpt-image-2.6-flare",
+    nativeQuality: "high",
+    nativeSize: "1024x1024",
+    requireNative: true,
+    output_format: "webp",
+    out: "confirmed.webp",
+  }
+  const ok = await generate(input)
+  assert.equal(ok.metadata.nativeSatisfied, true)
+  assert.equal(ok.metadata.exported.format, "webp")
+  const absent = await generate(input)
+  assert.equal(absent.metadata.nativeSatisfied, false)
+  assert.equal(absent.metadata.exported, undefined)
+  assert.equal(count, 2)
+})
+
+test("transparent trim and centering are local and mutually exclusive", async () => {
+  globalThis.fetch = async () => {
+    throw new Error("unexpected fetch")
+  }
+  const convert = (fields) =>
+    tools
+      .get("gpt_image_convert")
+      .execute({ inputs: ["sample.png"], outDir: "crop", format: "png", ...fields }, execution)
+  const r = await convert({ trim: true })
+  assert.ok(r.metadata.assets[0].width <= 64)
+  const centered = await convert({ centerAlpha: true })
+  assert.equal(centered.metadata.assets[0].width, 64)
+  await assert.rejects(convert({ centerAlpha: true, trim: true }))
 })

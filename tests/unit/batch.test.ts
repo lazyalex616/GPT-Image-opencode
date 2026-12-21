@@ -36,6 +36,7 @@ function fake(onCall?: (prompt: string, images: string[], signal?: AbortSignal) 
   imagegen.execute = async (input, directory, signal, host) => {
     const args = imagegen.schema.parse(input)
     for (const file of args.images ?? []) host?.verifyInput?.(file, await fs.readFile(file))
+    host?.beforeSubmit?.()
     await onCall?.(args.prompt, args.images ?? [], signal)
     const out = await saveGeneratedImage(args.out, directory, PNG_BASE64)
     return { ...out, attempts: [{ ...out.image, issues: [] }], previews: [] }
@@ -48,7 +49,7 @@ test("schema supports 100 jobs and execution verifies all permissions before the
   expect(z.toJSONSchema(tool.schema, { io: "input" }).type).toBe("object")
   expect(tool.schema.safeParse({ batch: "one", jobs: jobs(100) }).success).toBeTrue()
   expect(tool.schema.safeParse({ batch: "one", jobs: jobs(101) }).success).toBeFalse()
-  expect(tool.schema.safeParse({ batch: "one", jobs: jobs(2), concurrency: 9 }).success).toBeFalse()
+  expect(tool.schema.safeParse({ batch: "one", jobs: jobs(2), concurrency: 33 }).success).toBeFalse()
   await expect(tool.execute({ batch: "one", jobs: [make(0), make(0)] }, dir)).rejects.toThrow("distinct")
   await expect(tool.execute({ batch: "one", jobs: [make(0), { ...make(1), out: "../bad.png" }] }, dir)).rejects.toThrow(
     "approval",

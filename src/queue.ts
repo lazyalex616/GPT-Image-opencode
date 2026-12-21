@@ -7,8 +7,8 @@ export class ImageQueue {
   private readonly waiting = new Set<() => void>()
 
   constructor(private readonly limit = 3) {
-    if (!Number.isInteger(limit) || limit < 1 || limit > 8)
-      throw new Error("concurrency must be an integer from 1 to 8")
+    if (!Number.isInteger(limit) || limit < 1 || limit > 32)
+      throw new Error("concurrency must be an integer from 1 to 32")
   }
 
   private async acquire(signal?: AbortSignal) {

@@ -1,6 +1,10 @@
 """Offline, generated fixtures only. Execute with python -I -B python/test_sprite_gif.py."""
 
+import base64
+import io
 import json
+import os
+import random
 import runpy
 import subprocess
 import sys
@@ -11,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 SCRIPT = Path(__file__).with_name("sprite_gif.py")
 module = runpy.run_path(str(SCRIPT))
@@ -26,7 +30,7 @@ def read_frames(name):
             image.seek(i)
             rgba = image.convert("RGBA")
             result.append((rgba, image.info["duration"]))
-        return result, image.info["loop"]
+        return result, image.info.get("loop")
 
 
 def run_cli(data):
@@ -55,6 +59,232 @@ class AnimationTest(unittest.TestCase):
             "out": str(self.dir / "结果.gif"),
             "key": "#00b140",
         }
+
+    def native_sample(self, loop=None):
+        file = self.dir / "sample.gif"
+        colors = [(200, 20, 40), (15, 40, 180), (70, 190, 50), (185, 100, 60)]
+        source = []
+        for i, color in enumerate(colors):
+            frame = Image.new("RGBA", (64, 40))
+            ImageDraw.Draw(frame).rectangle((i * 12 + 2, 12, i * 12 + 11, 24), fill=color)
+            source.append(frame)
+        settings = {} if loop is None else {"loop": loop}
+        source[0].save(
+            file,
+            save_all=True,
+            append_images=source[1:],
+            duration=[40, 220, 100, 40],
+            disposal=2,
+            optimize=False,
+            **settings,
+        )
+        return {"sourceGif": str(file), "out": str(self.dir / "result.webp")}
+
+    def test_single_play_and_loop_override_roundtrip(self):
+        req = self.native_sample()
+        for fmt, expected in (("gif", None), ("webp", 1), ("apng", 1)):
+            out = self.dir / f"single.{fmt}"
+            report = animate(dict(req, out=str(out)))
+            self.assertTrue(report["once"])
+            self.assertEqual(report["delaysMs"], [40, 220, 100, 40])
+            with Image.open(report["path"]) as im:
+                self.assertEqual(im.info.get("loop"), expected)
+                self.assertEqual(im.n_frames, 4)
+            with Image.open(animate(dict(req, out=str(out), loop=0))["path"]) as im:
+                self.assertEqual(im.info.get("loop"), 0)
+        repeated = self.native_sample(4)
+        self.assertEqual(animate(repeated)["loop"], 4)
+        self.assertTrue(animate(dict(repeated, once=True))["once"])
+
+    def test_target_fps_preserves_variable_source_timing_and_last_pose(self):
+        req = self.native_sample()
+        native, _ = read_frames(req["sourceGif"])
+        report = animate(dict(req, fps=25))
+        self.assertEqual((report["frames"], report["durationMs"], report["fps"]), (10, 400, 25))
+        self.assertEqual((report["interpolatedFrames"], report["heldFrames"]), (0, 6))
+        frames, _ = read_frames(report["path"])
+        expected = [0, 1, 1, 1, 1, 1, 1, 2, 2, 3]
+        for (frame, delay), i in zip(frames, expected, strict=True):
+            self.assertEqual(delay, 40)
+            self.assertEqual(frame.tobytes(), native[i][0].tobytes())
+        direct = animate(dict(req, fps=25, preserveDuration=False))
+        self.assertEqual((direct["frames"], direct["durationMs"]), (4, 160))
+        slow = animate(dict(req, fps=25, speed=0.5))
+        self.assertEqual((slow["frames"], slow["durationMs"]), (20, 800))
+        skipped = animate(dict(req, fps=5))
+        self.assertEqual(skipped["droppedFrames"], 2)
+        ends, _ = read_frames(skipped["path"])
+        self.assertEqual(ends[0][0].tobytes(), native[0][0].tobytes())
+        self.assertEqual(ends[-1][0].tobytes(), native[-1][0].tobytes())
+
+    def test_timing_follows_reversed_frames_and_pingpong_endpoints(self):
+        req = self.native_sample()
+        original, _ = read_frames(req["sourceGif"])
+        for args, order, times in [
+            ({"playback": "reverse", "speed": 2}, [3, 2, 1, 0], [20, 50, 110, 20]),
+            ({"playback": "pingpong"}, [0, 1, 2, 3, 2, 1, 0], [40, 220, 100, 40, 100, 220, 40]),
+            ({"playback": "pingpong", "loop": 0}, [0, 1, 2, 3, 2, 1], [40, 220, 100, 40, 100, 220]),
+            ({"playback": "reverse", "frames": "1-3", "frame_ms": "35,55,70"}, [2, 1, 0], [70, 55, 35]),
+        ]:
+            with self.subTest(args=args):
+                out = animate({**req, **args})
+                frames, _ = read_frames(out["path"])
+                self.assertEqual([t for _, t in frames], times)
+                self.assertEqual([f.tobytes() for f, _ in frames], [original[n][0].tobytes() for n in order])
+
+    @unittest.skipUnless(find_spec("cv2") and find_spec("numpy"), "optional optical flow dependencies")
+    def test_once_does_not_interpolate_the_end_back_to_the_start(self):
+        req = self.native_sample()
+        result = animate(dict(req, interpolate=4, fps=25, preserveDuration=False))
+        self.assertEqual(result["frames"], 13)
+        self.assertEqual(result["interpolatedFrames"], 9)
+        orig, _ = read_frames(req["sourceGif"])
+        frames, _ = read_frames(result["path"])
+        for n in range(4):
+            self.assertEqual(frames[n * 4][0].tobytes(), orig[n][0].tobytes())
+        self.assertEqual(frames[-1][0].tobytes(), orig[-1][0].tobytes())
+        timed = animate(dict(req, interpolate=4, fps=50))
+        output, _ = read_frames(timed["path"])
+        self.assertEqual((len(output), timed["durationMs"]), (20, 400))
+        for idx in (18, 19):
+            self.assertEqual(output[idx][0].tobytes(), orig[-1][0].tobytes())
+        self.assertEqual(timed["sourceFrames"] + timed["heldFrames"] + timed["interpolatedFrames"], 20)
+
+    def test_byte_budget_blocks_publication(self):
+        req = self.native_sample()
+        for fmt, ext in [
+            ("gif", "gif"),
+            ("webp", "webp"),
+            ("sequence", "dir"),
+            ("sheet", "png"),
+            ("apng", "apng"),
+        ]:
+            out = self.dir / f"limited-{fmt}.{ext}"
+            with self.assertRaisesRegex(Invalid, "maxBytes"):
+                animate(dict(req, format=fmt, out=str(out), maxBytes=24))
+            self.assertFalse(out.exists())
+            self.assertFalse(list(self.dir.glob(".gpt-image-*")))
+        good = animate(req)
+        exact = animate(dict(req, maxBytes=good["bytes"]))
+        self.assertEqual(exact["bytes"], good["bytes"])
+
+    def test_png_exports_are_lossless_and_versioned(self):
+        req = self.native_sample()
+        native, _ = read_frames(req["sourceGif"])
+        sequence = self.dir / "sequence"
+        sequence.mkdir()
+        sentinel = sequence / "untouched"
+        sentinel.write_text("mine", encoding="utf-8")
+        report = animate(dict(req, format="sequence", out=str(sequence)))
+        root = Path(report["path"])
+        self.assertEqual(root.name, "sequence-v2")
+        self.assertTrue(report["versioned"])
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "mine")
+        self.assertEqual(sum(p.stat().st_size for p in root.iterdir()), report["bytes"])
+        manifest = json.loads((root / "timeline.json").read_bytes())
+        self.assertEqual(manifest["delaysMs"], [40, 220, 100, 40])
+        self.assertTrue(manifest["once"])
+        for i, (image, _) in enumerate(native, 1):
+            with Image.open(root / f"frame-{i:04d}.png") as frame:
+                self.assertEqual(frame.tobytes(), image.tobytes())
+        board = animate(dict(req, format="sheet", sheetCols=3, out=str(self.dir / "board.png")))
+        self.assertEqual((board["sheetCols"], board["sheetRows"]), (3, 2))
+        with Image.open(board["path"]) as im:
+            self.assertEqual(im.size, (192, 80))
+            self.assertEqual(im.crop((0, 40, 64, 80)).tobytes(), native[-1][0].tobytes())
+            self.assertEqual(im.getpixel((170, 63))[3], 0)
+        apng = animate(dict(req, format="apng", out=str(self.dir / "a.png"), frames="1,1,3,4"))
+        frames, _ = read_frames(apng["path"])
+        self.assertEqual(len(frames), 4)
+        self.assertEqual(frames[1][0].tobytes(), native[0][0].tobytes())
+
+    def test_motion_and_contact_preview(self):
+        files = []
+        for i, color in enumerate(["red", "red", "red", "blue", None, "blue", "blue"]):
+            name = self.dir / f"motion-{i}.png"
+            Image.new("RGBA", (40, 20), color).save(name)
+            files.append(str(name))
+        report = animate({"out": self.req["out"], "inputs": files, "preview": 192})
+        self.assertEqual(report["motion"]["duplicates"], [2, 3, 7])
+        self.assertEqual(report["motion"]["missing"], [5])
+        self.assertIn(4, report["motion"]["jumps"])
+        self.assertTrue(report["motion"]["loopSeam"])
+        with Image.open(io.BytesIO(base64.b64decode(report["preview"]))) as image:
+            self.assertEqual(image.size, (192, 192))
+
+    def test_stabilize_only_when_multiple_textured_margins_agree(self):
+        canvas = Image.frombytes("L", (128, 128), random.Random(1).randbytes(128 * 128)).convert("RGBA")
+        files = []
+        for i, (dx, dy) in enumerate(((0, 0), (2, -1), (-4, 3))):
+            file = self.dir / f"shift-{i}.png"
+            ImageChops.offset(canvas, dx, dy).save(file)
+            files.append(str(file))
+        result = animate({"inputs": files, "out": str(self.dir / "aligned.webp"), "stabilize": True})
+        self.assertEqual(result["stabilizedFrames"], 2)
+        frames, _ = read_frames(result["path"])
+        self.assertTrue(all(f.tobytes() == canvas.tobytes() for f, _ in frames))
+        still = animate(dict(self.native_sample(), stabilize=True))
+        self.assertEqual(still["stabilizedFrames"], 0)
+
+    def test_invalid_retime_and_no_implicit_ffmpeg(self):
+        req = self.native_sample()
+        for opts in [
+            {"loop": 0, "once": True},
+            {"playback": "bad"},
+            {"speed": False},
+            {"speed": 0.01},
+            {"speed": 11},
+            {"preserveDuration": "true"},
+            {"maxBytes": 0},
+            {"format": "mp4"},
+            {"stabilize": "true"},
+            {"out": str(self.dir / "movie.webm")},
+            {"out": str(self.dir / "movie.mp4"), "ffmpegPath": "ffmpeg"},
+        ]:
+            with self.subTest(opts=opts), self.assertRaises(Invalid):
+                animate(dict(req, **opts))
+
+    @unittest.skipUnless(os.environ.get("GPT_IMAGE_TEST_FFMPEG"), "optional configured FFmpeg")
+    def test_local_video_echoes_variable_timing_and_webm_alpha(self):
+        exe = os.environ["GPT_IMAGE_TEST_FFMPEG"]
+        req = self.native_sample()
+        for fmt in ("mp4", "webm"):
+            out = self.dir / f"output.{fmt}"
+            request = dict(req, out=str(out), ffmpegPath=exe)
+            result = animate(request)
+            self.assertEqual((result["durationMs"], result["frames"]), (400, 4))
+            self.assertTrue(result["once"])
+            self.assertEqual(result["bytes"], out.stat().st_size)
+            if fmt == "webm":
+                alpha = subprocess.run(
+                    [
+                        exe,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-nostdin",
+                        "-protocol_whitelist",
+                        "file,pipe",
+                        "-c:v",
+                        "libvpx-vp9",
+                        "-i",
+                        str(out),
+                        "-vf",
+                        "alphaextract",
+                        "-frames:v",
+                        "1",
+                        "-pix_fmt",
+                        "gray",
+                        "-f",
+                        "rawvideo",
+                        "pipe:1",
+                    ],
+                    capture_output=True,
+                    check=True,
+                    timeout=20,
+                ).stdout
+                self.assertLess(min(alpha), 16)
+                self.assertGreater(max(alpha), 235)
 
     def test_sixty_distinct_frames_and_exact_clock(self):
         for fmt, pattern in [("gif", [20, 10, 20]), ("webp", [17, 16, 17])]:

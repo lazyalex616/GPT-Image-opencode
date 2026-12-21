@@ -19,6 +19,7 @@ pub struct Report {
     alpha: bool,
     transparent: bool,
     bytes: usize,
+    diagnostics: crate::review::Diagnostics,
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<String>,
 }
@@ -32,7 +33,8 @@ impl Report {
         };
         ensure!(path.to_str().is_some(), "path is not valid Unicode");
         let (width, height) = frame.pixels.dimensions();
-        let transparent = frame.alpha && frame.pixels.pixels().any(|p| p[3] != 255);
+        let diagnostics = crate::review::inspect(&frame.pixels);
+        let transparent = frame.alpha && diagnostics.transparent_ratio > 0.0;
         Ok(Self {
             path,
             format: frame.format,
@@ -41,6 +43,7 @@ impl Report {
             versioned: false,
             alpha: frame.alpha,
             transparent,
+            diagnostics,
             bytes: data.len(),
             preview: encode::preview(&frame.pixels, edge)?,
         })

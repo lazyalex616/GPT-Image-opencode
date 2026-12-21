@@ -1,15 +1,18 @@
 # GPT-Image-opencode
 
-用 OpenCode 已有的 ChatGPT 登录画图、基于参考图编辑、批量生成和制作动图。Rust 负责图片校验和本地导出。可选的 Python 扩展可以为已有动画补帧。
+**English** · [简体中文](README.zh-CN.md)
 
-[下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
+Generate and edit images in OpenCode using your ChatGPT subscription. Keep the original file, compare revisions, and pick up an interrupted series without sending the same request again.
 
-## 安装
+[Download](https://github.com/lazyalex616/GPT-Image-opencode/releases/latest) · [Batch guide](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Optional animation tools](python/README.md) · [Build and test](CONTRIBUTING.md)
 
-1. 从 Releases 选择 win32-x64、linux-x64、linux-arm64、darwin-x64 或 darwin-arm64，核对 SHA256SUMS 后解压到固定目录。
-2. 在 OpenCode 2 的 `opencode.jsonc` 中替换原来的 `opencode-gpt-imagegen@latest`，保留其余配置。若另装了注册 `gpt_imagegen_gif` 的本地插件，停用旧注册，避免同名冲突。示例路径相对于配置文件，升级时改用新版的 dist 目录。
-3. 使用支持图片接口的 OpenAI 连接。Codex browser 或 device code 登录可用，单纯的 token sharing 不满足这个插件的图片授权要求。重新加载后用 `opencode plugin list` 检查 `gpt-image-opencode`。
-4. 原生 GIF、拼图切帧和静图转换无需 Python。若要补帧，在独立环境安装 [光流依赖](python/README.md)，再在 options 中指定解释器绝对路径 `pythonPath`。配置文件只写路径，不写凭据。
+This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). The OpenCode adapters are TypeScript. A bundled Rust executable handles decoding, validation, saving and export. No local AI model or GPU is required.
+
+## Install
+
+1. Download the archive for your machine from Releases. Choose `win32-x64`, `linux-x64`, `linux-arm64`, `darwin-x64` or `darwin-arm64`. Check the archive against `SHA256SUMS` and unpack it into a permanent directory.
+2. In your OpenCode 2 `opencode.jsonc`, replace the original `opencode-gpt-imagegen@latest` entry with the plugin below. Keep your other plugins and settings. Point `package` at the extracted `dist` directory. Remove duplicate registrations of `gpt_imagegen` and `gpt_imagegen_gif` from that configuration.
+3. In `/connect`, choose OpenAI and a Codex browser or device code login with image access. Some OpenCode versions label these methods “legacy”. Token sharing alone does not provide this access. Reload OpenCode and check `opencode plugin list` for `gpt-image-opencode`.
 
 ```json
 {
@@ -22,67 +25,101 @@
 }
 ```
 
-## 四个工具
+Start with a request like “Draw a folded paper boat with a transparent background. Save boat.png and check that the background pixels are actually transparent.” One generation uses subscription allowance. The plugin never switches to a paid API or a different image provider on failure.
 
-| 想做的事             | 工具                | 示例                                                                     |
-| -------------------- | ------------------- | ------------------------------------------------------------------------ |
-| 画图、修图、看图核对 | `gpt_imagegen`      | 画一只折纸鹤，透明底，交付 1920×1080 PNG，检查有没有真正透明的像素。     |
-| 本地转换             | `gpt_image_convert` | 把这两张图导成 320×180 透明 WebP，保留完整主体，每张最多 80 KB。         |
-| 批量生图与修订       | `gpt_image_batch`   | 做一套节气图。先试画第一张，再并发画其余的。只改春分的颜色，保留第一版。 |
-| 原生 GIF 与本地动图  | `gpt_imagegen_gif`  | 让纸船循环起伏。保留原生 GIF，再用光流补到每秒 60 帧，导出动态 WebP。    |
+## Tools
 
-## 格式、分辨率和透明度
+| Tool                | Example                                                                       |
+| ------------------- | ----------------------------------------------------------------------------- |
+| `gpt_imagegen`      | Edit the boat photo. Keep the lettering and remove the background.            |
+| `gpt_image_batch`   | Make four seasonal covers with the same boat. Change just the winter version. |
+| `gpt_image_review`  | Compare the originals side by side, flag duplicates and check the logo.       |
+| `gpt_imagegen_gif`  | Ask GPT for a looping GIF of the boat rocking on water.                       |
+| `gpt_image_convert` | Export a copy at 320 × 180 WebP, under 80 KB.                                 |
+
+### Still images and edits
 
 ```json
 {
-  "prompt": "One emerald origami crane with gold accents, isolated on a clear background",
-  "out": "crane.png",
+  "prompt": "Keep the blue hull, folds and lettering. Remove the background.",
+  "images": ["boat.png"],
+  "referenceRoles": ["Product and exact lettering"],
+  "cutout": "shadow",
+  "out": "boat-cutout.png",
   "size": "1672x941",
-  "output_format": "png",
-  "resolution": "1920x1080",
-  "alpha": true,
-  "fit": "contain"
+  "review": true,
+  "checkText": ["Harbor"]
 }
 ```
 
-`size` 为构图提示，可选 1254x1254、1536x1024、1024x1536、1448x1086、1086x1448、1672x941、941x1672。用 `resolution` 指定准确交付尺寸。服务端决定原图尺寸和质量。转换时保留原始 PNG，单独回报实际交付路径。4K 导出可在本地完成，不能据此声称原生 4K。
+- `size` is the required composition hint. Choose `1254x1254`, `1536x1024`, `1024x1536`, `1448x1086`, `1086x1448`, `1672x941` or `941x1672`.
+- Attach up to five PNG, JPEG or WebP references, at most 12 MiB each and 24 MiB combined. Use one `referenceRoles` entry per input. Share `character`, `style`, `palette` and `avoid` between edits.
+- Choose `background: "transparent"` or `alpha: true` for transparency. With a reference, `cutout: "subject"` requests clean edges and `"shadow"` asks GPT to preserve a contact shadow. The receipt distinguishes an alpha channel from actual transparent pixels. Inspect fine hair and translucent edges visually.
+- For a separate delivery, choose `resolution` in pixels, `fit` of `contain`, `cover` or `stretch`, and `output_format` of `png`, `jpeg` or `webp` with matching extension. JPEG cannot preserve alpha. Optional `trim` removes fully transparent margins. `export_quality` and `maxBytes` control the local encoder. The source PNG is retained even if export fails.
+- `gpt_image_convert` takes `inputs` (up to 16), `outDir` and `format`. Choose `size` or `preset`. Options include `fit`, `quality`, `background`, `maxBytes` and either `trim` or `centerAlpha`. Re-encoding strips source metadata.
 
-- `output_format` 选 png、jpeg 或 webp，扩展名须匹配。默认 PNG。可加 `maxBytes` 和 `export_quality`，后者控制本地 JPEG、WebP 的质量或 PNG 的无损压缩力度。
-- `fit` 可选 contain 补边、cover 居中裁切、stretch 拉伸。透明图用 `alpha: true` 或 `background: "transparent"`。工具分别检查通道与透明像素，只有补边透明时也会告警。JPEG 无透明通道。
-- `images` 最多五张静图，每张上限 12 MiB，总量上限 24 MiB。支持 PNG、JPEG、WebP。
-- `model` 可提交 gpt-image-2、gpt-image-2.6、gpt-image-2.6-sunburst 或 gpt-image-2.6-flare。订阅接口可能回报 gpt-image-2-codex。应区分请求值和回报值，不能由成功状态推断模型版本。
-- OpenCode 2 视觉模型可接收最长边 256 像素的缩略图。明确允许时用 `review: true` 同时对比前两张参考图。用 `checkText` 给出要核对的文字。小字应查看原件。视觉判断由 Agent 完成。V1 和已知纯文本模型仅接收文字。设 `preview: false` 可禁止缩略图进入当前对话模型。
-- `gpt_image_convert` 需要 `inputs`、`outDir`、`format`，每次最多 16 张。支持 `size` 或 `preset`、`quality`、`fit`、`background` 和 `maxBytes`。重编码时清除源文件元数据。
-
-## 原生 GIF 和高帧率
+### Request native pixels and verify the result
 
 ```json
 {
-  "prompt": "Loop a small paper boat rocking on calm water. Stationary camera.",
+  "prompt": "A watercolor harbor at dawn",
+  "size": "1672x941",
+  "nativeSize": "3840x2160",
+  "nativeQuality": "high",
+  "model": "gpt-image-2.6-sunburst",
+  "requireNative": true,
+  "out": "harbor.png"
+}
+```
+
+The subscription service decides which model, size and quality it returns. In tests, a 3840 × 2160 Sunburst request returned 1672 × 941, medium quality, labeled `gpt-image-2-codex`. That label does not identify a particular 2.6 variant. A local 4K export is always labeled as a conversion.
+
+`nativeSize` overrides the shape hint. Both edges must be multiples of 16, at most 3840 pixels, aspect ratio up to 3:1, with 655,360 to 8,294,400 pixels in total. `nativeQuality` accepts low, medium or high. Model hints include `gpt-image-2`, `gpt-image-2.6` and its `-sunburst` and `-flare` variants. Omit the model if you care only about pixels. With `requireNative`, unmet or unconfirmed requirements set `nativeSatisfied` to false. The actual source stays on disk and no conversion or retry follows.
+
+### Review existing work
+
+`gpt_image_review` accepts up to 16 stills in `inputs` and an optional PNG contact sheet destination `out`. Compare the original and a revision in input order. Identical files are checked by SHA-256. Other signals, including similar composition, blank images, edge contact and possible matte color, are heuristics. Use `mode: "gif"` for timing and motion or `mode: "grid"` to inspect one sprite sheet.
+
+OpenCode 2 can attach a preview up to 256 pixels across to a vision-capable conversation. Set `preview: false` to opt out. V1 and known text-only models receive text. With permission, `review: true` on a generation includes the first two reference thumbnails. Use `checkText` for exact spelling and `criteria` in the review tool for identity, anatomy, logos or continuity. The agent should inspect full-size details before acceptance. There is no automatic OCR or semantic guarantee.
+
+### Resume a series
+
+Save this private manifest as `weather.json`. Named presets can hold character, product and scene references. A job overrides its preset, which overrides the defaults.
+
+```json
+{
+  "defaults": { "size": "1254x1254", "style": "cut paper", "palette": ["blue", "cream"] },
+  "presets": { "boat": { "images": ["boat.png"], "referenceRoles": ["Preserve the boat and name"] } },
+  "jobs": [
+    { "id": "rain", "preset": "boat", "prompt": "A rainy crossing", "out": "rain.png" },
+    { "id": "snow", "preset": "boat", "prompt": "A snowy crossing", "out": "snow.png" }
+  ]
+}
+```
+
+Run `{"batch":"weather","manifest":"weather.json","maxCalls":0}` for preflight. Change `maxCalls` to 1 for a pilot. Continue with `{"batch":"weather","action":"resume","maxCalls":1}`. File manifests support up to 10,000 jobs, with at most 100 jobs per segment. Inline requests support 100 jobs. Each file run needs an explicit request cap. Use `budget` for the plan, `select` for particular IDs, `rework` for a named revision, and `parent` to branch from a saved revision.
+
+Use `status`, `pause`, `resume` or `cancel` to control scheduling. Pausing does not unsend requests. Use `history`, `restore`, `overview` and `localOnly` to inspect, recover and re-export without generation. Keep source files and private manifests. See [recovery and examples](docs/batch-roadmap.md).
+
+### Native GIFs and optional exports
+
+```json
+{
+  "prompt": "A small paper boat rocking gently on water. Fixed camera, seamless loop.",
   "out": "boat.gif",
   "frame_count": 10,
   "frame_duration_ms": 100
 }
 ```
 
-有 `prompt` 时请求服务端原生 GIF，可用 `images` 指定静态参考图。2–16 帧，每帧 20–2000 毫秒，默认 9 帧和 200 毫秒。原始字节经完整解码校验后保存。原生能力取决于账号和入口。遇到拒绝不会自动改走其他渠道。参见 [OpenAI 图片文档](https://developers.openai.com/api/docs/guides/image-generation#generate-animated-gif-output)。
+A prompt requests a native GIF, optionally using still `images`. Request 2–16 frames at 20–2000 ms per frame. All frames are decoded before the original bytes are saved. Availability varies by account. A failed request never starts an alternate generation.
 
-对刚才的 GIF 进行第二次本地处理，10 个原始画面加 50 个光流估算画面，共 1 秒。
+For an explicit local job, use `inputs` in order or `sheet` with `cols` and `rows`. Try `autoGrid: true` for separated cells. Ambiguous sheets need manual coordinates. `centerAlpha` recenters visible pixels and can remove intentional movement. Choose `once` or `loop`. Rust exports GIF, WebP, APNG, a PNG `sheet` or a `sequence` directory with timing metadata.
 
-```json
-{ "sourceGif": "boat.gif", "out": "smooth.webp", "interpolate": 6, "fps": 60, "width": 512 }
-```
+[Optional Python tools](python/README.md) support `sourceGif`, `speed`, `playback`, `stabilize`, `maxBytes` and optical flow. Configure an absolute `pythonPath`. For MP4 and WebM, also set `ffmpegPath` to a trusted installed executable. No executable is downloaded by the plugin. Resampling a GIF preserves its duration by default. Interpolated frames are estimates. For example, `{"sourceGif":"boat.gif","out":"smooth.webp","interpolate":6,"fps":60,"width":512}` requests 60 fps playback. GIF delays have 10 ms granularity and some players stretch short frames. Prefer WebP for high frame rates. Reported frame rates describe the encoded file.
 
-- `sheet` 加 `cols`、`rows` 处理网格图，也可传 `inputs` 静图序列。兼容 `frame_ms`、`frames`、`width`、`inset`、`key` 和 `tolerance`。默认使用 Rust，`engine: "python"` 可切换兼容实现。
-- `sourceGif` 或 `interpolate` 需要 Python。光流补帧倍率 2–8，最多 240 帧。补帧可能在遮挡处产生重影，请检查边缘和首尾衔接。
-- 本地 `fps` 支持 1–60。60 fps 的 WebP 使用 17/16/17 毫秒帧间隔。GIF 只能用百分之一秒计时，名义 60 fps 采用 20/10/20 毫秒。部分播放器会延长 10 毫秒帧。建议流畅播放用 WebP，兼容 GIF 选 50 fps 或更低。工具回报编码时序，无法保证屏幕实播帧率。
+## Limits and privacy
 
-## 并发、隐私与恢复
+Default concurrency is 3. Keep it at 1–3 on small laptops. An explicit ceiling up to 32 is available for batch work. The service can rate-limit requests at any level. Automatic redraws require both `redraws` and `maxRedraws`, defaulting to zero and capped at two. Errors with uncertain outcomes never trigger an automatic replay. Existing outputs are preserved under versioned filenames. External directories require host authorization.
 
-批量清单可容纳 1–100 项。默认并发 3，配置上限可设为 1–8。首次请求先试一张。用 `maxCalls: 0` 预检，用 `history` 查询，`restore` 导出历史版本。历史依赖保留的文件。已知生成结果可用 `reconcile` 核对。详见 [批量示例](docs/batch-roadmap.md)。
-
-生成、编辑和重画会消耗当前通道额度。单图的 `redraws` 和配置的 `maxRedraws` 默认都是零，取较小值，最多两次。超时、连接中断、损坏响应、限流时不自动重发。并发同名保存按 -v2 至 -v999 分版。外部目录访问遵守宿主权限。
-
-可选 `baseURL` 代理必须实现兼容的图片路由。它会收到提示词和参考图，插件不会向其发送 ChatGPT 登录凭据。只安装可信发布包。使用 `enginePath` 或 `GPT_IMAGE_BIN` 可指定绝对路径。配置 `convert: false` 可停用单独的转换工具。
-
-Independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). See [NOTICE.md](NOTICE.md).
+The optional `baseURL` proxy receives the prompt and references, never the host's ChatGPT credentials. Leave it unset for direct subscription access. `enginePath` or `GPT_IMAGE_BIN` can point to a matching absolute executable. Set `convert: false` to disable the standalone converter. See [NOTICE](NOTICE.md) for credits.

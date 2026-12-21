@@ -2,6 +2,8 @@
 export type OpenAIAuth = { type: "oauth"; access: string; accountId?: string }
 export type LoadOpenAIAuth = () => Promise<OpenAIAuth | undefined>
 export type ImageGenerationDetails = {
+  requestedSize?: string
+  requestedQuality?: string
   quality?: string
   outputTokens?: number
   requestedModel?: string
@@ -9,6 +11,7 @@ export type ImageGenerationDetails = {
 }
 
 export type HostAccess = {
+  beforeSubmit?: () => void
   vision?: boolean
   verifyInput?: (file: string, bytes: Buffer) => void
   external?: (directory: string) => Promise<void>
@@ -24,12 +27,21 @@ export type Asset = {
   versioned: boolean
   alpha: boolean
   transparent: boolean
+  diagnostics?: {
+    blank: boolean
+    clippedEdges: string[]
+    fringe: boolean
+    transparentRatio: number
+    fingerprint: string
+    meanRgb: number[]
+  }
   format: string
 }
 
 export type Attempt = Asset & ImageGenerationDetails & { issues: string[] }
 
 export type ImagegenResult = {
+  nativeSatisfied?: boolean
   savedPath: string
   versioned: boolean
   message: string

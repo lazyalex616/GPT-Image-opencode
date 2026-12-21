@@ -1,14 +1,20 @@
 """Local animation encoder. One bounded JSON request on stdin, one receipt on stdout."""
 
+import base64
 import io
 import json
+import math
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
-from itertools import pairwise
+import zlib
+from fractions import Fraction
+from itertools import accumulate, pairwise, repeat
 from pathlib import Path
+from statistics import median_low
 
 from PIL import GifImagePlugin, Image, ImageChops, ImageMath, ImageOps
 
@@ -73,42 +79,171 @@ def parse_order(value, count):
     return order
 
 
-def durations(req, count, fmt, native, warnings):
+def requested_intervals(req, order, native):
+    """Pair each source frame with its duration before changing playback order."""
     fps = req.get("fps")
-    frame_ms = req.get("frame_ms")
-    tick = 10 if fmt == "gif" else 1
     if fps is not None:
-        require(frame_ms is None, "choose fps or frame_ms")
         integer(fps, 1, 60, "fps")
-        ends = [nearest(i * 1000, fps * tick) * tick for i in range(count + 1)]
+        require("frame_ms" not in req, "choose fps or frame_ms")
+    if "frame_ms" in req:
+        text = req["frame_ms"]
+        require(isinstance(text, str) and len(text) <= 4096, "invalid frame_ms")
+        parts = [part.strip() for part in text.split(",")]
+        require(all(re.fullmatch(r"[0-9]{1,5}", p) for p in parts), "frame_ms must list integers")
+        values = [integer(int(p), 10, 60000, "frame_ms") for p in parts]
+        if len(values) == 1:
+            values *= len(order)
+        require(len(values) == len(order), "frame_ms must match the playback order")
+    elif native is not None:
+        values = [native[i] for i in order]
     else:
-        if frame_ms is None and native:
-            values = native
-        else:
-            text = "100" if frame_ms is None else frame_ms
-            require(isinstance(text, str) and len(text) <= 4096, "invalid frame_ms")
-            parts = [part.strip() for part in text.split(",")]
-            require(all(re.fullmatch(r"[0-9]{1,5}", p) for p in parts), "frame_ms must list integers")
-            values = [integer(int(p), 10, 60000, "frame_ms") for p in parts]
-            if len(values) == 1:
-                values *= count
-        require(len(values) == count, "frame_ms must match the playback order")
-        total = 0
-        ends = [0]
-        for value in values:
-            total += value
-            ends.append(nearest(total, tick) * tick)
-        require(total <= MAX_SECONDS_MS, "animation exceeds 60 seconds")
-        require(total * 60 >= count * 1000, "local timing exceeds 60 fps")
-    require(ends[-1] <= MAX_SECONDS_MS, "animation exceeds 60 seconds")
+        values = [100] * len(order)
+    return values
+
+
+def playback(req, order, native, repeats):
+    ms = requested_intervals(req, order, native)
+    mode = req.get("playback", "forward")
+    require(mode in ("forward", "reverse", "pingpong"), "invalid playback mode")
+    if mode == "reverse":
+        order.reverse()
+        ms.reverse()
+    elif mode == "pingpong":
+        # Looping playback already reaches the start on the following cycle.
+        # A one-shot animation needs the starting pose as the final frame.
+        stop = None if repeats == -1 else 0
+        order.extend(order[-2:stop:-1])
+        ms.extend(ms[-2:stop:-1])
+    require(len(order) <= MAX_FRAMES, "playback exceeds 240 frames")
+    return order, ms
+
+
+def distribute(slots, intervals):
+    """Round cumulative positions so variable delays don't acquire a steady drift."""
+    total = sum(intervals)
+    boundaries = [nearest(elapsed * slots, total) for elapsed in accumulate(intervals, initial=0)]
+    # Keep both original endpoints, even for very short first or last exposures.
+    return [b - a for a, b in pairwise([0, *(min(slots - 1, max(1, n)) for n in boundaries[1:-1]), slots])]
+
+
+def timeline(req, intervals, fmt, repeats, warnings):
+    fps = req.get("fps")
+    factor = integer(req["interpolate"], 2, 8, "interpolate") if "interpolate" in req else 1
+    require(factor == 1 or fps is not None, "interpolate requires a target fps")
+    preserve = req.get("preserveDuration", "sourceGif" in req)
+    require(type(preserve) is bool, "preserveDuration must be a boolean")
+    speed = req.get("speed", 1)
+    require(type(speed) in (float, int) and 0.1 <= speed <= 10, "speed must be 0.1..10")
+    rate = Fraction(str(speed))
+    tick = 10 if fmt == "gif" else 1
+    if fps and preserve:
+        duration = Fraction(sum(intervals), 1) / rate
+        n = nearest(duration.numerator * fps, 1000 * duration.denominator)
+        require(2 <= n <= MAX_FRAMES, "preserving duration at this fps requires 2..240 output frames")
+        slots = distribute(n, intervals)
+        ends = [nearest(i * duration.numerator, n * tick * duration.denominator) * tick for i in range(n + 1)]
+    elif fps:
+        slots = [factor] * len(intervals)
+        if repeats == -1:
+            slots[-1] = 1
+        n = sum(slots)
+        require(n <= MAX_FRAMES, "animation exceeds 240 frames")
+        require(fps * rate <= 60, "local timing exceeds 60 fps")
+        duration = Fraction(n * 1000, fps) / rate
+        ends = [
+            nearest(i * 1000 * rate.denominator, fps * tick * rate.numerator) * tick for i in range(n + 1)
+        ]
+    else:
+        slots = [1] * len(intervals)
+        duration = Fraction(sum(intervals), 1) / rate
+        require(duration * 60 >= len(intervals) * 1000, "local timing exceeds 60 fps")
+        ends = [
+            nearest(t * rate.denominator, tick * rate.numerator) * tick
+            for t in accumulate(intervals, initial=0)
+        ]
+    require(duration <= MAX_SECONDS_MS and ends[-1] <= MAX_SECONDS_MS, "animation exceeds 60 seconds")
     delays = [b - a for a, b in pairwise(ends)]
+    require(min(delays) >= tick, "speed gives a frame shorter than one output tick")
     if min(delays) <= 10:
         warnings.append(
             "Some players stretch 10ms GIF frames to 100ms. For 60 fps use animated WebP."
             if fmt == "gif"
-            else "Some players extend WebP delays of 10ms or less."
+            else "Some players extend delays of 10ms or less."
         )
-    return delays
+
+    # Each entry represents copies of one distinct sample, starting with the
+    # original frame and continuing towards its successor. Repeating the last
+    # pose in one-shot mode preserves the final dwell without inventing a wrap.
+    schedule = []
+    for i, length in enumerate(slots):
+        available = 1 if repeats == -1 and i == len(slots) - 1 else factor
+        samples = min(length, available)
+        schedule.append([((j + 1) * length) // samples - (j * length) // samples for j in range(samples)])
+    return delays, schedule
+
+
+def hold_frames(frames, schedule):
+    for frame, copies in zip(frames, schedule, strict=True):
+        yield from repeat(frame, sum(copies))
+
+
+def stabilize(frames, stats):
+    """Align small global translations only when three textured margins agree."""
+    first = next(frames)
+    yield first
+    w, h = first.size
+    limit = min(6, min(w, h) // 12)
+    if not limit:
+        yield from frames
+        return
+
+    def grayscale(frame):
+        gray = Image.new("L", frame.size, 127)
+        gray.paste(frame.convert("L"), mask=frame.getchannel("A"))
+        return gray
+
+    anchor = grayscale(first)
+    edge = min(32, min(w, h) // 4)
+    patches = []
+    for x in (limit, w - edge - limit):
+        for y in (limit, h - edge - limit):
+            patch = anchor.crop((x, y, x + edge, y + edge))
+            lo, hi = patch.getextrema()
+            if hi - lo >= 25:
+                patches.append((x, y, patch))
+    if len(patches) < 3:
+        yield from frames
+        return
+
+    def estimate(candidate):
+        def error(dx, dy):
+            distances = []
+            for x, y, patch in patches:
+                sample = candidate.crop((x + dx, y + dy, x + edge + dx, y + edge + dy))
+                distances.append(sum(ImageChops.difference(sample, patch).tobytes()))
+            return distances
+
+        baseline = error(0, 0)
+        if sum(baseline) < 3 * edge * edge:
+            return 0, 0
+        offsets = ((x, y) for y in range(-limit, limit + 1) for x in range(-limit, limit + 1))
+        # Prefer the smallest displacement when a repeated texture creates ties.
+        _, _, dx, dy, errors = min(
+            (sum(d), x * x + y * y, x, y, d) for x, y in offsets for d in [error(x, y)]
+        )
+        if sum(new < old * 0.5 for old, new in zip(baseline, errors, strict=True)) < 3:
+            return 0, 0
+        return dx, dy
+
+    for frame in frames:
+        x, y = estimate(grayscale(frame))
+        if not (x or y):
+            yield frame
+            continue
+        aligned = first.copy()
+        aligned.paste(frame, (-x, -y))
+        stats["stabilizedFrames"] += 1
+        yield aligned
 
 
 def bounded_bytes(p):
@@ -157,7 +292,7 @@ def load_gif(p):
         require(
             len(pictures) >= 2 and sum(delays) <= MAX_SECONDS_MS, "expected a 2..240 frame GIF up to 60 s"
         )
-        return pictures, delays, im.info.get("loop", 0)
+        return pictures, delays, im.info.get("loop", -1)
 
 
 def source(req, inset):
@@ -219,9 +354,7 @@ def source(req, inset):
         w, h = width, max(1, nearest(h * width, w))
     require(max(w, h) <= MAX_EDGE, "output canvas exceeds 2048")
     order = parse_order(req.get("frames"), count)
-    if native:
-        native = [native[i] for i in order]
-    return (w, h), (cell(i) for i in order), len(order), native, loop
+    return (w, h), cell, order, native, loop
 
 
 def transform(req, cells, size, inset):
@@ -246,7 +379,8 @@ def transform(req, cells, size, inset):
         yield frame
 
 
-def interpolate(frames, factor, count):
+def interpolate(frames, schedule):
+    count = len(schedule)
     try:
         import cv2 as cv
         import numpy as np
@@ -377,7 +511,10 @@ def interpolate(frames, factor, count):
         coords = grid - t * sample(flow, coords)
         return sample(image, coords), sample(quality, coords)[..., None] * (1 - t)
 
-    def between(a, b):
+    def between(a, b, copies):
+        if len(copies) < 2:
+            return
+        factor = len(copies)
         angle = track(a[2], b[2])
         if angle is None:
             fwd, back = estimate(a[1], b[1]), estimate(b[1], a[1])
@@ -396,16 +533,18 @@ def interpolate(frames, factor, count):
             alpha = rgba[..., 3:]
             rgba[..., :3] *= 255 / np.maximum(alpha, 0.5)
             rgba[alpha[..., 0] < 0.5] = 0
-            yield Image.fromarray(np.clip(np.rint(rgba), 0, 255).astype(np.uint8))
+            yield from repeat(Image.fromarray(np.clip(np.rint(rgba), 0, 255).astype(np.uint8)), copies[k])
 
     initial = previous = prepare(first)
-    yield first
-    for frame in frames:
+    if schedule[0]:
+        yield from repeat(first, schedule[0][0])
+    for i, frame in enumerate(frames, 1):
         current = prepare(frame)
-        yield from between(previous, current)
-        yield frame
+        yield from between(previous, current, schedule[i - 1])
+        if schedule[i]:
+            yield from repeat(frame, schedule[i][0])
         previous = current
-    yield from between(previous, initial)
+    yield from between(previous, initial, schedule[-1])
 
 
 def gif_frame(file, im, duration, repeats, index):
@@ -415,9 +554,10 @@ def gif_frame(file, im, duration, repeats, index):
     palette.putpalette(bytes(palette.getpalette()).ljust(768, b"\0"))
     palette.paste(255, mask=im.getchannel("A").point([255] * 128 + [0] * 128))
     if not index:
-        header, _ = GifImagePlugin.getheader(
-            palette, info={"loop": repeats, "background": 255, "transparency": 255}
-        )
+        options = {"background": 255, "transparency": 255}
+        if repeats >= 0:
+            options["loop"] = repeats
+        header, _ = GifImagePlugin.getheader(palette, info=options)
         file.writelines(header)
     file.writelines(
         GifImagePlugin.getdata(
@@ -441,7 +581,7 @@ def webp_frame(file, frame, duration, repeats, index):
     if not index:
         file.write(b"RIFF\0\0\0\0WEBP")
         file.write(chunk(b"VP8X", b"\x12\0\0\0" + dims))
-        file.write(chunk(b"ANIM", struct.pack("<IH", 0, repeats + 1 if repeats else 0)))
+        file.write(chunk(b"ANIM", struct.pack("<IH", 0, plays(repeats))))
     buf = io.BytesIO()
     frame.save(buf, format="WEBP", lossless=True, exact=True, method=3)
     body = buf.getvalue()[12:]
@@ -450,49 +590,347 @@ def webp_frame(file, frame, duration, repeats, index):
     file.write(chunk(b"ANMF", header + body))
 
 
-def encode(file, frames, delays, fmt, repeats):
-    writer = gif_frame if fmt == "gif" else webp_frame
+def plays(repeats):
+    # WebP and APNG store total plays, GIF stores extra plays.
+    return 1 if repeats == -1 else repeats + 1 if repeats else 0
+
+
+def png_chunk(tag, payload):
+    crc = zlib.crc32(payload, zlib.crc32(tag))
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def apng_frame(file, frame, duration, repeats, index, count):
+    # Full RGBA canvas, source blend. Emit each IDAT stream separately to
+    # retain even visually identical frames and bound decoded working memory.
+    w, h = frame.size
+    if not index:
+        file.write(b"\x89PNG\r\n\x1a\n")
+        file.write(png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)))
+        file.write(png_chunk(b"acTL", struct.pack(">II", count, plays(repeats))))
+    seq = 2 * index - 1 if index else 0
+    file.write(png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, w, h, 0, 0, duration, 1000, 0, 0)))
+    rgba = frame.tobytes()
+    row = 4 * w
+    pixels = b"".join(b"\0" + rgba[i : i + row] for i in range(0, len(rgba), row))
+    data = zlib.compress(pixels, 3)
+    if not index:
+        file.write(png_chunk(b"IDAT", data))
+    else:
+        file.write(png_chunk(b"fdAT", struct.pack(">I", seq + 1) + data))
+
+
+def encode(file, frames, delays, fmt, repeats, limit):
+    has_alpha = False
     for i, (frame, delay) in enumerate(zip(frames, delays, strict=True)):
-        writer(file, frame, delay, repeats, i)
-        require(file.tell() < 64 * MIB, "animation exceeds 64 MiB")
+        if fmt == "apng":
+            apng_frame(file, frame, delay, repeats, i, len(delays))
+        elif fmt == "gif":
+            gif_frame(file, frame, delay, repeats, i)
+        else:
+            has_alpha |= frame.getchannel("A").getextrema()[0] < 255
+            webp_frame(file, frame, delay, repeats, i)
+        require(file.tell() <= limit, "output exceeds maxBytes")
     if fmt == "gif":
         file.write(b";")
+    elif fmt == "apng":
+        file.write(png_chunk(b"IEND", b""))
     else:
         size = file.tell()
         file.seek(4)
         file.write(struct.pack("<I", size - 8))
+        if not has_alpha:
+            file.seek(20)  # VP8X feature byte. Leave only the animation flag.
+            file.write(b"\x02")
+        file.seek(size)
+    require(file.tell() <= limit, "output exceeds maxBytes")
     file.flush()
     os.fsync(file.fileno())
 
 
 def verify(staged, size, delays, fmt, repeats):
     actual = []
-    expected_loop = repeats + 1 if repeats and fmt == "webp" else repeats
-    with Image.open(staged, formats=(fmt.upper(),)) as im:
-        require(im.size == size and im.info.get("loop") == expected_loop, "encoded canvas or loop mismatch")
+    expected_loop = plays(repeats) if fmt != "gif" else repeats
+    with Image.open(staged, formats=("PNG" if fmt == "apng" else fmt.upper(),)) as im:
+        require(
+            im.size == size and im.info.get("loop", -1) == expected_loop, "encoded canvas or loop mismatch"
+        )
         require(im.n_frames == len(delays), "encoded frame count mismatch")
         for i in range(im.n_frames):
             im.seek(i)
             im.load()
-            actual.append(im.info.get("duration"))
+            actual.append(round(im.info["duration"]))
     require(delays == actual, "encoded frame delays mismatch")
     return sum(actual)
 
 
+def png_file(image, filename):
+    with filename.open("xb") as stream:
+        image.save(stream, format="PNG")
+        stream.flush()
+        os.fsync(stream.fileno())
+    with Image.open(filename, formats=("PNG",)) as saved:
+        saved.load()
+        require(saved.size == image.size and saved.mode == "RGBA", "PNG export verification failed")
+    return filename.stat().st_size
+
+
+def export_frames(req, dest, fmt, size, sequence, delays, repeats, limit, extra):
+    w, h = size
+    if fmt == "sequence":
+        dest.mkdir()
+        metadata = {
+            "width": w,
+            "height": h,
+            "loop": max(0, repeats),
+            "once": repeats == -1,
+            "delaysMs": delays,
+        }
+        json_file = dest / "timeline.json"
+        with json_file.open("x", encoding="utf-8") as stream:
+            json.dump(metadata, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        total = json_file.stat().st_size
+        for i, frame in enumerate(sequence, 1):
+            total += png_file(frame, dest / f"frame-{i:04d}.png")
+            require(total <= limit, "sequence exceeds maxBytes")
+        return total
+    cols = integer(req.get("sheetCols", math.ceil(math.sqrt(len(delays)))), 1, 16, "sheetCols")
+    rows = math.ceil(len(delays) / cols)
+    require(
+        w * h * cols * rows <= 16_777_216 and max(w * cols, h * rows) <= 16383,
+        "sheet dimensions exceed limits",
+    )
+    sheet = Image.new("RGBA", (w * cols, h * rows))
+    for i, frame in enumerate(sequence):
+        sheet.paste(frame, (i % cols * w, i // cols * h))
+    extra.update(sheetCols=cols, sheetRows=rows, sheetWidth=w * cols, sheetHeight=h * rows)
+    return png_file(sheet, dest)
+
+
+def ffmpeg(executable, args):
+    env = {
+        name: os.environ[name]
+        for name in ("SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR")
+        if name in os.environ
+    }
+    # No shell, reports, user environment, media URLs or input filenames from
+    # the request. FFmpeg receives only our own freshly encoded files.
+    cmd = [
+        str(executable),
+        "-hide_banner",
+        "-v",
+        "error",
+        "-nostdin",
+        "-xerror",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "1",
+        "-protocol_whitelist",
+        "file,pipe",
+        *args,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            check=True,
+            timeout=90,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return result.stdout.decode("ascii", errors="replace")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Invalid("FFmpeg failed. Check APNG, libx264 and libvpx-vp9 support.") from exc
+
+
+def video(executable, dest, fmt, size, frames, delays, limit, warnings):
+    # APNG preserves variable display times exactly without an unsafe concat
+    # script. Only explicitly requested exports are transcoded.
+    data = dest.with_suffix(".apng")
+    transparent = False
+
+    def prepared():
+        nonlocal transparent
+        for frame in frames:
+            if frame.getchannel("A").getextrema()[0] < 255:
+                transparent = True
+                if fmt == "mp4":
+                    frame = Image.alpha_composite(Image.new("RGBA", size, "black"), frame)
+            yield frame
+
+    with data.open("xb") as stream:
+        encode(stream, prepared(), delays, "apng", -1, 540 * MIB)
+    if fmt == "webm":
+        codec = [
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuva420p" if transparent else "yuv420p",
+            "-b:v",
+            "0",
+            "-crf",
+            "22",
+            "-cpu-used",
+            "5",
+            "-auto-alt-ref",
+            "0",
+        ]
+        if transparent:
+            warnings.append("WebM alpha requires a compatible VP9 player.")
+    else:
+        odd = any(side % 2 for side in size)
+        codec = [
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv444p" if odd else "yuv420p",
+        ]
+        if transparent:
+            warnings.append("MP4 has no alpha. Transparent areas were composited on black.")
+        if odd:
+            warnings.append("Odd MP4 dimensions require a player supporting H.264 4:4:4.")
+    timebase = ["-fps_mode", "passthrough", "-enc_time_base", "demux", "-threads", "2"]
+    ffmpeg(
+        executable,
+        [
+            "-ignore_loop",
+            "1",
+            "-f",
+            "apng",
+            "-i",
+            str(data),
+            *timebase,
+            *codec,
+            "-an",
+            "-map_metadata",
+            "-1",
+            "-fs",
+            str(limit + 1),
+            "-f",
+            fmt,
+            "-n",
+            str(dest),
+        ],
+    )
+    require(dest.stat().st_size <= limit, "video exceeds maxBytes")
+    decoder = ["-c:v", "libvpx-vp9"] if fmt == "webm" else []
+    verify_alpha = ["-vf", "alphaextract"] if transparent and fmt == "webm" else []
+    crc = ffmpeg(
+        executable, [*decoder, "-i", str(dest), *verify_alpha, *timebase, "-f", "framecrc", "pipe:1"]
+    )
+    clock = re.search(r"#tb 0:\s*(\d+)/(\d+)", crc)
+    require(clock and f"#dimensions 0: {size[0]}x{size[1]}" in crc, "video canvas verification failed")
+    scale = int(clock[1]) * 1000 / int(clock[2])
+    rows = [line.split(",") for line in crc.splitlines() if line.startswith("0,")]
+    require(len(rows) == len(delays), "video frame count mismatch. Check maxBytes.")
+    elapsed = 0
+    for row, delay in zip(rows, delays, strict=True):
+        require(abs(int(row[2]) * scale - elapsed) <= 1, "video timestamps do not match")
+        elapsed += delay
+    last = rows[-1]
+    require(abs((int(last[2]) + int(last[3])) * scale - elapsed) <= 2, "video duration mismatch")
+    return elapsed
+
+
 def publish(staged, out):
-    # Same-directory publication. Windows rename and POSIX link both fail
-    # when a concurrent writer has already reserved the destination name.
+    folder = staged.is_dir()
     for version in range(1, 1000):
-        dest = out if version == 1 else out.with_name(f"{out.stem}-v{version}{out.suffix}")
+        if version == 1:
+            dest = out
+        elif folder:
+            dest = out.with_name(f"{out.name}-v{version}")
+        else:
+            dest = out.with_name(f"{out.stem}-v{version}{out.suffix}")
         try:
             if os.name == "nt":
                 os.rename(staged, dest)
+            elif folder:
+                # POSIX rename can replace an existing empty directory. Reserve
+                # the name first, then atomically replace only our empty folder.
+                dest.mkdir(mode=0o700)
+                try:
+                    os.rename(staged, dest)
+                except OSError:
+                    dest.rmdir()
+                    raise
             else:
                 os.link(staged, dest)
             return dest
         except FileExistsError:
             continue
     raise Invalid("no unused output name through -v999")
+
+
+def review(frames, count, edge, once, extra):
+    """Bounded thumbnail-based anomaly hints. Never reject or auto-regenerate."""
+
+    def distance(a, b):
+        return sum(ImageChops.difference(a, b).tobytes()) / (24 * 24 * 4 * 255)
+
+    samples = min(9, count)
+    chosen = {i * (count - 1) // (samples - 1) for i in range(samples)}
+    duplicates, missing, deltas = [], [], []
+    if edge:
+        cols = math.ceil(math.sqrt(samples))
+        cell = max(16, math.ceil(edge / cols))
+        board = Image.new("RGB", (cols * cell, math.ceil(samples / cols) * cell))
+        board.putdata(
+            [
+                (223,) * 3 if (x // 8 + y // 8) % 2 == 0 else (246,) * 3
+                for y in range(board.height)
+                for x in range(board.width)
+            ]
+        )
+        index = 0
+    first = previous = None
+    for i, frame in enumerate(frames):
+        if edge and i in chosen:
+            dimensions = tuple(max(1, nearest(side * (cell - 4), max(frame.size))) for side in frame.size)
+            tile = frame.resize(dimensions, Image.Resampling.LANCZOS)
+            x = index % cols * cell + (cell - tile.width) // 2
+            y = index // cols * cell + (cell - tile.height) // 2
+            board.paste(tile, (x, y), tile.getchannel("A"))
+            index += 1
+        sample = frame.resize((24, 24), Image.Resampling.LANCZOS)
+        alpha = sample.getchannel("A")
+        seen = Image.new("RGB", sample.size, "white")
+        seen.paste(sample, mask=alpha)
+        lo, hi = min(seen.tobytes()), max(seen.tobytes())
+        if alpha.getextrema()[1] < 12 or (hi - lo < 6 and (hi <= 8 or lo >= 247)):
+            missing.append(i + 1)
+        seen.putalpha(alpha)
+        if first is None:
+            first = seen
+        else:
+            change = distance(previous, seen)
+            if not change:
+                duplicates.append(i + 1)
+            deltas.append(change)
+        previous = seen
+        yield frame
+    threshold = min(0.36, max(0.12, median_low(deltas) * 3 + 0.04))
+    extra["motion"] = {
+        "duplicates": duplicates,
+        "jumps": [i + 2 for i, d in enumerate(deltas) if d > threshold],
+        "missing": missing if len(missing) < count else [],
+        "loopSeam": not once and distance(first, previous) > threshold,
+    }
+    if edge:
+        board.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        board.save(buf, format="PNG")
+        extra["preview"] = base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def animate(req):
@@ -512,39 +950,104 @@ def animate(req):
         "tolerance",
         "loop",
         "interpolate",
+        "once",
+        "preserveDuration",
+        "speed",
+        "playback",
+        "stabilize",
+        "maxBytes",
+        "format",
+        "sheetCols",
+        "ffmpegPath",
+        "preview",
+        "autoGrid",
     }
     require(type(req) is dict and set(req) <= allowed, "invalid animation options")
     req = {k: v for k, v in req.items() if v is not None}
+    require(req.get("autoGrid", False) is False, "Python requires explicit grid dimensions")
     out = path(req.get("out"))
-    fmt = out.suffix[1:].lower()
-    require(fmt in ("gif", "webp"), "use .gif or .webp output")
+    suffix = out.suffix.lower()
+    fmt = req.get("format", suffix[1:])
+    require(fmt in ("gif", "webp", "apng", "sequence", "sheet", "mp4", "webm"), "unknown animation format")
+    if fmt != "sequence":
+        valid = {"apng": (".apng", ".png"), "sheet": (".png",)}.get(fmt, ("." + fmt,))
+        require(suffix in valid, "animation format and output extension differ")
+    require(out.name not in ("", ".", ".."), "output needs a local name")
+    require(fmt == "sheet" or "sheetCols" not in req, "sheetCols requires sheet export")
+    limit = integer(req.get("maxBytes", 64 * MIB), 1, 64 * MIB, "maxBytes")
+    edge = integer(req.get("preview", 0), 0, 256, "preview")
+    for key in ("once", "stabilize"):
+        require(type(req.get(key, False)) is bool, f"{key} must be a boolean")
+    require(not (req.get("once") and "loop" in req), "choose once or loop")
+    is_video = fmt in ("mp4", "webm")
+    if is_video:
+        require("ffmpegPath" in req, "video export requires ffmpegPath")
+        exe = path(req["ffmpegPath"])
+        require(
+            exe.name.lower() in ("ffmpeg", "ffmpeg.exe") and exe.is_file() and os.access(exe, os.X_OK),
+            "ffmpegPath must name an installed local FFmpeg executable",
+        )
+        require(req.get("loop", -1) == -1, "video exports contain one cycle")
+    else:
+        require("ffmpegPath" not in req, "ffmpegPath is only valid for MP4 or WebM")
+
     inset = integer(req.get("inset", 0), 0, 40, "inset")
-    size, cells, count, native, loop = source(req, inset)
-    repeats = integer(req.get("loop", loop), 0, 65534, "loop")
-    factor = integer(req["interpolate"], 2, 8, "interpolate") if "interpolate" in req else 1
-    total = count * factor
-    area = size[0] * size[1]
-    require(total <= MAX_FRAMES and area * total <= MAX_PIXELS, "animation exceeds frame or pixel limits")
-    frames = transform(req, cells, size, inset)
+    size, cell, order, native, source_loop = source(req, inset)
+    repeats = integer(req.get("loop", source_loop), -1, 65534, "loop")
+    if is_video or req.get("once"):
+        repeats = -1
+    selected = len(order)
+    order, intervals = playback(req, order, native, repeats)
     warnings = []
-    if factor > 1:
-        require("fps" in req, "interpolate requires a target fps")
+    delays, schedule = timeline(req, intervals, fmt, repeats, warnings)
+    total = len(delays)
+    area = size[0] * size[1]
+    require(
+        2 <= total <= MAX_FRAMES and area * max(total, len(order)) <= MAX_PIXELS,
+        "animation exceeds frame or pixel limits",
+    )
+    estimates = sum(max(0, len(copies) - 1) for copies in schedule)
+    held = total - sum(len(copies) for copies in schedule)
+    dropped = schedule.count([])
+    extra = {
+        "sourceFrames": selected,
+        "replayedFrames": len(order) - selected,
+        "interpolatedFrames": estimates,
+        "heldFrames": held,
+        "droppedFrames": dropped,
+        "stabilizedFrames": 0,
+        "once": repeats == -1,
+        "loop": max(0, repeats),
+        "delaysMs": delays,
+    }
+    frames = transform(req, (cell(i) for i in order), size, inset)
+    if req.get("stabilize"):
+        frames = stabilize(frames, extra)
+    if estimates:
         require(area <= MIB, "interpolation limit is 1048576 pixels per frame")
-        frames = interpolate(frames, factor, count)
+        frames = interpolate(frames, schedule)
         warnings.append("Motion-estimated frames may contain occlusion, motion or transparency artifacts.")
-    delays = durations(req, total, fmt, native, warnings)
+    else:
+        frames = hold_frames(frames, schedule)
+    if held or dropped:
+        warnings.append(f"Timing held {held} extra samples and skipped {dropped} source frames.")
+    frames = review(frames, total, edge, repeats == -1, extra)
     out.parent.mkdir(parents=True, exist_ok=True)
-    staged = None
-    try:
-        with tempfile.NamedTemporaryFile(prefix=".gpt-image-", dir=out.parent, delete=False) as file:
-            staged = Path(file.name)
-            encode(file, frames, delays, fmt, repeats)
-        elapsed = verify(staged, size, delays, fmt, repeats)
-        length = staged.stat().st_size
+    with tempfile.TemporaryDirectory(prefix=".gpt-image-", dir=out.parent) as folder:
+        staged = Path(folder) / "output"
+        if fmt in ("sequence", "sheet"):
+            length = export_frames(req, staged, fmt, size, frames, delays, repeats, limit, extra)
+            elapsed = sum(delays)
+        elif is_video:
+            elapsed = video(exe, staged, fmt, size, frames, delays, limit, warnings)
+            length = staged.stat().st_size
+        else:
+            with staged.open("xb") as file:
+                encode(file, frames, delays, fmt, repeats, limit)
+            elapsed = verify(staged, size, delays, fmt, repeats)
+            length = staged.stat().st_size
+        require(0 < length <= limit, "output exceeds maxBytes")
         dest = publish(staged, out)
-    finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
     return {
         "path": str(dest),
         "width": size[0],
@@ -556,8 +1059,7 @@ def animate(req):
         "versioned": dest != out,
         "warnings": warnings,
         "fps": total * 1000 / elapsed,
-        "sourceFrames": count,
-        "interpolatedFrames": total - count,
+        **extra,
     }
 
 

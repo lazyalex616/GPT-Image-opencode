@@ -3,7 +3,7 @@ use fast_image_resize::{
     PixelType, ResizeOptions, Resizer,
     images::{Image, ImageRef},
 };
-use image::{DynamicImage, RgbaImage, imageops};
+use image::{RgbaImage, imageops};
 
 use crate::cli::{Background, Fit, Format, MAX_PIXELS, Options};
 use crate::input::Frame;
@@ -66,6 +66,35 @@ fn canvas(mut pixels: RgbaImage, size: (u32, u32), fit: Fit) -> Result<RgbaImage
     Ok(output)
 }
 
+/// Keep every nonzero alpha sample. An all-clear frame retains its size.
+pub(crate) fn align_alpha(image: RgbaImage, trim: bool) -> RgbaImage {
+    let (w, h) = image.dimensions();
+    let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
+    for (x, y, p) in image.enumerate_pixels() {
+        if p[3] != 0 {
+            l = l.min(x);
+            t = t.min(y);
+            r = r.max(x + 1);
+            b = b.max(y + 1);
+        }
+    }
+    if r == 0 || (l == 0 && t == 0 && r == w && b == h) {
+        return image;
+    }
+    let crop = imageops::crop_imm(&image, l, t, r - l, b - t);
+    if trim {
+        return crop.to_image();
+    }
+    let mut aligned = RgbaImage::new(w, h);
+    imageops::replace(
+        &mut aligned,
+        &*crop,
+        ((w - (r - l)) / 2).into(),
+        ((h - (b - t)) / 2).into(),
+    );
+    aligned
+}
+
 fn flatten(pixels: &mut RgbaImage, rgb: [u8; 3]) {
     for point in pixels.pixels_mut() {
         let alpha = u16::from(point[3]);
@@ -79,9 +108,10 @@ fn flatten(pixels: &mut RgbaImage, rgb: [u8; 3]) {
 }
 
 pub fn apply(frame: Frame, options: &Options, format: Format) -> Result<RgbaImage> {
-    let mut original = DynamicImage::ImageRgba8(frame.pixels);
-    original.apply_orientation(frame.orientation);
-    let mut pixels = original.into_rgba8();
+    let mut pixels = frame.oriented();
+    if options.trim || options.center_alpha {
+        pixels = align_alpha(pixels, options.trim);
+    }
     if let Some(size) = options.size.or_else(|| options.preset.map(|p| p.size())) {
         pixels = canvas(pixels, size, options.fit)?;
     }
