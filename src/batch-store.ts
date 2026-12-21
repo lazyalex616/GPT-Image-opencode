@@ -47,6 +47,7 @@ export async function openStore(scope: string, options?: Record<string, unknown>
         file TEXT DEFAULT '', sha TEXT DEFAULT '', width INTEGER DEFAULT 0, height INTEGER DEFAULT 0,
         review INTEGER DEFAULT 0, PRIMARY KEY(scope,id,revision), UNIQUE(scope,id,fingerprint));
       CREATE TABLE IF NOT EXISTS lease(scope TEXT PRIMARY KEY, owner TEXT, pid INTEGER, slots INTEGER, ceiling INTEGER);
+      CREATE TABLE IF NOT EXISTS pending_control(scope TEXT PRIMARY KEY, owner TEXT, state TEXT);
       CREATE TABLE IF NOT EXISTS progress(scope TEXT PRIMARY KEY,file TEXT,sha TEXT,config TEXT,total INTEGER,position INTEGER,submitted INTEGER,budget INTEGER,state TEXT);
       CREATE TABLE IF NOT EXISTS delivery(scope TEXT,tag TEXT,file TEXT,sha TEXT,PRIMARY KEY(scope,tag));
       CREATE TABLE IF NOT EXISTS provider_receipt(scope TEXT,id TEXT,revision INTEGER,details TEXT,PRIMARY KEY(scope,id,revision));
@@ -117,18 +118,28 @@ export class Store {
 
   begin(p: Progress, ids: string[]) {
     this.transaction(() => {
+      // A host permission prompt can keep preflight open for minutes. Honor
+      // another session's stop request before admitting the first submission.
+      const stop = this.db
+        .prepare("SELECT state FROM pending_control WHERE scope=? AND owner=?")
+        .get(this.scope, this.owner)
       this.db
         .prepare("INSERT OR REPLACE INTO progress VALUES (?,?,?,?,?,?,?,?,?)")
-        .run(this.scope, p.file, p.sha, p.config, p.total, p.position, p.submitted, p.budget, p.state)
+        .run(this.scope, p.file, p.sha, p.config, p.total, p.position, p.submitted, p.budget, stop?.state ?? p.state)
       const order = this.db.prepare("INSERT OR IGNORE INTO asset_order VALUES (?,?)")
       for (const id of ids) order.run(this.scope, id)
     })
   }
 
   control(state: "paused" | "cancelled") {
-    this.db
-      .prepare("UPDATE progress SET state=? WHERE scope=? AND state IN ('running','paused','pending','interrupted')")
-      .run(state, this.scope)
+    this.transaction(() => {
+      this.db
+        .prepare("INSERT OR REPLACE INTO pending_control SELECT scope,owner,? FROM lease WHERE scope=?")
+        .run(state, this.scope)
+      this.db
+        .prepare("UPDATE progress SET state=? WHERE scope=? AND state IN ('running','paused','pending','interrupted')")
+        .run(state, this.scope)
+    })
   }
 
   finish(position: number, state: string) {
@@ -286,6 +297,7 @@ export class Store {
   close() {
     try {
       this.db.prepare("DELETE FROM lease WHERE owner=?").run(this.owner)
+      this.db.prepare("DELETE FROM pending_control WHERE scope=? AND owner=?").run(this.scope, this.owner)
     } finally {
       this.db.close()
     }

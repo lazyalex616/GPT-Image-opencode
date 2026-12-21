@@ -6,6 +6,7 @@ import { filePath, parseOptions, wantsPreview } from "./options"
 import { recheckFile, resolveFile } from "./paths"
 import type { ImageQueue } from "./queue"
 import type { Asset, Attachment, HostAccess } from "./types"
+import { reviewLines, validationMessage } from "./validation"
 
 const schema = z.strictObject({
   inputs: z.array(filePath).min(1).max(16),
@@ -17,10 +18,8 @@ const schema = z.strictObject({
     .regex(/\.png$/i)
     .optional()
     .describe("Optional contact sheet of stills, in input order."),
-  checkText: z.array(z.string().min(1).max(120)).max(12).optional(),
-  criteria: z
-    .array(z.string().min(1).max(160))
-    .max(8)
+  checkText: reviewLines.optional(),
+  criteria: reviewLines
     .optional()
     .describe("Visual checks for the agent, such as character continuity or hand anatomy."),
 })
@@ -51,7 +50,9 @@ export function createReviewTool(options: Record<string, unknown> | undefined, q
       "Inspect existing images locally. Compare stills, flag exact or likely duplicates, check GIF timing and motion or detect a sprite grid. Optional visual preview for the current agent. Never generates or redraws.",
     schema,
     async execute(input: unknown, directory: string, signal?: AbortSignal, host: HostAccess = {}) {
-      const args = schema.parse(input)
+      const parsed = schema.safeParse(input)
+      if (!parsed.success) throw new Error(validationMessage(parsed.error, input))
+      const args = parsed.data
       const cfg = parseOptions(options)
       const settings = { enginePath: cfg.enginePath, signal }
       const mode = args.mode ?? "stills"

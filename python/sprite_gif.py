@@ -67,8 +67,8 @@ def parse_order(value, count):
     else:
         require(isinstance(value, str) and len(value) <= 4096, "invalid frame selector")
         order = []
-        for token in value.split(","):
-            match = re.fullmatch(r"([0-9]{1,3})(?:\s*-\s*([0-9]{1,3}))?", token.strip())
+        for token in value.replace("，", ",").split(","):
+            match = re.fullmatch(r"([0-9]+)(?:\s*-\s*([0-9]+))?", token.strip())
             require(match, "frames must be one-based numbers or ascending ranges")
             start = int(match[1])
             end = int(match[2] or start)
@@ -88,8 +88,8 @@ def requested_intervals(req, order, native):
     if "frame_ms" in req:
         text = req["frame_ms"]
         require(isinstance(text, str) and len(text) <= 4096, "invalid frame_ms")
-        parts = [part.strip() for part in text.split(",")]
-        require(all(re.fullmatch(r"[0-9]{1,5}", p) for p in parts), "frame_ms must list integers")
+        parts = [part.strip() for part in text.replace("，", ",").split(",")]
+        require(all(re.fullmatch(r"[0-9]+", p) for p in parts), "frame_ms must list integers")
         values = [integer(int(p), 10, 60000, "frame_ms") for p in parts]
         if len(values) == 1:
             values *= len(order)
@@ -301,10 +301,12 @@ def source(req, inset):
     remaining = [256 * MIB]
     native, loop = None, 0
     if has[0]:
-        cols = integer(req.get("cols"), 1, 12, "cols")
-        rows = integer(req.get("rows"), 1, 12, "rows")
-        sheet = load_static(path(req["sheet"]), remaining)
+        cols = integer(req.get("cols"), 1, MAX_FRAMES, "cols")
+        rows = integer(req.get("rows"), 1, MAX_FRAMES, "rows")
         count = cols * rows
+        # A partially filled final row can have padding beyond the 240 selected frames.
+        require(count <= 256, "sheet exceeds 256 cells")
+        sheet = load_static(path(req["sheet"]), remaining)
         w, h = sheet.width // cols, sheet.height // rows
 
         def cell(i):
@@ -343,7 +345,8 @@ def source(req, inset):
 
             def cell(i):
                 image = first if i == 0 else load_static(paths[i], remaining)
-                require(image.size == (w, h), "input frames must have matching dimensions")
+                # w and h become the output canvas after cropping and scaling.
+                require(image.size == first.size, "input frames must have matching dimensions")
                 return image
 
     w -= 2 * inset
@@ -375,6 +378,15 @@ def transform(req, cells, size, inset):
             ).convert("L")
             frame = frame.copy()
             frame.paste((0, 0, 0, 0), mask=mask)
+        if req.get("centerAlpha"):
+            # Match the Rust encoder: center the nonzero-alpha box before resizing.
+            box = frame.getbbox(alpha_only=True)
+            if box and box != (0, 0, *frame.size):
+                content = frame.crop(box)
+                frame = Image.new("RGBA", frame.size)
+                frame.paste(
+                    content, ((frame.width - content.width) // 2, (frame.height - content.height) // 2)
+                )
         frame = frame.resize(size, Image.Resampling.LANCZOS) if frame.size != size else frame
         yield frame
 
@@ -696,12 +708,17 @@ def export_frames(req, dest, fmt, size, sequence, delays, repeats, limit, extra)
             total += png_file(frame, dest / f"frame-{i:04d}.png")
             require(total <= limit, "sequence exceeds maxBytes")
         return total
-    cols = integer(req.get("sheetCols", math.ceil(math.sqrt(len(delays)))), 1, 16, "sheetCols")
-    rows = math.ceil(len(delays) / cols)
-    require(
-        w * h * cols * rows <= 16_777_216 and max(w * cols, h * rows) <= 16383,
-        "sheet dimensions exceed limits",
-    )
+    if "sheetCols" in req:
+        candidates = [integer(req["sheetCols"], 1, 16, "sheetCols")]
+    else:
+        preferred = math.ceil(math.sqrt(len(delays)))
+        candidates = sorted(range(1, 17), key=lambda c: (abs(c - preferred), c))
+    for cols in candidates:
+        rows = math.ceil(len(delays) / cols)
+        if w * h * cols * rows <= 16_777_216 and max(w * cols, h * rows) <= 16383:
+            break
+    else:
+        raise Invalid("sheet dimensions exceed limits")
     sheet = Image.new("RGBA", (w * cols, h * rows))
     for i, frame in enumerate(sequence):
         sheet.paste(frame, (i % cols * w, i // cols * h))
@@ -961,6 +978,7 @@ def animate(req):
         "ffmpegPath",
         "preview",
         "autoGrid",
+        "centerAlpha",
     }
     require(type(req) is dict and set(req) <= allowed, "invalid animation options")
     req = {k: v for k, v in req.items() if v is not None}
@@ -976,7 +994,7 @@ def animate(req):
     require(fmt == "sheet" or "sheetCols" not in req, "sheetCols requires sheet export")
     limit = integer(req.get("maxBytes", 64 * MIB), 1, 64 * MIB, "maxBytes")
     edge = integer(req.get("preview", 0), 0, 256, "preview")
-    for key in ("once", "stabilize"):
+    for key in ("once", "stabilize", "centerAlpha"):
         require(type(req.get(key, False)) is bool, f"{key} must be a boolean")
     require(not (req.get("once") and "loop" in req), "choose once or loop")
     is_video = fmt in ("mp4", "webm")

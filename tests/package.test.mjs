@@ -241,7 +241,7 @@ test("static deliveries honor target format, pixels and preserved source bytes",
   await assert.rejects(generate({ out: "no.jpeg", output_format: "jpeg", alpha: true }))
   await assert.rejects(generate({ out: "no.png", alpha: true, background: "opaque" }))
   await assert.rejects(generate({ out: "no.png", resolution: "99999x65535" }))
-  await assert.rejects(generate({ prompt: "sticker for chroma key", out: "no.png" }))
+  await assert.rejects(generate({ out: "conflict.webp", output_format: "jpeg" }))
   assert.equal(calls, 3)
 })
 test("published V2 bundle supports batch completion and local reuse", async () => {
@@ -466,4 +466,146 @@ test("transparent trim and centering are local and mutually exclusive", async ()
   const centered = await convert({ centerAlpha: true })
   assert.equal(centered.metadata.assets[0].width, 64)
   await assert.rejects(convert({ centerAlpha: true, trim: true }))
+})
+
+test("a 527-character shared style survives both OpenCode adapters and three unchanged jobs", async () => {
+  const style = `${"画".repeat(526)}🎨`
+  const json = tools.get("gpt_image_batch").input.properties.defaults.properties.style
+  assert.ok(json.anyOf[0].maxLength >= 527)
+  const v1 = await plugin.server({}, options)
+  assert.equal(v1.tool.gpt_imagegen.args.style.safeParse(style).success, true)
+  const a = {
+    batch: "landscape 01",
+    concurrency: 3,
+    budget: 3,
+    maxCalls: 3,
+    defaults: { style, size: "1672 × 941" },
+    jobs: [1016, 905, 991].map((n, i) => ({
+      id: `第 ${i + 1} 张`,
+      prompt: "图".repeat(n),
+      out: `set/${i}.png`,
+    })),
+  }
+  const wire = []
+  globalThis.fetch = async (_, init) => {
+    wire.push(JSON.parse(init.body))
+    return reply(fixture)
+  }
+  const run = () => tools.get("gpt_image_batch").execute(a, execution)
+  const r = await run()
+  assert.equal(r.metadata.counts.done, 3)
+  assert.equal(wire.length, 3)
+  for (const j of a.jobs)
+    assert.ok(wire.some((body) => body.prompt.startsWith(`${j.prompt}\nStyle: ${style} Generate the image`)))
+  assert.equal((await run()).metadata.counts.reused, 3)
+  assert.equal(wire.length, 3)
+})
+
+test("long multilingual fields share one budget with no truncation, including native GIFs", async () => {
+  const brief = {
+    style: "🐳".repeat(8001),
+    character: "杏".repeat(8001),
+    palette: ["青".repeat(1001)],
+    avoid: ["红".repeat(2001)],
+    referenceRoles: ["样".repeat(4001)],
+    images: ["sample.png"],
+  }
+  let calls = 0
+  globalThis.fetch = async (_, init) => {
+    const b = JSON.parse(init.body)
+    for (const s of [brief.style, brief.character, ...brief.avoid, ...brief.palette, ...brief.referenceRoles])
+      assert.ok(b.prompt.includes(s))
+    calls++
+    return reply(b.output_format === "gif" ? gif64 : fixture)
+  }
+  await generate({ ...brief, checkText: ["字".repeat(1300)] })
+  await animate({ ...brief, prompt: "sea", out: "long.gif" })
+  const excessive = { ...brief, style: "private-brief".repeat(1600) }
+  for (const call of [generate(excessive), animate({ ...excessive, prompt: "sea", out: "over.gif" })]) {
+    await assert.rejects(
+      call,
+      (e) => /maximum 32000/.test(e.message) && /style/.test(e.message) && !e.message.includes("private-brief"),
+    )
+  }
+  assert.equal(calls, 2)
+})
+
+test("at the combined limit the wire prompt is exact, including Unicode, and retries stay bounded", async () => {
+  const style = "🌿".repeat(31991)
+  let calls = 0
+  globalThis.fetch = async (_, init) => {
+    const body = JSON.parse(init.body)
+    calls++
+    assert.equal(body.prompt, `A\nStyle: ${style}`)
+    assert.equal(body.size, "1254x1254")
+    return reply(fixture)
+  }
+  const r = await generate({ prompt: "A", style, redraws: 2 })
+  assert.match(r.content[0].text, /Redraw skipped/)
+  await assert.rejects(generate({ prompt: "AB", style }), /32001 characters.*maximum 32000/)
+  await assert.rejects(generate({ style: "雪".repeat(32001) }), /32001 characters, maximum 32000/)
+  assert.equal(calls, 1)
+})
+
+test("filename and dimensions are sufficient for exact exports and ordinary green-screen descriptions", async () => {
+  const wire = []
+  globalThis.fetch = async (_, init) => {
+    wire.push(JSON.parse(init.body))
+    return reply(fixture)
+  }
+  const r = await generate({
+    prompt: "photograph a green screen in a studio",
+    size: undefined,
+    resolution: " 320 X 180 ",
+    out: "wide.webp",
+  })
+  assert.match(wire[0].prompt, /16:9/)
+  assert.deepEqual(
+    [r.metadata.exported.width, r.metadata.exported.height, r.metadata.exported.format],
+    [320, 180, "webp"],
+  )
+  await generate({ prompt: "no chroma key", size: undefined, nativeSize: "1024×1024", out: "inferred.JPG" })
+  assert.equal(wire[1].size, "1024x1024")
+  await assert.rejects(generate({ size: "2000×2000" }))
+  await assert.rejects(generate({ resolution: "32 0x180" }))
+  await assert.rejects(generate({ out: "bad.jpg", alpha: true }))
+  assert.equal(wire.length, 2)
+})
+
+test("review allows long instructions, while bounding the combined checklist", async () => {
+  const review = (args) => tools.get("gpt_image_review").execute({ inputs: ["sample.png"], ...args }, execution)
+  const criteria = Array(16).fill("形".repeat(501))
+  const reviewResult = await review({ criteria, checkText: Array(15).fill("灯".repeat(512)) })
+  assert.match(reviewResult.content[0].text, /形形形/)
+  await assert.rejects(review({ criteria: [...criteria, "色".repeat(177)] }), /8193 review characters.*8192/)
+})
+
+test("a 240-frame sheet can be read back with padded frame IDs and mixed punctuation", async () => {
+  const inputs = Array(240).fill("sample.png")
+  const grid = await animate({ inputs, out: "grid240.png", format: "sheet", width: 16 })
+  assert.deepEqual([grid.metadata.sheetCols, grid.metadata.sheetRows], [16, 15])
+  const r = await animate({
+    sheet: grid.metadata.path,
+    cols: 16,
+    rows: 15,
+    frames: " 0001 - 0002， 0240 ",
+    frame_ms: " 040, 050， 060 ",
+    format: "apng",
+    out: "grid-back.png",
+  })
+  assert.deepEqual([r.metadata.frames, r.metadata.durationMs], [3, 150])
+  await assert.rejects(animate({ sheet: grid.metadata.path, cols: 17, rows: 16, frames: "1,2", out: "bad.gif" }), /256/)
+  if (process.env.GPT_IMAGE_TEST_PYTHON) {
+    options.pythonPath = process.env.GPT_IMAGE_TEST_PYTHON
+    const flow = await animate({
+      inputs: inputs.slice(0, 2),
+      inset: 2,
+      width: 32,
+      centerAlpha: true,
+      interpolate: 6,
+      fps: 60,
+      out: "resized-flow.webp",
+    })
+    assert.deepEqual([flow.metadata.width, flow.metadata.height, flow.metadata.frames], [32, 32, 12])
+  }
 })

@@ -10,6 +10,10 @@ This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](htt
 
 ## Install
 
+For npm, add `gpt-image-opencode@latest` to the OpenCode 2 `plugins` array. The [npm package](https://www.npmjs.com/package/gpt-image-opencode) includes all five platform builds. Follow step 3 for login. Use just one registration per host.
+
+For a manual installation, use the following steps.
+
 1. Download the archive for your machine from Releases. Choose `win32-x64`, `linux-x64`, `linux-arm64`, `darwin-x64` or `darwin-arm64`. Check the archive against `SHA256SUMS` and unpack it into a permanent directory.
 2. In your OpenCode 2 `opencode.jsonc`, replace the original `opencode-gpt-imagegen@latest` entry with the plugin below. Keep your other plugins and settings. Point `package` at the extracted `dist` directory. Remove duplicate registrations of `gpt_imagegen` and `gpt_imagegen_gif` from that configuration.
 3. In `/connect`, choose OpenAI and a Codex browser or device code login with image access. Some OpenCode versions label these methods “legacy”. Token sharing alone does not provide this access. Reload OpenCode and check `opencode plugin list` for `gpt-image-opencode`.
@@ -37,6 +41,12 @@ Start with a request like “Draw a folded paper boat with a transparent backgro
 | `gpt_imagegen_gif`  | Ask GPT for a looping GIF of the boat rocking on water.                       |
 | `gpt_image_convert` | Export a copy at 320 × 180 WebP, under 80 KB.                                 |
 
+### Long prompts in 0.5.1
+
+A still, native GIF or individual batch job can use **32,000 Unicode code points** across the prompt and its labeled instructions. A 527-character style fits. Aim for 8,000 characters each for style and character, 1,000 per palette entry, 2,000 per exclusion and 4,000 per reference role. These are suggestions. Each field can use the available space in the combined prompt. Palette and exclusion lists accept 64 entries each.
+
+The plugin preserves the content and reports the excess before submitting a request. It counts labels and separators. When its optional size sentence would exceed the limit, only the structured size parameter is sent alongside the full prompt. An oversized redraw instruction skips that redraw. Each review list (`checkText` or `criteria`) allows 64 items and 8,192 characters in total.
+
 ### Still images and edits
 
 ```json
@@ -52,10 +62,10 @@ Start with a request like “Draw a folded paper boat with a transparent backgro
 }
 ```
 
-- `size` is the required composition hint. Choose `1254x1254`, `1536x1024`, `1024x1536`, `1448x1086`, `1086x1448`, `1672x941` or `941x1672`.
+- `size` is a composition hint. Omit it when supplying `nativeSize` or `resolution` to infer the closest shape. Dimensions accept `x`, `X` and `×` with optional spaces. Choose `1254x1254`, `1536x1024`, `1024x1536`, `1448x1086`, `1086x1448`, `1672x941` or `941x1672`.
 - Attach up to five PNG, JPEG or WebP references, at most 12 MiB each and 24 MiB combined. Use one `referenceRoles` entry per input. Share `character`, `style`, `palette` and `avoid` between edits.
 - Choose `background: "transparent"` or `alpha: true` for transparency. With a reference, `cutout: "subject"` requests clean edges and `"shadow"` asks GPT to preserve a contact shadow. The receipt distinguishes an alpha channel from actual transparent pixels. Inspect fine hair and translucent edges visually.
-- For a separate delivery, choose `resolution` in pixels, `fit` of `contain`, `cover` or `stretch`, and `output_format` of `png`, `jpeg` or `webp` with matching extension. JPEG cannot preserve alpha. Optional `trim` removes fully transparent margins. `export_quality` and `maxBytes` control the local encoder. The source PNG is retained even if export fails.
+- For a separate delivery, choose `resolution` in pixels, `fit` of `contain`, `cover` or `stretch`, and `output_format` of `png`, `jpeg` or `webp` with matching extension. The filename determines the format if omitted. JPEG cannot preserve alpha. Optional `trim` removes fully transparent margins. `export_quality` and `maxBytes` control the local encoder. The source PNG is retained even if export fails.
 - `gpt_image_convert` takes `inputs` (up to 16), `outDir` and `format`. Choose `size` or `preset`. Options include `fit`, `quality`, `background`, `maxBytes` and either `trim` or `centerAlpha`. Re-encoding strips source metadata.
 
 ### Request native pixels and verify the result
@@ -114,7 +124,7 @@ Use `status`, `pause`, `resume` or `cancel` to control scheduling. Pausing does 
 
 A prompt requests a native GIF, optionally using still `images`. Request 2–16 frames at 20–2000 ms per frame. All frames are decoded before the original bytes are saved. Availability varies by account. A failed request never starts an alternate generation.
 
-For an explicit local job, use `inputs` in order or `sheet` with `cols` and `rows`. Try `autoGrid: true` for separated cells. Ambiguous sheets need manual coordinates. `centerAlpha` recenters visible pixels and can remove intentional movement. Choose `once` or `loop`. Rust exports GIF, WebP, APNG, a PNG `sheet` or a `sequence` directory with timing metadata.
+Grids can have up to 240 rows or columns and 256 cells total. Select 2–240 frames. Frame lists accept spaces, leading zeros and English or Chinese commas. For an explicit local job, use `inputs` in order or `sheet` with `cols` and `rows`. Try `autoGrid: true` for separated cells. Ambiguous sheets need manual coordinates. `centerAlpha` recenters visible pixels and can remove intentional movement. Choose `once` or `loop`. Rust exports GIF, WebP, APNG, a PNG `sheet` or a `sequence` directory with timing metadata.
 
 [Optional Python tools](python/README.md) support `sourceGif`, `speed`, `playback`, `stabilize`, `maxBytes` and optical flow. Configure an absolute `pythonPath`. For MP4 and WebM, also set `ffmpegPath` to a trusted installed executable. No executable is downloaded by the plugin. Resampling a GIF preserves its duration by default. Interpolated frames are estimates. For example, `{"sourceGif":"boat.gif","out":"smooth.webp","interpolate":6,"fps":60,"width":512}` requests 60 fps playback. GIF delays have 10 ms granularity and some players stretch short frames. Prefer WebP for high frame rates. Reported frame rates describe the encoded file.
 

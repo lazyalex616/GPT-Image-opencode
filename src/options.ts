@@ -1,5 +1,6 @@
 import * as path from "node:path"
 import { z } from "zod"
+import { dimensions } from "./size"
 import type { HostAccess } from "./types"
 
 export const modelHint = z
@@ -9,9 +10,7 @@ export const modelHint = z
     "Optional request hint. The subscription route may choose another model. Always distinguish the requested and returned names.",
   )
 export const nativeFields = {
-  nativeSize: z
-    .string()
-    .regex(/^[1-9]\d{0,3}x[1-9]\d{0,3}$/)
+  nativeSize: dimensions
     .refine((value) => {
       const [w, h] = value.split("x").map(Number)
       return (

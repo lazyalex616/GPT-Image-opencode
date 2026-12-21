@@ -200,9 +200,16 @@ fn parse_background(s: &str) -> Result<Background> {
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32)> {
-    let Some((w, h)) = s.split_once('x') else {
+    let Some((w, h)) = s.split_once(['x', 'X', '×']) else {
         bail!("expected WIDTHxHEIGHT")
     };
+    let (w, h) = (w.trim(), h.trim());
+    ensure!(
+        [w, h]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit())),
+        "expected decimal WIDTHxHEIGHT"
+    );
     let size = (w.parse()?, h.parse()?);
     check_dimensions(size)?;
     Ok(size)

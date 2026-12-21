@@ -418,3 +418,143 @@ test("a latency spike slows new dispatches without resubmitting", async () => {
   expect(r.metadata.calls).toBe(2)
   expect(r.metadata.scheduling).toMatchObject({ slowdowns: 1 })
 })
+
+async function failure(call: Promise<Result>) {
+  try {
+    await call
+  } catch (e) {
+    if (!(e instanceof Error)) throw e
+    expect(e.message).not.toContain("TEST_PRIVATE_BRIEF")
+    return e.message
+  }
+  throw new Error("Expected validation to reject the batch")
+}
+
+test("long inline and named briefs retain content and equivalent dimension spellings reuse the receipt", async () => {
+  const received: string[] = []
+  const tool = real((body) => {
+    received.push(String(body.prompt))
+    return success()
+  })
+  const style = "A".repeat(527)
+  const input = {
+    batch: "第 1 组（产品）",
+    presets: { "测试 风格": { style } },
+    jobs: [{ ...job(0), id: "第 1 张（封面）", preset: "测试 风格", size: "1254 × 1254", resolution: "50 X 50" }],
+  }
+  const first = await tool.execute(input, dir)
+  expect(first.metadata.calls).toBe(1)
+  expect(received[0]).toContain(style)
+  expect(first.message).not.toContain(style)
+  const same = await tool.execute({ ...input, jobs: [{ ...input.jobs[0], size, resolution: "50x50" }] }, dir)
+  expect(same.metadata.calls).toBe(0)
+  const valid = await tool.execute(
+    { batch, jobs: [{ ...job(0), prompt: "😀".repeat(31500), style: "Z".repeat(492) }], maxCalls: 0 },
+    dir,
+  )
+  expect(valid.metadata.calls).toBe(0)
+})
+test("inline validation includes job, field, actual Unicode length and bound without echoing prompts", async () => {
+  let calls = 0
+  const tool = real(() => {
+    calls++
+    return success()
+  })
+  const bad = await failure(tool.execute({ batch, jobs: [job(0), { ...job(1), style: "😀".repeat(32001) }] }, dir))
+  for (const marker of ["page1", "jobs[1].style", "32001", "32000"]) expect(bad).toContain(marker)
+  const count = await failure(tool.execute({ batch, jobs: [{ ...job(0), images: Array(6).fill("a.png") }] }, dir))
+  for (const marker of ["jobs[0].images", "6 items", "maximum 5"]) expect(count).toContain(marker)
+  const overflow = await failure(
+    tool.execute({ batch, jobs: [{ ...job(1), prompt: "😀".repeat(31500), style: "Z".repeat(493) }] }, dir),
+  )
+  for (const marker of ["jobs[0]", "page1", "32001", "32000", "style"]) expect(overflow).toContain(marker)
+  expect(calls).toBe(0)
+})
+test("manifest decoding, JSON syntax, field errors and merged preflight have distinct safe diagnostics", async () => {
+  const tool = real(success)
+  const manifest = "plan.json"
+  const check = async (data: string | Buffer) => {
+    await fs.writeFile(path.join(dir, manifest), data)
+    const message = await failure(tool.execute({ batch, manifest, maxCalls: 0, select: ["page2"] }, dir))
+    expect(message).toContain(manifest)
+    return message
+  }
+  expect(await check(Buffer.from([0xc3, 0x28]))).toContain("invalid UTF-8")
+  expect(await check('{"TEST_PRIVATE_BRIEF" ???}')).toContain("invalid JSON")
+  const field = await check(JSON.stringify([job(0), job(1), { ...job(2), character: "A".repeat(32001) }]))
+  for (const marker of ["field validation", "page2", "jobs[2].character", "32001", "32000"])
+    expect(field).toContain(marker)
+  const combined = await check(JSON.stringify({ defaults: { style: "A".repeat(31999) }, jobs: jobs(3) }))
+  for (const marker of ["jobs[2]", "page2", "32000", "style"]) expect(combined).toContain(marker)
+})
+test("failed preflight leaves the previous manifest and budget intact", async () => {
+  const tool = real(success)
+  const manifest = "run.json"
+  await fs.writeFile(path.join(dir, manifest), JSON.stringify(jobs(2)))
+  await tool.execute({ batch, manifest, maxCalls: 1, budget: 2 }, dir)
+  const problem = await failure(tool.execute({ batch, jobs: [{ ...job(5), images: ["missing.png"] }] }, dir))
+  expect(problem).toContain("images[0]")
+  expect(problem).toContain("page5")
+  const next = await tool.execute({ batch, action: "resume", maxCalls: 1 }, dir)
+  expect(next.metadata.progress).toMatchObject({ submitted: 2, budget: 2, position: 2 })
+  expect(rows(next)[0].id).toBe("page1")
+})
+test("resuming the final unknown response cannot report success or replay the request", async () => {
+  let calls = 0
+  const tool = real(() => {
+    calls++
+    throw new Error("TEST_PRIVATE_BRIEF")
+  })
+  const req = { batch, jobs: jobs(1) }
+  const first = await tool.execute(req, dir)
+  expect(rows(first)[0].state).toBe("unknown")
+  const second = await tool.execute({ ...req, action: "resume" }, dir)
+  expect(second.metadata.progress).toMatchObject({ state: "review" })
+  expect(calls).toBe(1)
+  expect(JSON.stringify(first)).not.toContain("TEST_PRIVATE_BRIEF")
+})
+
+test("cancellation during an external path permission check cannot be lost at dispatch", async () => {
+  let sent = 0
+  const tool = real(() => {
+    sent++
+    return success()
+  })
+  const result = await tool.execute({ batch, jobs: [{ ...job(0), out: "../outside.png" }] }, dir, undefined, {
+    external: async () => {
+      await tool.execute({ batch, action: "cancel" }, dir)
+    },
+  })
+  expect(sent).toBe(0)
+  expect(rows(result)[0].state).toBe("cancelled")
+  expect(result.metadata.progress).toMatchObject({ state: "cancelled", position: 0 })
+})
+
+test("a merged target size supplies the composition hint and shares explicit-size receipts", async () => {
+  const tool = real(success)
+  const item = { id: "one", out: "one.png", prompt: "sample" }
+  const a = { batch, defaults: { resolution: "160 × 90" }, jobs: [item] }
+  const b = {
+    batch: "native",
+    defaults: { resolution: "160x90" },
+    presets: { portrait: { nativeSize: "1024x1536" } },
+    jobs: [{ ...item, preset: "portrait" }],
+  }
+  expect((await tool.execute(a, dir)).metadata.calls).toBe(1)
+  expect((await tool.execute({ ...a, jobs: [{ ...item, size: "1672x941" }] }, dir)).metadata.calls).toBe(0)
+  expect((await tool.execute(b, dir)).metadata.calls).toBe(1)
+  expect((await tool.execute({ ...b, jobs: [{ ...b.jobs[0], size: "1024x1536" }] }, dir)).metadata.calls).toBe(0)
+  await expect(tool.execute({ batch, jobs: [item] }, dir)).rejects.toThrow("size is missing")
+})
+
+test("an ambiguous earlier segment stays visible after completing later entries", async () => {
+  const req = { batch, jobs: jobs(2) }
+  const lost = real(() => {
+    throw new Error("transport failure")
+  })
+  await lost.execute(req, dir)
+  const continuation = await real(success).execute({ ...req, action: "resume" }, dir)
+  expect(continuation.metadata.calls).toBe(1)
+  expect(continuation.metadata.progress).toMatchObject({ state: "review" })
+  expect(continuation.message).toContain("Never automatically repeat")
+})

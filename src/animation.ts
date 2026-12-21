@@ -1,7 +1,7 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { z } from "zod"
-import { applyBrief, briefFields } from "./brief"
+import { applyBrief, briefFields, PROMPT_LIMIT } from "./brief"
 import { requestCodexImage } from "./codex"
 import { checkEngine, invoke, PREVIEW_EDGE } from "./engine"
 import { readReferenceImages } from "./input-image"
@@ -10,7 +10,9 @@ import { decodePayload } from "./output-image"
 import { recheckFile, resolveFile } from "./paths"
 import type { ImageQueue } from "./queue"
 import type { HostAccess, LoadOpenAIAuth } from "./types"
+import { validationMessage } from "./validation"
 
+const normalizeList = (value: string) => value.replace(/\s+/g, "").replaceAll("，", ",")
 const bounded = (min: number, max: number) => z.int().min(min).max(max).optional()
 const formats = z.enum(["gif", "webp", "apng", "sequence", "sheet", "mp4", "webm"])
 const schema = z
@@ -21,7 +23,7 @@ const schema = z
     centerAlpha: z
       .boolean()
       .optional()
-      .describe("Rust only. Center each frame by visible pixels. Avoid for intentional translations."),
+      .describe("Center each frame by visible pixels. Avoid for intentional translations."),
     autoGrid: z.boolean().optional().describe("Detect separated cells in a local sheet. Omit cols and rows."),
     once: z.boolean().optional(),
     sheetCols: bounded(1, 16),
@@ -34,7 +36,7 @@ const schema = z
       .string()
       .trim()
       .min(1)
-      .max(32000)
+      .max(PROMPT_LIMIT)
       .optional()
       .describe("Native animated GIF. Describe movement and loop. Omit when using local frame sources."),
     model: modelHint,
@@ -42,8 +44,8 @@ const schema = z
     frame_count: bounded(2, 16).describe("Native GIF frame count. Default 9."),
     frame_duration_ms: bounded(20, 2000).describe("Native GIF delay for each frame in milliseconds. Default 200."),
     sheet: filePath.optional().describe("Local grid image. Set cols and rows."),
-    cols: bounded(1, 12),
-    rows: bounded(1, 12),
+    cols: bounded(1, 240),
+    rows: bounded(1, 240),
     inputs: z.array(filePath).min(2).max(240).optional().describe("Local still images, in order."),
     sourceGif: filePath.optional().describe("Local GIF for re-timing or interpolation. Requires the Python extension."),
     engine: z
@@ -56,14 +58,16 @@ const schema = z
     ),
     frame_ms: z
       .string()
-      .regex(/^\d+(,\d+)*$/)
-      .max(1600)
+      .max(4096)
+      .regex(/^\s*\d+(?:\s*[,，]\s*\d+)*\s*$/, "Use comma-separated millisecond values")
+      .overwrite(normalizeList)
       .optional()
       .describe("Local delay(s) in ms, e.g. 100 or 100,200,100. Exclusive with fps."),
     frames: z
       .string()
-      .max(1600)
-      .regex(/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/)
+      .max(4096)
+      .regex(/^\s*\d+(?:\s*-\s*\d+)?(?:\s*[,，]\s*\d+(?:\s*-\s*\d+)?)*\s*$/, "Use a list of frame numbers or ranges")
+      .overwrite(normalizeList)
       .optional()
       .describe("Local 1-based range/order, e.g. 1-9 or 1,2,3,2."),
     loop: bounded(0, 65534),
@@ -182,11 +186,12 @@ function validate(a: Args, format: Format) {
   if (a.sheetCols && format !== "sheet") throw new Error("sheetCols requires sheet output")
   if (a.preserveDuration != null && !(a.sourceGif && a.fps))
     throw new Error("preserveDuration requires sourceGif and fps")
-  if (a.centerAlpha && (a.engine === "python" || needsPython(a, format))) throw new Error("centerAlpha requires Rust")
+  if (a.cols && a.rows && a.cols * a.rows > 256)
+    throw new Error("A sheet supports up to 256 cells. Select 2 to 240 frames.")
   if (a.autoGrid && (a.engine === "python" || needsPython(a, format)))
     throw new Error("Use manual cols and rows with Python. Inspect sheet first with gpt_image_review.")
-  if (a.sheet ? (a.autoGrid ? a.cols || a.rows : !a.cols || !a.rows) : a.cols || a.rows || a.inset || a.autoGrid)
-    throw new Error("Use cols, rows and optional inset with a sheet")
+  if (a.sheet ? (a.autoGrid ? a.cols || a.rows : !a.cols || !a.rows) : a.cols || a.rows || a.autoGrid)
+    throw new Error("Use cols and rows or autoGrid with a sheet")
   if (a.fps && a.frame_ms) throw new Error("Choose fps or frame_ms")
   if (a.interpolate && !a.fps) throw new Error("Choose fps when interpolating")
   if (needsPython(a, format) && a.engine === "rust")
@@ -215,7 +220,7 @@ export function createAnimationTool(
     schema,
     async execute(input: unknown, directory: string, signal?: AbortSignal, host: HostAccess = {}) {
       const parsed = schema.safeParse(input)
-      if (!parsed.success) throw new Error(z.prettifyError(parsed.error))
+      if (!parsed.success) throw new Error(validationMessage(parsed.error, input))
       const a = parsed.data
       const format = formats.parse(a.format ?? path.extname(a.out).slice(1).toLowerCase())
       validate(a, format)
@@ -279,7 +284,6 @@ export function createAnimationTool(
             if (a[key] != null && !["engine", "sheet", "sourceGif", "inputs"].includes(key)) payload[key] = a[key]
           if (python) {
             delete payload.autoGrid
-            delete payload.centerAlpha
           }
           const files: string[] = []
           async function local(p: string) {

@@ -4,21 +4,15 @@ import { PREVIEW_EDGE, writeImage } from "./engine"
 import { filePath, parseOptions, wantsPreview } from "./options"
 import { recheckFile, resolveFile } from "./paths"
 import { ImageQueue } from "./queue"
+import { deliverySize } from "./size"
 import type { Asset, Attachment, HostAccess } from "./types"
+import { validationMessage } from "./validation"
 
 const schema = z.object({
   inputs: z.array(filePath).min(1).max(16).describe("Local PNG, JPEG or WebP images, in order."),
   outDir: filePath.describe("Local destination directory. Existing files are preserved."),
   format: z.enum(["png", "jpeg", "webp"]),
-  size: z
-    .string()
-    .regex(/^[1-9]\d{0,4}x[1-9]\d{0,4}$/)
-    .refine((s) => {
-      const [w, h] = s.split("x").map(Number)
-      return w <= 16383 && h <= 16383 && w * h <= 16777216
-    }, "Size must fit 16383 pixels per edge and 16 megapixels")
-    .nullish()
-    .describe("Exact local size, e.g. 1280x720. Use either size or preset."),
+  size: deliverySize.nullish().describe("Exact local size, e.g. 1280x720. Use either size or preset."),
   centerAlpha: z.boolean().optional().describe("Center visible pixels on the original canvas. Exclusive with trim."),
   trim: z.boolean().optional().describe("Trim transparent margins before resizing."),
   preset: z.enum(["avatar", "thumbnail", "wallpaper", "phone", "poster", "square", "4k"]).nullish(),
@@ -47,7 +41,7 @@ export function createConvertTool(
       const settings = parseOptions(options)
       if (!settings.convert) throw new Error("Local conversion disabled")
       const parsed = schema.safeParse(input)
-      if (!parsed.success) throw new Error(z.prettifyError(parsed.error))
+      if (!parsed.success) throw new Error(validationMessage(parsed.error, input))
       const args = parsed.data
       if (args.size && args.preset) throw new Error("Choose size or preset, not both")
       if (args.format === "jpeg" && args.background === "transparent")

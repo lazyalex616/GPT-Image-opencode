@@ -173,7 +173,7 @@ fn malformed_requests_fail_without_writing() {
         json!({"frames":"2-1"}),
         json!({"frames":"1"}),
         json!({"cols":0}),
-        json!({"rows":13}),
+        json!({"rows":241}),
         json!({"width":2049}),
         json!({"width":12}),
         json!({"inset":4}),
@@ -308,4 +308,86 @@ fn consumes_lzw_end_code_in_the_following_data_subblock() {
     ));
     assert_eq!(check["frames"], 2);
     assert_eq!(fs::read(dir.path().join("verified.gif")).unwrap(), data);
+}
+
+#[test]
+fn full_budget_atlas_round_trips_padded_frame_numbers() {
+    let tmp = tempdir().unwrap();
+    let strip = tmp.path().join("strip.png");
+    let sheet = tmp.path().join("sheet.png");
+    let out = tmp.path().join("ordered.png");
+    let px: Vec<u8> = (0..240).flat_map(|i| [i, 32, 96, 255]).collect();
+    fs::write(&strip, fixture(240, 1, &px)).unwrap();
+    let first = animate(
+        tmp.path(),
+        json!({"sheet":strip,"rows":1,"cols":240,"format":"sheet","out":sheet}),
+    );
+    assert_eq!(first["sheetCols"], 16);
+    assert_eq!(first["sheetRows"], 15);
+    let result = animate(
+        tmp.path(),
+        json!({"sheet":sheet,"rows":15,"cols":16,"format":"sheet","out":out,
+        "frames":" 0240 ， 0001 - 0002 ", "frame_ms":"000025 , 000120，000075"}),
+    );
+    assert_eq!(result["frames"], 3);
+    assert_eq!(result["durationMs"], 220);
+    let atlas = image::open(out).unwrap().into_rgba8();
+    assert_eq!(atlas[(0, 0)][0], 239);
+    assert_eq!(atlas[(1, 0)][0], 0);
+    assert_eq!(atlas[(0, 1)][0], 1);
+}
+
+#[test]
+fn source_padding_is_independent_of_render_budget() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("grid.png");
+    let output = dir.path().join("out.png");
+    fs::write(&input, solid(32, 32, [255; 4])).unwrap();
+    let request = json!({"sheet":input,"out":output,"format":"sheet","cols":16,"rows":16,
+        "frames":"0001, 0256"});
+    for bad in [
+        json!({"frames":"1-241"}),
+        json!({"frames":"1-257"}),
+        json!({"frames":"00,1"}),
+        json!({"frames":"1, 2 5"}),
+        json!({"frames":"1,2","frame_ms":"000000,20"}),
+        json!({"frames":"1,2","frame_ms":"000080,100000"}),
+        json!({"frames":"0001,2","rows":17}),
+        json!({"frames":"1,2","rows":u32::MAX,"cols":u32::MAX}),
+    ] {
+        let mut req = request.clone();
+        req.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        failure(run(
+            dir.path(),
+            &["animate"],
+            &serde_json::to_vec(&req).unwrap(),
+        ));
+        assert!(!output.exists());
+    }
+    let result = animate(dir.path(), request);
+    assert_eq!(result["frames"], 2);
+    assert_eq!(result["width"], 2);
+}
+
+#[test]
+fn auto_layout_retries_legal_columns_but_never_overrides_an_explicit_choice() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("tall.png");
+    let output = dir.path().join("out.png");
+    fs::write(&input, solid(2048, 200, [120; 4])).unwrap();
+    let mut request =
+        json!({"sheet":input,"out":output,"format":"sheet","cols":1,"rows":100,"sheetCols":10});
+    failure(run(
+        dir.path(),
+        &["animate"],
+        &serde_json::to_vec(&request).unwrap(),
+    ));
+    assert!(!output.exists());
+    request.as_object_mut().unwrap().remove("sheetCols");
+    let result = animate(dir.path(), request);
+    assert_eq!(result["sheetCols"], 7);
+    assert_eq!(result["sheetWidth"], 14336);
+    assert_eq!(result["height"], 2);
 }

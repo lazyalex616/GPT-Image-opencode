@@ -493,3 +493,36 @@ mod animation;
 
 #[path = "cases/review.rs"]
 mod review;
+
+#[test]
+fn equivalent_dimension_spellings_keep_numeric_limits() {
+    let dir = tempdir().unwrap();
+    let input = solid(4, 2, [80, 40, 100, 255]);
+    for size in ["16x8", "16X8", " 16 × 8 ", "16 x 8"] {
+        let result = success(run(
+            dir.path(),
+            &[
+                "convert",
+                "--input",
+                "-",
+                "--size",
+                size,
+                "--out",
+                "photo.png",
+            ],
+            &input,
+        ));
+        assert_eq!(result["width"], 16);
+        assert_eq!(result["height"], 8);
+    }
+    for size in [" 16384 × 1 ", "0X10", "16 × 8 x 1", "1 6x8", "1×+8"] {
+        failure(run(
+            dir.path(),
+            &[
+                "convert", "--input", "-", "--size", size, "--out", "bad.png",
+            ],
+            &[],
+        ));
+    }
+    assert!(!dir.path().join("bad.png").exists());
+}

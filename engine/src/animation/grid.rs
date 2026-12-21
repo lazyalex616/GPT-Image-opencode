@@ -50,12 +50,10 @@ fn axis(profile: &[bool]) -> Result<Axis> {
         while pos < profile.len() && profile[pos] {
             pos += 1;
         }
+        ensure!(spans.len() < super::MAX_FRAMES, "too many occupied strips");
         spans.push((left as u32, (pos - left) as u32));
     }
-    ensure!(
-        !spans.is_empty() && spans.len() <= 12,
-        "expected 1..12 occupied strips"
-    );
+    ensure!(!spans.is_empty(), "expected at least one occupied strip");
     let cell = spans.iter().map(|s| s.1).min().unwrap();
     let max = spans.iter().map(|s| s.1).max().unwrap();
     // Permit a few pixels of raster rounding. Preserve the exact source
@@ -164,6 +162,7 @@ fn detect_grid(p: &RgbaImage) -> Result<Grid> {
     let vertical = dividers(&mut x, yr, |i, j| p[(i as u32, j as u32)].0);
     let horizontal = dividers(&mut y, xr, |j, i| p[(i as u32, j as u32)].0);
     let (x, y) = (axis(&x)?, axis(&y)?);
+    super::check_grid(x.spans.len() as u32, y.spans.len() as u32)?;
     ensure!(
         x.spans.len() * y.spans.len() >= 2,
         "no clear cell separators"
@@ -249,5 +248,23 @@ mod tests {
         let g = detect(&p).unwrap();
         assert!(g.removed_lines);
         assert_eq!(g.region(1, 0), ((14, 10), (2, 8)));
+    }
+
+    #[test]
+    fn detected_grid_stays_bounded_even_when_cells_are_tiny() {
+        let atlas = |c: u32, r: u32| {
+            RgbaImage::from_fn(4 * c + 1, 4 * r + 1, |x, y| {
+                if x % 4 == 0 || y % 4 == 0 {
+                    Rgba([0; 4])
+                } else {
+                    Rgba([9, 55, 110, 255])
+                }
+            })
+        };
+        let full = detect(&atlas(16, 15)).unwrap();
+        assert_eq!((full.cols, full.rows), (16, 15));
+        assert!(detect(&atlas(16, 16)).is_ok());
+        assert!(detect(&atlas(17, 16)).is_err());
+        assert!(detect(&atlas(241, 1)).is_err());
     }
 }

@@ -43,10 +43,7 @@ impl<'a> Source<'a> {
                 let (Some(c), Some(r)) = (req.cols, req.rows) else {
                     bail!("sheet requires cols and rows")
                 };
-                ensure!(
-                    (1..=12).contains(&c) && (1..=12).contains(&r),
-                    "grid must use 1..12 columns and rows"
-                );
+                super::check_grid(c, r)?;
                 (std::slice::from_ref(sheet), (c, r))
             }
             (None, Some(files)) => {

@@ -109,7 +109,7 @@ pub(super) fn sheet(
     count: u32,
     cols: Option<u32>,
 ) -> Result<(Payload, Layout)> {
-    let cols = cols.unwrap_or_else(|| contact::columns(count));
+    let cols = cols.unwrap_or_else(|| contact::fitted_columns(count, (w, h)));
     ensure!((1..=16).contains(&cols), "sheetCols must be 1..16");
     let rows = count.div_ceil(cols);
     let (width, height) = (cols * w, rows * h);

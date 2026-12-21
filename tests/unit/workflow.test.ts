@@ -37,7 +37,9 @@ describe("preflight", () => {
     await fs.truncate(big, 12 * 1024 * 1024 + 1)
     await expect(missing.execute(args, dir)).rejects.toThrow("engine")
     await expect(tool.execute({ ...args, images: ["big.png"] }, dir)).rejects.toThrow("12 MiB")
-    await expect(tool.execute({ ...args, out: "bad.jpeg" }, dir)).rejects.toThrow(".png extension")
+    await expect(tool.execute({ ...args, out: "bad.jpeg", output_format: "png" }, dir)).rejects.toThrow(
+      "does not match output_format",
+    )
     await expect(tool.execute({ ...args, out: "../out.png" }, dir)).rejects.toThrow("approval")
     await expect(tool.execute({ ...args, out: "https://example.org/img.png" }, dir)).rejects.toThrow("local file")
     expect(globalThis.fetch).not.toHaveBeenCalled()

@@ -38,7 +38,7 @@ describe("createImagegenTool", () => {
 
     expect(schema).toMatchObject({
       type: "object",
-      required: ["prompt", "out", "size"],
+      required: ["prompt", "out"],
       properties: {
         prompt: { type: "string", description: "Description of the image to generate." },
         out: {
@@ -48,7 +48,7 @@ describe("createImagegenTool", () => {
         size: {
           type: "string",
           description: expect.stringContaining("Typical choices: 1672x941 for a 16:9 video thumbnail"),
-          enum: ["1254x1254", "1536x1024", "1024x1536", "1448x1086", "1086x1448", "1672x941", "941x1672"],
+          pattern: expect.stringContaining("1672"),
         },
         images: {
           description: expect.stringContaining("Optional reference image paths, up to 5"),
@@ -166,7 +166,7 @@ describe("createImagegenTool", () => {
 
     const act = imagegen.execute({ prompt: "a cat", out: "cat.png", size: "1254x1254", images }, dir)
 
-    await expect(act).rejects.toThrow("✖ Too big: expected array to have <=5 items\n  → at images")
+    await expect(act).rejects.toThrow("✖ 6 items, maximum 5.\n  → at images")
     expect(fetchMock).not.toHaveBeenCalled()
   })
 

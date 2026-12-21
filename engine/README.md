@@ -52,6 +52,9 @@ gpt-image batch --input first.png --input second.jpg --out-dir ready --format we
 
 ## Local conversion options
 
+`--size` accepts `x`, `X` and `×` between positive decimal dimensions.
+For example, `--size "1920 × 1080"` and `--size 1920x1080` are equivalent.
+
 `--trim` removes fully transparent outer rows and columns. `--center-alpha`
 moves the visible rectangle to the center of the original canvas. Choose
 one or omit both. They preserve even faint nonzero alpha and leave an
@@ -114,8 +117,10 @@ checkerboard behind transparency. In PowerShell 7, run
 Omit `out` for a preview without a file. `preview` accepts 0–256 and defaults
 to 256. A zero value omits the preview. Use 1–240 images, 1–16 columns and
 a cell edge of 16–512 pixels (default 128). The default layout uses the
-ceiling of the square root of the image count for columns. Inputs must fit
-within 256 MiB total. The normal static pixel and output limits apply.
+ceiling of the square root of the image count for columns. If the layout
+exceeds the canvas limits, the nearest valid column count is used, preferring
+fewer columns in a tie. An explicit column count is never changed. Inputs
+must fit within 256 MiB total. The normal static pixel and output limits apply.
 
 ## Animation commands
 
@@ -136,14 +141,20 @@ a sheet of 60 frames, this PowerShell example writes a one-second WebP.
 } | ConvertTo-Json -Compress | gpt-image animate
 ```
 
-- For `sheet`, use `autoGrid: true` or set `cols` and `rows` (1–12). Cells run
-  left to right, then top to bottom. Grid boundaries round to the nearest
+- For `sheet`, use `autoGrid: true` or set `cols` and `rows` (1–240 per
+  axis, 256 cells total). Select 2–240 frames. For a padded 16×16 grid,
+  `"frames": "1-240"` omits the last row. Cells run left to right, then
+  top to bottom. Grid boundaries round to the nearest
   pixel. For uneven grids the common dimensions use the smaller cell size.
 - `inputs` accepts 2–240 static file paths with matching oriented dimensions.
   Omit `cols` and `rows` in this mode.
 - `frames` selects one-based positions and inclusive ranges. For example,
   `"1-4,3,2"` plays six frames. Repetition is allowed. Without this field the
   engine plays every input in order. It does no motion estimation.
+  Both `frames` and `frame_ms` accept padded decimal values, spaces around
+  separators and either `,` or `，`. Each list is limited to 4096 characters.
+  For example, `"0001 - 0003, 0002"` selects the first three frames and
+  then repeats the second.
 - `inset` trims 0–40 pixels from each side before resizing. `width` optionally
   scales frames to 16–2048 pixels wide with proportional height.
 - `key` accepts `"#RRGGBB"`. The engine makes pixels transparent when the sum
@@ -210,8 +221,9 @@ request to `animate`, adjusting `format` and `out` together.
   with an exclusive rename. Existing directories are preserved. A filesystem
   without support for that operation may reject the export.
 - `sheet` expects `.png`. It packs unscaled frames in row-major order with
-  transparent unused cells. `sheetCols` can override the default square layout
-  with 1–16 columns. The canvas must fit static image limits. The report
+  transparent unused cells. As with contact sheets, the default uses the
+  closest layout that fits the canvas limits. `sheetCols` explicitly fixes
+  the column count at 1–16. The canvas must fit static image limits. The report
   gives the complete layout in `sheetWidth`, `sheetHeight`, `sheetCols`
   and `sheetRows`. `width` and `height` still describe an individual frame.
   A sheet has no internal playback clock. Reported timing is the requested

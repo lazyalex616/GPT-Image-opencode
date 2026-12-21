@@ -6,6 +6,21 @@ OpenCode V1 and V2 expose `gpt_image_batch`. A batch belongs to the current
 project directory. Use stable, non-sensitive batch and job names. Inline calls
 accept 1–100 jobs. A local JSON manifest can hold 1–10,000 jobs.
 
+Batch names, job IDs and preset names accept up to 128 Unicode characters.
+Spaces inside names and punctuation are welcome. Avoid leading and trailing
+whitespace, path separators, control characters and line breaks. IDs stay
+case sensitive. Size hints and export dimensions accept `x`, `X` or `×` with
+optional spaces. Equivalent spellings share the same generation receipt.
+If a merged job omits `size`, the nearest composition hint is inferred from
+`nativeSize`, then from `resolution`. To reuse a source for exports with
+different aspect ratios, keep the same explicit `size` across calls.
+
+Validation distinguishes unreadable UTF-8, invalid JSON and invalid fields.
+Job errors use the original zero-based `jobs[i]` position even when processing
+only selected IDs. The combined brief limit includes labels, separators and
+reference roles. A failed preflight preserves the previous resume cursor.
+If another session cancels during a permission check, no new request starts.
+
 Start with a pilot. A zero budget for this call (`maxCalls: 0`) preflights the
 segment without generation, export or updating the progress cursor. With
 `maxCalls: 1`, inspect the first PNG before requesting the rest.

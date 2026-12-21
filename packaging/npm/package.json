@@ -1,0 +1,60 @@
+{
+  "name": "gpt-image-opencode",
+  "version": "0.5.1",
+  "description": "Generate and edit images in OpenCode with ChatGPT, resume batches, review images, and export animations with a bundled Rust engine.",
+  "license": "MIT",
+  "author": "Yuji Hatakeyama",
+  "contributors": [
+    "lazyalex616"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lazyalex616/GPT-Image-opencode.git"
+  },
+  "homepage": "https://github.com/lazyalex616/GPT-Image-opencode#readme",
+  "bugs": {
+    "url": "https://github.com/lazyalex616/GPT-Image-opencode/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "openai",
+    "chatgpt",
+    "gpt-image",
+    "image-generation",
+    "image-editing",
+    "gif"
+  ],
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./server": "./index.js"
+  },
+  "os": [
+    "win32",
+    "linux",
+    "darwin"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "files": [
+    "index.js",
+    "LICENSE",
+    "NOTICE.md",
+    "README.md",
+    "python/requirements.txt",
+    "python/requirements-flow.txt",
+    "win32-x64/dist",
+    "linux-x64/dist",
+    "linux-arm64/dist",
+    "darwin-x64/dist",
+    "darwin-arm64/dist"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

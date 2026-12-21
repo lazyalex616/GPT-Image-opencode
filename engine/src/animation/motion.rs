@@ -151,7 +151,7 @@ impl Review {
         let preview = if self.edge > 0 {
             let n = self.thumbs.len().min(9) as u32;
             let cols = contact::columns(n);
-            let mut board = contact::Board::new(n, cols, self.edge.div_ceil(cols).max(16))?;
+            let mut board = contact::Board::new(n, Some(cols), self.edge.div_ceil(cols).max(16))?;
             for i in 0..n {
                 let at = i as usize * (self.thumbs.len() - 1) / (n - 1) as usize;
                 board.add(i, &self.thumbs[at])?;

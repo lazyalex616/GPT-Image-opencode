@@ -1,6 +1,6 @@
 import path from "node:path"
 import { z } from "zod"
-import { applyBrief, briefFields } from "./brief"
+import { applyBrief, briefFields, PROMPT_LIMIT } from "./brief"
 import { requestCodexImage } from "./codex"
 import { checkEngine, PREVIEW_EDGE, writeImage } from "./engine"
 import { readReferenceImages } from "./input-image"
@@ -8,8 +8,9 @@ import { filePath, modelHint, nativeFields, parseOptions, wantsPreview } from ".
 import { saveGeneratedImage } from "./output-image"
 import { recheckFile, resolveFile } from "./paths"
 import { ImageQueue } from "./queue"
-import { IMAGE_SIZES, type ImageSize, SIZE_CHOICES } from "./size"
+import { deliverySize, inferSize, SIZE_CHOICES, sizeHint } from "./size"
 import type { Asset, Attachment, Attempt, HostAccess, ImagegenResult, LoadOpenAIAuth } from "./types"
+import { characters, reviewLines, validationMessage } from "./validation"
 
 // https://developers.openai.com/api/docs/guides/image-generation
 const argsShape = {
@@ -19,16 +20,8 @@ const argsShape = {
   output_format: z
     .enum(["png", "jpeg", "webp"])
     .nullish()
-    .describe(
-      "Delivery format. Defaults to PNG. Set this explicitly for .jpg/.jpeg and .webp. Source PNG is preserved on conversion.",
-    ),
-  resolution: z
-    .string()
-    .regex(/^[1-9]\d{0,4}x[1-9]\d{0,4}$/)
-    .refine((v) => {
-      const [w, h] = v.split("x").map(Number)
-      return w <= 16383 && h <= 16383 && w * h <= 16777216
-    })
+    .describe("Delivery format. Inferred from the filename if omitted. Source PNG is preserved on conversion."),
+  resolution: deliverySize
     .nullish()
     .describe("Exact local output in pixels, e.g. 1920x1080. Use size for the nearest generation aspect ratio."),
   trim: z.boolean().optional().describe("Trim fully transparent margins in a separate local export before resizing."),
@@ -52,7 +45,7 @@ const argsShape = {
   prompt: z
     .string()
     .min(1)
-    .max(32000)
+    .max(PROMPT_LIMIT)
     .refine((s) => s.trim().length > 0, "Prompt cannot be blank")
     .describe("Description of the image to generate."),
   out: filePath
@@ -60,21 +53,7 @@ const argsShape = {
     .describe(
       "Output file path, relative to the project directory unless absolute. Match the extension to output_format.",
     ),
-  size: z
-    .enum(Object.keys(IMAGE_SIZES) as [ImageSize, ...ImageSize[]], {
-      error: (issue) =>
-        issue.input == null
-          ? `Missing size. Use one of: ${SIZE_CHOICES}.`
-          : typeof issue.input === "string" && /^\d{1,5}x\d{1,5}$/.test(issue.input)
-            ? `Unsupported size "${issue.input}". Use one of: ${SIZE_CHOICES}.`
-            : `Unsupported size. Use one of: ${SIZE_CHOICES}.`,
-    })
-    .describe(
-      [
-        `Requested shape. Supported size hints: ${SIZE_CHOICES}.`,
-        "Typical choices: 1672x941 for a 16:9 video thumbnail, 1254x1254 for a square icon, 941x1672 for a phone wallpaper.",
-      ].join(" "),
-    ),
+  size: sizeHint.optional(),
   // Same limit as Codex (MAX_EDIT_IMAGES).
   // https://github.com/openai/codex/blob/a4ebc509f4cdff88a8e58e175541970a30a2d385/codex-rs/ext/image-generation/src/tool.rs#L59
   images: z
@@ -99,9 +78,7 @@ const argsShape = {
     .describe(
       "With user consent, include thumbnails of the first two reference images for visual comparison in the current model's context. Defaults to false.",
     ),
-  checkText: z
-    .array(z.string().min(1).max(120))
-    .max(12)
+  checkText: reviewLines
     .nullish()
     .describe("Exact words the agent should verify in the output, including Chinese. No automated OCR."),
   redraws: z
@@ -167,7 +144,7 @@ export function createImagegenTool(
       "Reference images may be attached through `images`; label each image's role inline in `prompt`, for example: 'Image 1: reference image'.",
       "One image per call. For a series use gpt_image_batch when available. For an animated GIF use gpt_imagegen_gif. For transparent assets request background transparent. Avoid chroma keys except on sprite sheets.",
       `${authNote} Returns the absolute path of the delivered image and any preserved source PNG.`,
-      "Before generating, decide the size. For a specific output resolution use the closest size hint and set resolution to the exact requested dimensions. Ask only if the shape cannot be inferred.",
+      "Provide size, nativeSize or resolution. Exact dimensions alone imply the closest shape hint. Ask only if the shape cannot be inferred.",
       "In that question, offer every supported size as an option labeled like `1672x941 (16:9)`, put the one you recommend first with ` (Recommended)` appended to its label, and give each option a short description of what it suits.",
       "Do not add catch-all options such as 'Other' or 'Let me decide'.",
       "For explicit native resolution requests use nativeSize and requireNative. Never substitute a local resize for native output. For cutouts use cutout and a reference image.",
@@ -178,8 +155,10 @@ export function createImagegenTool(
     async execute(input, directory, signal, host = {}) {
       signal?.throwIfAborted()
       const parsed = argsSchema.safeParse(input)
-      if (!parsed.success) throw new Error(z.prettifyError(parsed.error))
-      const args = parsed.data
+      if (!parsed.success) throw new Error(validationMessage(parsed.error, input))
+      const size = parsed.data.size ?? inferSize(parsed.data.nativeSize ?? parsed.data.resolution)
+      if (!size) throw new Error(`Missing size. Use one of: ${SIZE_CHOICES}.`)
+      const args = { ...parsed.data, size }
       if (args.referenceRoles && args.referenceRoles.length !== (args.images?.length ?? 0))
         throw new Error("Provide one reference role per image")
       const original = applyBrief(args.prompt, args)
@@ -189,27 +168,15 @@ export function createImagegenTool(
         const options = parseOptions(optionsInput)
         const preview = wantsPreview(options.preview, host)
         const engine = { enginePath: options.enginePath, signal, preview }
-        const format = args.output_format ?? "png"
         const suffix = path.extname(args.out).toLowerCase().slice(1)
-        if ((suffix === "jpg" ? "jpeg" : suffix) !== format)
-          throw new Error(
-            format === "png"
-              ? "Generated output must use a .png extension by default. Set output_format for another format."
-              : "File extension does not match output_format",
-          )
+        const format = suffix === "jpg" ? "jpeg" : suffix
+        if (args.output_format && format !== args.output_format)
+          throw new Error("File extension does not match output_format")
         if (args.alpha != null && args.background != null && args.alpha !== (args.background === "transparent"))
           throw new Error("alpha conflicts with background")
         if (args.cutout && (!args.images?.length || args.alpha === false || args.background === "opaque"))
           throw new Error("Cutout requires a reference image and a transparent background")
         const background = args.background ?? (args.alpha || args.cutout ? "transparent" : "opaque")
-        if (
-          background === "opaque" &&
-          /(?:chroma[ -]?key|green screen|绿幕|绿底抠图|#00b140)/i.test(args.prompt) &&
-          !/(?:sprite ?sheet|animation grid|精灵图|分镜格)/i.test(args.prompt)
-        )
-          throw new Error(
-            "For cutouts choose background transparent instead of a chroma key. Identify sprite sheets explicitly.",
-          )
         if (format === "jpeg" && background === "transparent")
           throw new Error("JPEG cannot retain transparency. Choose PNG or WebP.")
         if (args.fit && !args.resolution) throw new Error("fit requires resolution")
@@ -285,7 +252,14 @@ export function createImagegenTool(
             )
             previews = thumb ? [...references, { name: `generated-${index + 1}.png`, base64: thumb }] : []
             if (!redrawable || args.requireNative || args.nativeSize || args.nativeQuality) break
+            if (index === budget) break
             prompt = `${original} Correct this previous attempt's technical issues: ${issues.join(", ")}. Use a ${background} background.`
+            if (characters(prompt) > PROMPT_LIMIT) {
+              messages.push(
+                "Redraw skipped. Its extra instructions would exceed the prompt limit. The original was preserved.",
+              )
+              break
+            }
           } catch (error) {
             signal?.throwIfAborted()
             if (!attempts.length) throw error

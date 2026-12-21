@@ -8,6 +8,10 @@
 
 ## 安装
 
+用 npm 安装时，在 OpenCode 2 的 `plugins` 数组中添加 `gpt-image-opencode@latest`，按第 3 步登录。[npm 包](https://www.npmjs.com/package/gpt-image-opencode) 内含五个平台的程序。每台机器只保留一种加载方式。
+
+手动安装请按以下步骤操作。
+
 1. 从 Releases 选择 win32-x64、linux-x64、linux-arm64、darwin-x64 或 darwin-arm64，核对 SHA256SUMS 后解压到固定目录。
 2. 在 OpenCode 2 的 `opencode.jsonc` 中替换原来的 `opencode-gpt-imagegen@latest`，保留其余配置。若另装了注册 `gpt_imagegen_gif` 的本地插件，停用旧注册，避免同名冲突。示例路径相对于配置文件，升级时改用新版的 dist 目录。
 3. 使用支持图片接口的 OpenAI 连接。Codex browser 或 device code 登录可用，单纯的 token sharing 不满足这个插件的图片授权要求。重新加载后用 `opencode plugin list` 检查 `gpt-image-opencode`。
@@ -51,6 +55,12 @@
 
 清单保存为 `weather.json` 后，用 `{"batch":"weather","manifest":"weather.json","maxCalls":0}` 预检，改为 1 试画一张。用 `{"batch":"weather","action":"resume","maxCalls":1}` 继续。清单含原始文字和图片路径，请放在私有目录。
 
+### 0.5.1 的长提示词
+
+单图、原生 GIF 和批量任务中的每一张图，主提示词和各种说明合计可使用 **32000 个 Unicode 码点**，含字段标签和分隔符。527 字的风格描述可以原样使用。风格和人物各建议 8000 字，单条配色建议 1000 字，单条排除要求建议 2000 字，每张参考图的用途建议 4000 字。某一项超过建议值时可以使用其他项剩余的空间。配色和排除要求各最多 64 条。
+
+总量超限会在提交前报告字段占用及需要减少的字符数。仅当自动追加的尺寸说明放不下时，插件会保留完整创作要求，改用尺寸参数传递。额外重画要求放不下时跳过重画。文字核对清单 `checkText` 和验收清单 `criteria` 各允许 64 条，每份清单合计最多 8192 个字符。
+
 ## 格式、分辨率和透明度
 
 ```json
@@ -67,7 +77,7 @@
 
 `size` 为构图提示，可选 1254x1254、1536x1024、1024x1536、1448x1086、1086x1448、1672x941、941x1672。用 `resolution` 指定准确交付尺寸。服务端决定原图尺寸和质量。转换时保留原始 PNG，单独回报实际交付路径。4K 导出可在本地完成，不能据此声称原生 4K。
 
-- `output_format` 选 png、jpeg 或 webp，扩展名须匹配。默认 PNG。可加 `maxBytes` 和 `export_quality`，后者控制本地 JPEG、WebP 的质量或 PNG 的无损压缩力度。
+- `output_format` 选 png、jpeg 或 webp，扩展名须匹配。省略格式时按扩展名推断。可加 `maxBytes` 和 `export_quality`，后者控制本地 JPEG、WebP 的质量或 PNG 的无损压缩力度。
 - `fit` 可选 contain 补边、cover 居中裁切、stretch 拉伸。透明图用 `alpha: true` 或 `background: "transparent"`。工具分别检查通道与透明像素，只有补边透明时也会告警。JPEG 无透明通道。
 - `images` 最多五张静图，每张上限 12 MiB，总量上限 24 MiB。支持 PNG、JPEG、WebP。
 - `model` 可提交 gpt-image-2、gpt-image-2.6、gpt-image-2.6-sunburst 或 gpt-image-2.6-flare。订阅接口可能回报 gpt-image-2-codex。应区分请求值和回报值，不能由成功状态推断模型版本。
@@ -76,7 +86,7 @@
 
 ### 原生参数与验收
 
-- `nativeSize: "3840x2160"` 和 `nativeQuality: "high"` 直接提交给订阅接口。`size` 仍需填写。两边为 16 的倍数，最长边 3840，长宽比至多 3 比 1，总像素 655360 到 8294400。合法的参数不代表当前账号有相应的原生能力。
+- `nativeSize: "3840x2160"` 和 `nativeQuality: "high"` 直接提交给订阅接口。填写 `nativeSize` 或 `resolution` 时可省略 `size`，插件将自动匹配构图比例。尺寸允许使用 x、X 或 × 和两侧空格。两边为 16 的倍数，最长边 3840，长宽比至多 3 比 1，总像素 655360 到 8294400。合法的参数不代表当前账号有相应的原生能力。
 - 加 `requireNative: true` 时，任何指定的模型、画质、原图尺寸或透明要求未满足或未得到确认，都保留实际源图并停止交付转换，`nativeSatisfied` 为 false。不会再请求一次。只关心原图尺寸时不用指定模型。`resolution` 是另行转换的交付尺寸。
 - 参考图抠图用 `cutout: "subject"`，要保留接触阴影可选 `"shadow"`。边缘和毛发由 GPT 处理。`trim: true` 另存去掉全透明边缘的版本。`gpt_image_convert` 的 `centerAlpha` 可在原画布居中，两者互斥。
 - 用 `gpt_image_review` 的 `inputs` 并排看最多 16 张图，可指定 `out` 保存对照图。`mode: "gif"` 检查单个 GIF，`mode: "grid"` 检查单张网格。相似图、空白、疑似裁边、残色、重复帧、跳帧和循环接缝只作提醒。用 `criteria` 提醒当前视觉 Agent 对照人物、产品标识或字幕，不能保证识别正确。
@@ -107,6 +117,8 @@
 - `autoGrid: true` 代替行列参数，可识别有分隔的网格。识别不可靠时须指定行列。`centerAlpha: true` 按可见范围居中各帧，刻意移动的主体不适用。`once: true` 播放一次，与 `loop` 互斥。
 - 本地可选 `format` 为 gif、webp、apng、sheet（PNG）或 sequence（新的 PNG 序列目录及时间表）。Python 可选择 `playback` 为 reverse 或 pingpong、`speed`、`stabilize`、`maxBytes`。已有 GIF 指定 fps 时默认保留时长，`preserveDuration: false` 可改为直接重定时。
 - 只有显式请求 MP4 或 WebM 时才使用已配置的 Python 和 `ffmpegPath` 指向的 FFmpeg。插件不下载模型，不需要 GPU，不自动插帧。
+
+- 网格行列各不超过 240，总格数不超过 256，选取 2 至 240 帧。帧序和时长支持前导零、空格及中英文逗号。相同尺寸静图可直接交给 Python 缩放和补帧。
 
 ## 并发、隐私与恢复
 

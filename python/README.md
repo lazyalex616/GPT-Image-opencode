@@ -46,11 +46,15 @@ are illustrative. Supply absolute paths on the current machine, including a driv
 
 ## Sources and playback
 
-- Choose one source. Use `sheet` with explicit `cols` and `rows` in 1–12, `inputs` with 2–240 static PNG, JPEG or WebP
-  paths of the same oriented dimensions, or `sourceGif` with an animated GIF. Sheets are read row by row. GIF frames
+- Choose one source. Use `sheet` with explicit `cols` and `rows` in 1–240, `inputs` with 2–240 static PNG, JPEG or WebP
+  paths of the same oriented dimensions, or `sourceGif` with an animated GIF. A sheet can contain up to 256 cells
+  read row by row. If the final row has padding, select the actual frames, e.g. `frames: "1-240"`. GIF frames
   are composited with their disposal rules. They retain their delays and repeat behavior by default.
-- Optional `frames` selects one-based frame numbers or ascending inclusive ranges. Repetition is preserved.
+- Optional `frames` selects 2–240 one-based frame numbers or ascending inclusive ranges. Repetition is preserved.
+  Both `frames` and `frame_ms` accept zero-padded numbers, ASCII or fullwidth commas and spaces around
+  separators, up to 4096 characters.
   `inset` trims 0–40 pixels from each edge. Optional `width` scales the trimmed frame to 16–2048 pixels.
+  For static inputs, original dimensions are compared after EXIF orientation and before cropping or resizing.
   `key` removes colors within the sum of RGB channel distances specified by `tolerance` (0–255, default 60).
   GIF uses a binary alpha threshold of 128, while WebP and APNG support partial transparency.
 - Select `playback` as `forward`, `reverse` or `pingpong`. Durations follow their frames. A repeating ping-pong
@@ -70,6 +74,8 @@ are illustrative. Supply absolute paths on the current machine, including a driv
 
 ## Optional motion processing
 
+- `centerAlpha: true` centers the bounding box of nonzero alpha after color keying and before resizing or
+  stabilization. Transparent frames stay blank. Leave this off when the subject should move across the scene.
 - `stabilize: true` checks textured corners for common shifts of up to six pixels against the first frame. Corrections
   require strong agreement across three corners. Exposed strips use the starting frame. This is intended for fixed
   cameras, so avoid enabling it on intentional pans. It uses Pillow alone.
@@ -91,7 +97,8 @@ are illustrative. Supply absolute paths on the current machine, including a driv
 The output suffix selects GIF, WebP, APNG, MP4 or WebM. For an animated PNG named with a `.png` suffix, specify
 `format: "apng"`. `format: "sequence"` takes a directory as `out` and writes `frame-0001.png` onward plus
 `timeline.json` with frame dimensions, delays and repeat information. `format: "sheet"` writes a transparent PNG
-grid with optional `sheetCols` in 1–16. Receipts report the individual frame dimensions and separate grid dimensions.
+grid with optional `sheetCols` in 1–16. When omitted, the encoder tries the closest column count to a square grid
+that fits the canvas limits. Receipts report the individual frame dimensions and separate grid dimensions.
 The grid is a static image. Its receipt preserves the planned timing.
 
 Video exports require a local FFmpeg executable configured by absolute `ffmpegPath` in the plugin options. The

@@ -1,5 +1,7 @@
+import { PROMPT_LIMIT } from "./brief"
 import { appendSizeToPrompt, type ImageSize } from "./size"
 import type { ImageGenerationDetails, LoadOpenAIAuth } from "./types"
+import { characters } from "./validation"
 
 // Codex OAuth images endpoint URLs. Codex calls edits when reference images are given.
 // https://github.com/openai/codex/blob/a4ebc509f4cdff88a8e58e175541970a30a2d385/codex-rs/model-provider-info/src/lib.rs#L80
@@ -128,20 +130,26 @@ export async function requestCodexImage(
   beforeSubmit?: () => void,
 ): Promise<CodexImageResult> {
   signal?.throwIfAborted()
+  const length = characters(request.prompt)
+  if (length > PROMPT_LIMIT) throw new Error(`Prompt: ${length} characters, maximum ${PROMPT_LIMIT}. No request sent.`)
   const timeout = AbortSignal.timeout(connection.timeoutMs ?? 180_000)
   const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
     const target = await untilStopped(resolveImagesTarget(connection, loadOpenAIAuth), stop)
     stop.throwIfAborted()
     const isEdit = request.images.length > 0
+    const hinted = request.gif
+      ? request.prompt
+      : request.nativeSize
+        ? `${request.prompt} Generate at ${request.nativeSize} pixels.`
+        : appendSizeToPrompt(request.prompt, request.size)
+    // Budget the actual wire prompt. At the boundary drop only our redundant
+    // size prose, never the user's text. Send the dimensions structurally.
+    const fits = characters(hinted) <= PROMPT_LIMIT
     const body = {
-      prompt: request.gif
-        ? request.prompt
-        : request.nativeSize
-          ? `${request.prompt} Generate at ${request.nativeSize} pixels.`
-          : appendSizeToPrompt(request.prompt, request.size),
+      prompt: fits ? hinted : request.prompt,
       ...CODEX_REQUEST_DEFAULTS,
-      ...(request.nativeSize ? { size: request.nativeSize } : {}),
+      ...(request.nativeSize || !fits ? { size: request.nativeSize ?? request.size } : {}),
       ...(request.nativeQuality ? { quality: request.nativeQuality } : {}),
       ...(request.model ? { model: request.model } : {}),
       ...(request.gif ? { output_format: "gif", ...request.gif } : {}),

@@ -21,6 +21,17 @@ pub fn columns(count: u32) -> u32 {
     (1..=16).find(|i| i * i >= count).unwrap_or(16)
 }
 
+// Prefer the original square layout. A long narrow strip or a padded
+// last row may exceed the static image limits in only one arrangement.
+// Choose the nearest legal column count without rescaling any cell.
+pub fn fitted_columns(count: u32, (w, h): (u32, u32)) -> u32 {
+    let preferred = columns(count);
+    (1..=16)
+        .filter(|&n| cli::check_dimensions((n * w, count.div_ceil(n) * h)).is_ok())
+        .min_by_key(|&n| n.abs_diff(preferred))
+        .unwrap_or(preferred)
+}
+
 pub struct Board {
     image: RgbaImage,
     cell: u32,
@@ -28,9 +39,10 @@ pub struct Board {
 }
 
 impl Board {
-    pub fn new(n: u32, cols: u32, cell: u32) -> Result<Self> {
-        ensure!((1..=16).contains(&cols), "contact columns must be 1..16");
+    pub fn new(n: u32, cols: Option<u32>, cell: u32) -> Result<Self> {
         ensure!((16..=512).contains(&cell), "contact cell must be 16..512");
+        let cols = cols.unwrap_or_else(|| fitted_columns(n, (cell, cell)));
+        ensure!((1..=16).contains(&cols), "contact columns must be 1..16");
         let (w, h) = (cell * cols, cell * n.div_ceil(cols));
         cli::check_dimensions((w, h))?;
         let image = RgbaImage::from_fn(w, h, |x, y| {
@@ -70,11 +82,7 @@ pub fn create() -> Result<output::Report> {
             "expected absolute .png destination"
         );
     }
-    let mut board = Board::new(
-        n,
-        req.cols.unwrap_or_else(|| columns(n)),
-        req.cell.unwrap_or(128),
-    )?;
+    let mut board = Board::new(n, req.cols, req.cell.unwrap_or(128))?;
     let mut remaining = 256 * 1024 * 1024;
     for (i, file) in req.inputs.iter().enumerate() {
         ensure!(
@@ -104,5 +112,19 @@ pub fn create() -> Result<output::Report> {
         report.save(&bytes)
     } else {
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn column_fallback_only_changes_unusable_defaults() {
+        // 9x8 cells at 500x500 exceed the canvas limit. 11x6 fits.
+        assert_eq!(fitted_columns(66, (500, 500)), 11);
+        assert_eq!(fitted_columns(66, (128, 128)), 9);
+        assert_eq!(fitted_columns(240, (8, 8)), 16);
+        assert_eq!(fitted_columns(100, (2048, 2)), 7);
+        assert!(Board::new(66, Some(9), 500).is_err());
     }
 }

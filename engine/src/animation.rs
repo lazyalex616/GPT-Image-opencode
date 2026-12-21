@@ -18,9 +18,22 @@ use export::Payload;
 use motion::Review;
 
 const MAX_FRAMES: usize = 240;
+// A 240-frame atlas can have empty padding in its final row (e.g. 16x16).
+// Source cells are cheap coordinates. The selected frame budget stays separate.
+const MAX_CELLS: u32 = 256;
 const MAX_MS: u32 = 60_000;
 const MAX_EDGE: u32 = 2048;
 const MAX_PIXELS: u64 = 128 * 1024 * 1024;
+
+fn check_grid(cols: u32, rows: u32) -> Result<()> {
+    ensure!(
+        (1..=MAX_FRAMES as u32).contains(&cols)
+            && (1..=MAX_FRAMES as u32).contains(&rows)
+            && cols * rows <= MAX_CELLS,
+        "expected 1..240 rows and columns and at most {MAX_CELLS} source cells"
+    );
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,14 +108,14 @@ fn order(spec: Option<&str>, count: usize) -> Result<Vec<usize>> {
     let Some(spec) = spec else {
         return Ok((0..count).collect());
     };
-    ensure!(spec.len() <= 4096, "frame order too long");
+    ensure!(spec.chars().count() <= 4096, "frame order too long");
     let mut sequence = Vec::new();
-    for part in spec.split(',') {
+    for part in spec.split([',', '，']) {
         let (start, end) = part.split_once('-').unwrap_or((part, part));
         ensure!(
             [start, end]
                 .iter()
-                .all(|s| s.trim().len() <= 3 && s.trim().bytes().all(|b| b.is_ascii_digit())),
+                .all(|s| !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit())),
             "expected a frame number or range"
         );
         let first = start.trim().parse::<usize>()?;
@@ -130,13 +143,16 @@ fn delays(count: usize, fps: Option<u32>, ms: Option<&str>, tick: u32) -> Result
         );
         (vec![1000; count], rate)
     } else {
-        ensure!(ms.is_none_or(|s| s.len() <= 4096), "frame_ms list too long");
+        ensure!(
+            ms.is_none_or(|s| s.chars().count() <= 4096),
+            "frame_ms list too long"
+        );
         let mut intervals = ms
             .unwrap_or("100")
-            .split(',')
+            .split([',', '，'])
             .map(|part| {
                 ensure!(
-                    part.trim().len() <= 5 && part.trim().bytes().all(|b| b.is_ascii_digit()),
+                    !part.trim().is_empty() && part.trim().bytes().all(|b| b.is_ascii_digit()),
                     "expected a frame delay"
                 );
                 let value = part.trim().parse::<u32>()?;

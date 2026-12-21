@@ -2,18 +2,20 @@ import { z } from "zod"
 import { digest, type Progress } from "./batch-store"
 import { briefFields } from "./brief"
 import { filePath, modelHint, nativeFields } from "./options"
-import { IMAGE_SIZES, type ImageSize } from "./size"
+import { deliverySize, type ImageSize, inferSize, sizeHint } from "./size"
+import { validationMessage } from "./validation"
 
-const name = z.string().regex(/^[\p{L}\p{N}._-]{1,64}$/u)
+// Names are opaque database keys, not path components. Keep them byte-for-byte stable.
+const name = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine(
+    (s) => s.trim() === s && !/[\p{Cc}\p{Zl}\p{Zp}\\/]/u.test(s),
+    "Use a nonempty name without leading/trailing whitespace, control characters or path separators",
+  )
 const revision = z.int().positive()
 const output = filePath.regex(/\.(png|webp|jpe?g)$/i)
-const resolution = z
-  .string()
-  .regex(/^[1-9]\d{0,4}x[1-9]\d{0,4}$/)
-  .refine((s) => {
-    const [w, h] = s.split("x").map(Number)
-    return w <= 16383 && h <= 16383 && w * h <= 16777216
-  })
 const format = {
   trim: z.boolean().optional(),
   output_format: z.enum(["png", "jpeg", "webp"]).optional(),
@@ -21,17 +23,17 @@ const format = {
   export_quality: z.int().min(1).max(100).optional(),
   maxBytes: z.int().min(1).max(67108864).optional(),
 }
-const extra = z.strictObject({ out: output, resolution: resolution.optional(), ...format })
+const extra = z.strictObject({ out: output, resolution: deliverySize.optional(), ...format })
 const defaults = z.strictObject({
   ...format,
   ...briefFields,
   model: modelHint,
   ...nativeFields,
-  size: z.enum(Object.keys(IMAGE_SIZES) as [ImageSize, ...ImageSize[]]).optional(),
+  size: sizeHint.optional(),
   background: z.enum(["opaque", "transparent"]).optional(),
   alpha: z.boolean().optional(),
   images: z.array(filePath).max(5).optional(),
-  resolution: resolution.optional(),
+  resolution: deliverySize.optional(),
 })
 const jobSchema = defaults.extend({
   id: name,
@@ -52,7 +54,9 @@ const presets = z
     name.refine((n) => !["__proto__", "constructor", "prototype"].includes(n)),
     defaults,
   )
-  .refine((v) => Object.keys(v).length <= 100)
+  .refine((v) => Object.keys(v).length <= 100, {
+    error: (issue) => `Received ${Object.keys(issue.input as object).length} presets (maximum 100)`,
+  })
   .optional()
 const manifest = z.strictObject({ defaults: defaults.optional(), presets, jobs: z.array(jobSchema).min(1).max(10000) })
 export const schema = z.strictObject({
@@ -110,7 +114,38 @@ export const schema = z.strictObject({
 export type Input = z.infer<typeof schema>
 export type Job = z.infer<typeof jobSchema> & { size: ImageSize }
 export type Export = z.infer<typeof extra>
-type Plan = { jobs: Job[]; progress: Progress; rework?: string }
+type Plan = { jobs: Job[]; progress: Progress; rework?: string; labels: string[] }
+
+export function batchValidation(error: z.ZodError, input: unknown) {
+  const issue = error.issues[0]
+  const index = issue.path[0] === "jobs" ? issue.path[1] : undefined
+  const list = (input as { jobs?: unknown } | null)?.jobs
+  const id = typeof index === "number" && Array.isArray(list) ? list[index]?.id : undefined
+  const label = typeof id === "string" && name.safeParse(id).success ? `Job ${id}. ` : ""
+  return label + validationMessage(error, input)
+}
+
+function parseManifest(source: { file: string; data: Buffer }) {
+  let text: string
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(source.data)
+  } catch {
+    throw new Error(`Manifest ${source.file} contains invalid UTF-8. Save the JSON file as UTF-8.`)
+  }
+  let json: unknown
+  try {
+    json = JSON.parse(text)
+  } catch (error) {
+    // JSON.parse can echo private excerpts in the runtime-dependent message.
+    const at = error instanceof Error ? /\bposition (\d+)\b/.exec(error.message)?.[1] : undefined
+    throw new Error(`Manifest ${source.file} contains invalid JSON${at ? ` at offset ${at}` : ""}.`)
+  }
+  const input = Array.isArray(json) ? { jobs: json } : json
+  const result = manifest.safeParse(input)
+  if (!result.success)
+    throw new Error(`Manifest ${source.file} failed field validation. ${batchValidation(result.error, input)}`)
+  return result.data
+}
 
 export function segment(args: Input, previous: Progress | undefined, source?: { file: string; data: Buffer }): Plan {
   const resume = args.action === "resume"
@@ -127,17 +162,21 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
   if (source) {
     if (args.jobs || args.defaults || args.presets || args.maxCalls == null)
       throw new Error("File plans require maxCalls and no inline jobs or defaults")
-    try {
-      const json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(source.data))
-      input = manifest.parse(Array.isArray(json) ? { jobs: json } : json) as typeof input
-    } catch {
-      throw new Error("Invalid UTF-8 batch manifest. Expected 1–10000 jobs and optional defaults.")
-    }
+    const data = parseManifest(source)
+    input = { jobs: data.jobs, defaults: data.defaults, presets: data.presets }
   }
   if (!input.jobs?.length) throw new Error("Provide 1–100 jobs or a local manifest")
-  if (input.jobs.some((j) => j.preset && !Object.hasOwn(input.presets ?? {}, j.preset)))
-    throw new Error("Undefined batch preset")
-  if (new Set(input.jobs.map((j) => j.id)).size !== input.jobs.length) throw new Error("Provide distinct job IDs")
+  const prefix = source ? `Manifest ${source.file} ` : ""
+  const positions = new Map<string, number>()
+  for (const [i, j] of input.jobs.entries()) {
+    if (j.preset && !Object.hasOwn(input.presets ?? {}, j.preset))
+      throw new Error(`${prefix}jobs[${i}].preset (${j.id}): undefined batch preset`)
+    if (positions.has(j.id))
+      throw new Error(
+        `${prefix}jobs[${i}].id (${j.id}) duplicates jobs[${positions.get(j.id)}].id. Provide distinct job IDs.`,
+      )
+    positions.set(j.id, i)
+  }
   const ids = select && new Set(select)
   const all = ids ? input.jobs.filter((j) => ids.has(j.id)) : input.jobs
   if (!all.length || (select && all.length !== select.length)) throw new Error("Missing or duplicate selected IDs")
@@ -148,7 +187,10 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
   if (resume && !same) throw new Error("Manifest changed. Review it and use run for a new plan.")
   const position = resume ? (previous?.position ?? 0) : (args.offset ?? 0)
   if (!resume && position >= total) throw new Error("Offset exceeds selected jobs")
+  const labels: string[] = []
   const jobs = all.slice(position, position + segmentSize).map((job) => {
+    const label = `${prefix}jobs[${positions.get(job.id)}] (${job.id})`
+    labels.push(label)
     const preset = job.preset ? input.presets?.[job.preset] : undefined
     const inherited = { ...input.defaults, ...preset }
     if (preset?.alpha != null && preset.background == null) delete inherited.background
@@ -156,12 +198,16 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
     const merged = { ...inherited, ...job }
     if (job.alpha != null && job.background == null) delete merged.background
     if (job.background != null && job.alpha == null) delete merged.alpha
-    if (!merged.size) throw new Error("Each job needs a size or shared size default")
+    merged.size ??= inferSize(merged.nativeSize ?? merged.resolution)
+    if (!merged.size)
+      throw new Error(
+        `${label}.size is missing. Provide size, nativeSize or resolution in this job, preset or defaults.`,
+      )
     if (merged.requireNative && merged.resolution && merged.resolution !== (merged.nativeSize ?? merged.size))
-      throw new Error("Native requirement conflicts with local resolution")
+      throw new Error(`${label}.resolution conflicts with requireNative`)
     return { ...merged, size: merged.size }
   })
   const submitted = same ? previous.submitted : 0
   const budget = args.budget ?? (same ? previous.budget : 10000)
-  return { jobs, rework, progress: { file, sha, config, total, position, submitted, budget, state: "running" } }
+  return { jobs, labels, rework, progress: { file, sha, config, total, position, submitted, budget, state: "running" } }
 }

@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { type Input, type Job, schema, segment } from "./batch-manifest"
+import { batchValidation, type Input, type Job, schema, segment } from "./batch-manifest"
 import { deliver, destinations, type Outputs } from "./batch-output"
 import { digest, openStore, type Point, type Revision, type Store } from "./batch-store"
 import { applyBrief } from "./brief"
@@ -45,17 +45,18 @@ function permissionCache(host: HostAccess): HostAccess {
   }
 }
 
-async function read(file: string, directory: string, limit = 32 * 1024 * 1024) {
+async function read(file: string, directory: string, limit = 32 * 1024 * 1024, subject = "Image") {
   await recheckFile(file, directory, "read")
   const handle = await fs.open(file, "r")
   try {
     const stat = await handle.stat()
-    if (!stat.isFile() || !stat.size || stat.size > limit) throw new Error("Image exceeds file limits")
+    if (!stat.isFile() || !stat.size || stat.size > limit)
+      throw new Error(`${subject} has ${stat.size} bytes. Expected 1–${limit} bytes.`)
     const buf = Buffer.alloc(stat.size)
     let offset = 0
     while (offset < stat.size) {
       const { bytesRead } = await handle.read(buf, offset, stat.size - offset, offset)
-      if (!bytesRead) throw new Error("Image file changed")
+      if (!bytesRead) throw new Error(`${subject} changed during read`)
       offset += bytesRead
     }
     return buf
@@ -116,90 +117,111 @@ async function localAction(args: Input, c: Context) {
   return [{ ...point, state: "restored", out: asset.path }]
 }
 
-async function plan(jobs: Job[], c: Context, route: string, limit: number, rework?: string, retryRejected?: boolean) {
+async function plan(
+  jobs: Job[],
+  labels: string[],
+  c: Context,
+  route: string,
+  limit: number,
+  rework?: string,
+  retryRejected?: boolean,
+) {
   const outputs = new Map<number, Outputs>()
   const rows: Row[] = []
   const todo: Planned[] = []
   const files = new Map<string, { sha: string; bytes: number; transparent: boolean }>()
-  for (const job of jobs) {
+  for (const [index, job] of jobs.entries()) {
     c.engine.signal?.throwIfAborted()
-    const { id, prompt, parent, size } = job
-    const links = job.images?.slice() ?? []
-    let parentDigest: string | undefined
-    if (parent) {
-      const source = c.store.lookup(parent)
-      const { file } = await verified(source, c)
-      parentDigest = source?.sha
-      links.unshift(file)
-    }
-    if (links.length > 5) throw new Error("At most five references including parent")
-    const refs = new Map<string, string>()
-    const images: string[] = []
-    let total = 0
-    for (const link of links) {
-      const file = await resolveFile(link, c.directory, "read", c.host)
-      let cached = files.get(file)
-      if (!cached) {
-        const bytes = await read(file, c.directory, 12 * 1024 * 1024)
-        const info = await runEngine(c.engine, ["inspect", "--input", "-", "--preview", "0"], bytes)
-        cached = { sha: digest(bytes), bytes: bytes.length, transparent: info.transparent }
-        files.set(file, cached)
+    try {
+      const { id, prompt, parent, size } = job
+      const brief = applyBrief(prompt, job)
+      const links = job.images?.slice() ?? []
+      let parentDigest: string | undefined
+      if (parent) {
+        const source = c.store.lookup(parent)
+        const { file } = await verified(source, c)
+        parentDigest = source?.sha
+        links.unshift(file)
       }
-      if (!images.length && parentDigest && parentDigest !== cached.sha) throw new Error("Parent image changed")
-      total += cached.bytes
-      if (total > 24 * 1024 * 1024) throw new Error("Reference inputs exceed 24 MiB")
-      refs.set(file, cached.sha)
-      images.push(file)
-    }
-    if (job.alpha != null && job.background != null && job.alpha !== (job.background === "transparent"))
-      throw new Error("alpha conflicts with background")
-    if (job.cutout && (!images.length || job.alpha === false || job.background === "opaque"))
-      throw new Error("Cutout needs a reference image and transparent output")
-    const background = job.cutout
-      ? "transparent"
-      : (job.background ?? ((job.alpha ?? files.get(images[0])?.transparent) ? "transparent" : "opaque"))
-    if (job.referenceRoles && job.referenceRoles.length !== images.length)
-      throw new Error("Provide one reference role per image including the parent")
-    const target = await destinations(job, background, c.directory, c.host)
-    if (target.list.length) {
-      if (!c.convert) throw new Error("Local conversion disabled")
-      outputs.set(rows.length, target)
-    }
-    const out = target.source
-    const brief = applyBrief(prompt, job)
-    if (brief.length > 32000) throw new Error("Prompt and shared brief exceed the length limit")
-    const fingerprint = digest(
-      JSON.stringify([
-        route,
-        job.model ?? "gpt-image-2",
-        brief,
-        size,
-        background,
-        parent?.id,
-        parent?.revision,
-        images.map((f) => refs.get(f)),
-        ...(job.nativeSize || job.nativeQuality || job.requireNative
-          ? [{ nativeSize: job.nativeSize, nativeQuality: job.nativeQuality, requireNative: job.requireNative }]
-          : []),
-        ...(rework ? [{ rework }] : []),
-      ]),
-    )
-    const old = c.store.find(id, fingerprint)
-    if (old && !(old.state === "rejected" && retryRejected)) {
-      const entry = receipt(old, c.directory, c.store)
-      if (old.state === "done") {
+      if (links.length > 5) throw new Error(`images has ${links.length} references including parent (maximum 5)`)
+      const refs = new Map<string, string>()
+      const images: string[] = []
+      let total = 0
+      for (const [refIndex, link] of links.entries()) {
         try {
-          await verified(old, c)
-          entry.state = "reused"
-        } catch {
-          entry.state = "unverified"
+          const file = await resolveFile(link, c.directory, "read", c.host)
+          let cached = files.get(file)
+          if (!cached) {
+            const bytes = await read(file, c.directory, 12 * 1024 * 1024)
+            const info = await runEngine(c.engine, ["inspect", "--input", "-", "--preview", "0"], bytes)
+            cached = { sha: digest(bytes), bytes: bytes.length, transparent: info.transparent }
+            files.set(file, cached)
+          }
+          if (!images.length && parentDigest && parentDigest !== cached.sha) throw new Error("Parent image changed")
+          total += cached.bytes
+          if (total > 24 * 1024 * 1024) throw new Error(`References total ${total} bytes (maximum 25165824)`)
+          refs.set(file, cached.sha)
+          images.push(file)
+        } catch (error) {
+          c.engine.signal?.throwIfAborted()
+          throw new Error(
+            `${parent && refIndex === 0 ? "parent" : `images[${refIndex - Number(!!parent)}]`}. ${error instanceof Error ? error.message : "Unable to read reference"}`,
+          )
         }
       }
-      rows.push(entry)
-    } else {
-      if (todo.length < limit)
-        todo.push({ job: { ...job, out, images, background }, index: rows.length, fingerprint, refs })
-      rows.push({ id, state: "held" })
+      if (job.alpha != null && job.background != null && job.alpha !== (job.background === "transparent"))
+        throw new Error("alpha conflicts with background")
+      if (job.cutout && (!images.length || job.alpha === false || job.background === "opaque"))
+        throw new Error("Cutout needs a reference image and transparent output")
+      const background = job.cutout
+        ? "transparent"
+        : (job.background ?? ((job.alpha ?? files.get(images[0])?.transparent) ? "transparent" : "opaque"))
+      if (job.referenceRoles && job.referenceRoles.length !== images.length)
+        throw new Error(
+          `referenceRoles has ${job.referenceRoles.length} entries. Expected ${images.length} including the parent.`,
+        )
+      const target = await destinations(job, background, c.directory, c.host)
+      if (target.list.length) {
+        if (!c.convert) throw new Error("Local conversion disabled")
+        outputs.set(rows.length, target)
+      }
+      const out = target.source
+      const fingerprint = digest(
+        JSON.stringify([
+          route,
+          job.model ?? "gpt-image-2",
+          brief,
+          size,
+          background,
+          parent?.id,
+          parent?.revision,
+          images.map((f) => refs.get(f)),
+          ...(job.nativeSize || job.nativeQuality || job.requireNative
+            ? [{ nativeSize: job.nativeSize, nativeQuality: job.nativeQuality, requireNative: job.requireNative }]
+            : []),
+          ...(rework ? [{ rework }] : []),
+        ]),
+      )
+      const old = c.store.find(id, fingerprint)
+      if (old && !(old.state === "rejected" && retryRejected)) {
+        const entry = receipt(old, c.directory, c.store)
+        if (old.state === "done") {
+          try {
+            await verified(old, c)
+            entry.state = "reused"
+          } catch {
+            entry.state = "unverified"
+          }
+        }
+        rows.push(entry)
+      } else {
+        if (todo.length < limit)
+          todo.push({ job: { ...job, out, images, background }, index: rows.length, fingerprint, refs })
+        rows.push({ id, state: "held" })
+      }
+    } catch (error) {
+      c.engine.signal?.throwIfAborted()
+      throw new Error(`${labels[index]}. ${error instanceof Error ? error.message : "Batch preflight failed"}`)
     }
   }
   return { todo, rows, outputs }
@@ -219,7 +241,7 @@ async function generate(
   let source: { file: string; data: Buffer } | undefined
   if (manifest) {
     const file = await resolveFile(manifest, directory, "read", host)
-    source = { file, data: await read(file, directory, 16 * 1024 * 1024) }
+    source = { file, data: await read(file, directory, 16 * 1024 * 1024, `Manifest ${file}`) }
   }
   const selected = segment(args, previous, source)
   const { jobs, progress } = selected
@@ -228,25 +250,32 @@ async function generate(
   const controller = new AbortController()
   const signal = c.engine.signal ? AbortSignal.any([c.engine.signal, controller.signal]) : controller.signal
   const active = { ...c, engine: { ...c.engine, signal } }
-  if (!dry)
-    store.begin(
-      progress,
-      jobs.map((job) => job.id),
-    )
-  const monitor = dry
-    ? undefined
-    : setInterval(() => {
-        try {
-          if (store.progress()?.state === "cancelled") controller.abort()
-        } catch {
-          controller.abort()
-        }
-      }, 250)
-  let calls = 0
+  // Never overwrite an earlier resume cursor or cumulative budget with an invalid plan.
+  const { todo, rows, outputs } = await plan(
+    jobs,
+    selected.labels,
+    active,
+    route,
+    limit,
+    selected.rework,
+    args.retryRejected,
+  )
   const scheduling = { peak: 0, slowdowns: 0 }
+  if (dry || !jobs.length) return { rows, calls: 0, scheduling }
+  signal.throwIfAborted()
+  store.begin(
+    progress,
+    jobs.map((job) => job.id),
+  )
+  const monitor = setInterval(() => {
+    try {
+      if (store.progress()?.state === "cancelled") controller.abort()
+    } catch {
+      controller.abort()
+    }
+  }, 250)
+  let calls = 0
   try {
-    const { todo, rows, outputs } = await plan(jobs, active, route, limit, selected.rework, args.retryRejected)
-    if (dry) return { rows, calls, scheduling }
     let cursor = 0
     let stopped = false
     let window = Math.min(concurrency, 3)
@@ -443,20 +472,22 @@ async function generate(
         row.reason = "source retained; retry locally"
       }
     }
-    if (signal.aborted) for (const row of rows) if (row.state === "held") row.state = "cancelled"
+    if (signal.aborted || store.progress()?.state === "cancelled")
+      for (const row of rows) if (row.state === "held") row.state = "cancelled"
     const firstIncomplete = rows.findIndex((r) => ["held", "cancelled", "notSent", "exportPending"].includes(r.state))
     const position = progress.position + (firstIncomplete < 0 ? rows.length : firstIncomplete)
-    const warning = rows.some((r) => ["unknown", "rejected", "unverified"].includes(r.state))
+    const warning =
+      rows.some((r) => ["unknown", "rejected", "unverified"].includes(r.state)) || !!store.totals().unknown
     store.finish(
       position,
       signal.aborted ? "cancelled" : position < progress.total ? "pending" : warning ? "review" : "finished",
     )
     return { rows, calls, scheduling }
   } catch (error) {
-    if (!dry) store.finish(progress.position, signal.aborted ? "cancelled" : "interrupted")
+    store.finish(progress.position, signal.aborted ? "cancelled" : "interrupted")
     throw error
   } finally {
-    if (monitor) clearInterval(monitor)
+    clearInterval(monitor)
   }
 }
 function paging(args: Input) {
@@ -524,7 +555,7 @@ export function createBatchTool(
     ): Promise<{ message: string; metadata: Record<string, unknown>; previews?: Attachment[] }> {
       signal?.throwIfAborted()
       const parsed = schema.safeParse(input)
-      if (!parsed.success) throw new Error("Invalid batch arguments. Check action, IDs, image sizes and paths.")
+      if (!parsed.success) throw new Error(`Invalid batch arguments. ${batchValidation(parsed.error, input)}`)
       const args = parsed.data
       const settings = parseOptions(options)
       const ceiling = settings.concurrency
@@ -567,9 +598,11 @@ export function createBatchTool(
         const { page, size, start } = paging(args)
         const counts: Record<string, number> = {}
         for (const row of rows) counts[row.state] = (counts[row.state] ?? 0) + 1
-        const warning = rows.some((r) => r.state === "unknown" || r.state === "unverified")
-          ? " Check files before proceeding. Never automatically repeat unresolved requests."
-          : ""
+        const totals = store.totals()
+        const warning =
+          totals.unknown || rows.some((r) => r.state === "unverified")
+            ? " Check files before proceeding. Never automatically repeat unresolved requests."
+            : ""
         const visible = action === "run" || action === "resume" ? rows.slice(start, start + size) : rows
         const line = (row: Row) =>
           [
@@ -604,7 +637,6 @@ export function createBatchTool(
             }
           : undefined
         const retryAfterMs = store.retryAfterMs()
-        const totals = store.totals()
         const message = [
           `Batch ${args.batch} | ${action} | ${calls} new submission(s) | page ${page}.\n${JSON.stringify(counts)}${warning}`,
           progress

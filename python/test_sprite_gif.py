@@ -238,6 +238,7 @@ class AnimationTest(unittest.TestCase):
             {"maxBytes": 0},
             {"format": "mp4"},
             {"stabilize": "true"},
+            {"centerAlpha": "true"},
             {"out": str(self.dir / "movie.webm")},
             {"out": str(self.dir / "movie.mp4"), "ffmpegPath": "ffmpeg"},
         ]:
@@ -339,6 +340,144 @@ class AnimationTest(unittest.TestCase):
         receipt = animate(dict(self.req, cols=2, rows=1, inset=2, width=28))
         self.assertEqual((receipt["width"], receipt["height"]), (28, 28))
 
+    def test_static_sequence_compares_oriented_sources_before_scaling_and_inset(self):
+        first = self.dir / "first.png"
+        second = self.dir / "rotated.png"
+        Image.new("RGBA", (128, 96), "red").save(first)
+        orientation = Image.Exif()
+        orientation[274] = 6
+        Image.new("RGBA", (96, 128), "blue").save(second, exif=orientation)
+        req = {"inputs": [str(first), str(second)], "out": str(self.dir / "scaled.webp")}
+        for opts, expected in [
+            ({"width": 64}, (64, 48)),
+            ({"inset": 2}, (124, 92)),
+            ({"width": 180, "inset": 4}, (180, 132)),
+        ]:
+            with self.subTest(opts=opts):
+                result = animate(dict(req, **opts))
+                frames, _ = read_frames(result["path"])
+                self.assertEqual([im.size for im, _ in frames], [expected] * 2)
+                self.assertEqual([im.getpixel((1, 1))[:3] for im, _ in frames], [(255, 0, 0), (0, 0, 255)])
+        # A mismatched file cannot pass just because its size matches the target.
+        Image.new("RGBA", (64, 48), "blue").save(second)
+        with self.assertRaisesRegex(Invalid, "matching dimensions"):
+            animate(dict(req, width=64))
+
+    @unittest.skipUnless(find_spec("cv2") and find_spec("numpy"), "optional optical flow dependencies")
+    def test_resize_static_sequence_before_interpolation(self):
+        first = self.dir / "a.png"
+        second = self.dir / "b.png"
+        for file, left in ((first, 16), (second, 56)):
+            src = Image.new("RGBA", (128, 96))
+            ImageDraw.Draw(src).rectangle((left, 20, left + 21, 45), fill="red")
+            src.save(file)
+        req = {
+            "inputs": [str(first), str(second)],
+            "width": 64,
+            "fps": 60,
+            "interpolate": 6,
+            "out": str(self.dir / "flow.webp"),
+        }
+        receipt = animate(req)
+        self.assertEqual((receipt["frames"], receipt["interpolatedFrames"]), (12, 10))
+        frames, _ = read_frames(receipt["path"])
+        self.assertTrue(all(im.size == (64, 48) for im, _ in frames))
+        self.assertEqual(sum(dt for _, dt in frames), 200)
+        self.assertGreater(frames[0][0].getpixel((11, 15))[3], 230)
+        self.assertGreater(frames[6][0].getpixel((31, 15))[3], 230)
+
+    def test_export_full_sheet_and_read_back_padded_grid(self):
+        strip = Image.new("RGB", (480, 2))
+        for i in range(240):
+            strip.paste((i, 100, 20), (2 * i, 0, 2 * i + 2, 2))
+        strip.save(self.sheet)
+        request = {
+            "sheet": str(self.sheet),
+            "cols": 240,
+            "rows": 1,
+            "out": str(self.dir / "sprites.png"),
+            "format": "sheet",
+        }
+        for opts, cols, rows in [({}, 16, 15), ({"sheetCols": 13}, 13, 19)]:
+            with self.subTest(cols=cols):
+                grid = animate(dict(request, **opts))
+                self.assertEqual((grid["sheetCols"], grid["sheetRows"]), (cols, rows))
+                req = {"sheet": grid["path"], "cols": cols, "rows": rows, "out": str(self.dir / "read.apng")}
+                if rows * cols > 240:
+                    with self.assertRaisesRegex(Invalid, "select 2..240 frames"):
+                        animate(req)
+                    req["frames"] = "001 - 239, 240"
+                frames, _ = read_frames(animate(req)["path"])
+                self.assertEqual([im.getpixel((0, 0))[0] for im, _ in frames], list(range(240)))
+
+    def test_default_sheet_columns_adapt_to_edge_limits_but_explicit_columns_are_strict(self):
+        for dimensions, expected in [((2048, 2), (7, 15)), ((2, 2048), (15, 7))]:
+            with self.subTest(size=dimensions):
+                Image.new("RGB", dimensions, "red").save(self.sheet)
+                req = {
+                    "inputs": [str(self.sheet)] * 100,
+                    "out": str(self.dir / "wide.png"),
+                    "format": "sheet",
+                }
+                with self.assertRaisesRegex(Invalid, "sheet dimensions exceed limits"):
+                    animate(dict(req, sheetCols=10))
+                report = animate(req)
+                self.assertEqual((report["sheetCols"], report["sheetRows"]), expected)
+                self.assertLessEqual(max(report["sheetWidth"], report["sheetHeight"]), 16383)
+
+    def test_padded_sheet_cell_and_delay_selectors(self):
+        im = Image.new("RGB", (32, 32), "red")
+        im.putpixel((31, 31), (0, 255, 0))
+        im.save(self.sheet)
+        req = {
+            "sheet": str(self.sheet),
+            "cols": 16,
+            "rows": 16,
+            "frames": "0001 - 0002， 0256",
+            "frame_ms": "000100， 000050, 000030",
+            "out": str(self.dir / "padding.apng"),
+        }
+        frames, _ = read_frames(animate(req)["path"])
+        self.assertEqual([delay for _, delay in frames], [100, 50, 30])
+        self.assertEqual(frames[-1][0].getpixel((1, 1))[:3], (0, 255, 0))
+
+    def test_center_alpha_includes_faint_edges_and_keeps_blank_frames(self):
+        inputs = []
+        for i, pos in enumerate([(0, 1), (18, 10), None]):
+            image = Image.new("RGBA", (24, 16))
+            if pos:
+                x, y = pos
+                image.paste((15, 75, 180, 245), (x, y, x + 5, y + 4))
+                image.putpixel((x + 5, y + 4), (180, 50, 90, 1))
+            file = self.dir / f"pose-{i}.png"
+            image.save(file)
+            inputs.append(str(file))
+        req = {
+            "inputs": inputs,
+            "out": str(self.dir / "align.apng"),
+            "centerAlpha": True,
+            "stabilize": True,
+        }
+        receipt = animate(req)
+        frames, _ = read_frames(receipt["path"])
+        self.assertEqual(receipt["stabilizedFrames"], 0)
+        self.assertEqual(frames[0][0].tobytes(), frames[1][0].tobytes())
+        self.assertEqual(frames[0][0].getbbox(), (9, 5, 15, 10))
+        self.assertEqual(frames[0][0].getpixel((14, 9)), (180, 50, 90, 1))
+        self.assertIsNone(frames[-1][0].getbbox())
+
+    def test_center_alpha_after_keying_and_for_native_gif_sources(self):
+        key_frame = Image.new("RGB", (64, 32), "#00b140")
+        key_frame.paste("yellow", (0, 1, 8, 9))
+        key_frame.paste("yellow", (43, 5, 51, 13))
+        key_frame.save(self.sheet)
+        keyed = animate(dict(self.req, cols=2, rows=1, centerAlpha=True, width=16))
+        frames, _ = read_frames(keyed["path"])
+        self.assertEqual([frame.getbbox() for frame, _ in frames], [(6, 6, 10, 10)] * 2)
+        native = animate(dict(self.native_sample(), centerAlpha=True))
+        frames, _ = read_frames(native["path"])
+        self.assertEqual([frame.getbbox() for frame, _ in frames], [(27, 13, 37, 26)] * 4)
+
     def test_input_files_alpha_threshold_and_manhattan_distance(self):
         names = []
         for n in range(2):
@@ -407,7 +546,8 @@ class AnimationTest(unittest.TestCase):
             {"sheet": None},
             {"inputs": [str(self.sheet)] * 2},
             {"cols": True},
-            {"rows": 13},
+            {"rows": 241},
+            {"cols": 17, "rows": 16, "frames": "1,2"},
             {"inset": 6},
             {"frames": "1"},
             {"frames": "1,3-2"},
