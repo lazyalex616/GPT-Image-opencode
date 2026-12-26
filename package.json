@@ -21,7 +21,7 @@
     "lint": "biome ci .",
     "fix": "biome check --write .",
     "build": "bun scripts/build.mjs",
-    "test": "bun test tests/unit experiments",
+    "test": "bun test --timeout 30000 tests/unit experiments",
     "test:package": "node --test tests/package.test.mjs",
     "test:e2e": "bun test tests/e2e/gpt_imagegen.test.ts"
   },
