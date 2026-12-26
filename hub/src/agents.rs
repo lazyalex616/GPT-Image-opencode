@@ -227,19 +227,16 @@ fn detected(client: &Client) -> bool {
     } else {
         &[""]
     };
-    if env::split_paths(&path)
+    let on_path = env::split_paths(&path)
         .filter(|dir| dir.is_absolute() && !dir.to_string_lossy().starts_with("\\\\"))
         .any(|dir| {
             client.commands.iter().any(|cmd| {
                 exts.iter()
                     .any(|ext| dir.join(format!("{cmd}{ext}")).is_file())
             })
-        })
-    {
-        return true;
-    }
+        });
     #[cfg(windows)]
-    {
+    if !on_path {
         let paths: &[&str] = match client.id {
             "cursor" => &["Cursor/Cursor.exe"],
             "opencode" => &["OpenCode/OpenCode.exe", "OpenCode/OpenCode Desktop.exe"],
@@ -262,7 +259,7 @@ fn detected(client: &Client) -> bool {
             }
         }
     }
-    false
+    on_path
 }
 fn fingerprint(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
