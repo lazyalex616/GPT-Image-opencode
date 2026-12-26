@@ -54,6 +54,41 @@ test("standalone release has no host dependency or credential requirement", asyn
   assert.deepEqual(Object.keys(v1.tool).sort(), [...tools.keys()].sort())
 })
 
+test("V1/V2 subscription tools only advertise supported inputs and reject unsupported strict requests before auth", async () => {
+  const direct = new Map()
+  const config = { batchStateDir: path.join(base, "subscription") }
+  let authCalls = 0
+  await plugin.setup({
+    options: config,
+    session: { get: async () => session },
+    integration: {
+      connection: {
+        active: async () => {
+          authCalls++
+          throw Error("no login")
+        },
+      },
+    },
+    tool: { transform: (fn) => fn({ add: (tool) => direct.set(tool.name, tool) }) },
+  })
+  const v1 = await plugin.server({}, config)
+  for (const name of ["gpt_imagegen", "gpt_imagegen_gif", "gpt_image_review", "gpt_image_batch"]) {
+    const schema = direct.get(name).input
+    assert.doesNotMatch(JSON.stringify(schema), /"(?:model|nativeQuality|nativeSize|size|complexity|svg)"/)
+    assert.deepEqual(Object.keys(v1.tool[name].args).sort(), Object.keys(schema.properties).sort())
+    if (name !== "gpt_imagegen_gif") assert.match(JSON.stringify(schema), /aspectRatio/)
+  }
+  assert.ok(tools.get("gpt_imagegen").input.properties.nativeSize)
+  const strict = { prompt: "fixture", nativeSize: "512x512", requireNative: true, out: "test.gif" }
+  await assert.rejects(direct.get("gpt_imagegen_gif").execute(strict, execution), /No request sent/)
+  for (const probe of [{ format: "svg" }, { nativeQuality: "max" }, { model: "gpt-image-2.6-flare" }]) {
+    await assert.rejects(
+      direct.get("gpt_image_review").execute({ mode: "probe", maxCalls: 1, probe, out: "probe.png" }, execution),
+      /No request sent/,
+    )
+  }
+  assert.equal(authCalls, 0)
+})
 test("twenty simultaneous same-name tool calls leave twenty intact outputs", async () => {
   let calls = 0
   globalThis.fetch = async (url, opt) => {

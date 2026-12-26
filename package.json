@@ -1,7 +1,7 @@
 {
   "name": "gpt-image-opencode",
   "version": "0.6.0",
-  "description": "GPT-Image-opencode: ChatGPT images, visual review and local processing with Rust",
+  "description": "GPT-Image Hub for OpenCode with ChatGPT image generation, review and Rust processing",
   "type": "module",
   "main": "./dist/index.js",
   "exports": {

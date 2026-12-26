@@ -3,6 +3,7 @@ import { type CodexImageRequest, ImageRequestError, requestCodexImage } from "..
 
 const auth = async () => ({ type: "oauth" as const, access: "mock-access" })
 const request: CodexImageRequest = { prompt: "a landscape", size: "1672x941", background: "opaque", images: [] }
+const proxy = { baseURL: "https://fixture.invalid/v1", omitDefaults: true }
 const png = "data:image/png;base64,AAAA"
 const originalFetch = globalThis.fetch
 afterEach(() => {
@@ -24,16 +25,46 @@ async function failure(promise: Promise<unknown>) {
 }
 
 describe("subscription Images protocol", () => {
-  test("omission can be explicitly selected independently of the endpoint", async () => {
+  test("subscription always omits backend defaults, proxy can opt out", async () => {
     const call = intercept()
     await requestCodexImage({ omitDefaults: false }, auth, request)
     await requestCodexImage({ omitDefaults: true, baseURL: "https://fixture.invalid/v1" }, auth, request)
     const [first, second] = call.mock.calls.map(([, init]) => JSON.parse(init.body as string))
-    expect(first).toEqual({ ...second, model: "gpt-image-2", quality: "auto", size: "auto" })
+    expect(first.prompt).toBe("a landscape Use a 16:9 aspect ratio.")
+    expect(Object.keys(first).sort()).toEqual(["background", "prompt"])
+    expect(second.prompt).toContain("1672 pixels")
     expect(Object.keys(second).sort()).toEqual(["background", "prompt"])
   })
+  test("never sends unsupported controls or a structured fallback size on subscription", async () => {
+    const call = intercept()
+    const load = mock(auth)
+    for (const old of [
+      { model: "gpt-image-2.6-sunburst" },
+      { nativeSize: "3840x2160" },
+      { nativeQuality: "max" },
+      { complexity: "low" as const },
+      { outputFormat: "svg" as const },
+    ]) {
+      expect(await failure(requestCodexImage({}, load, { ...request, ...old }))).toMatchObject({
+        kind: "invalid_request",
+        outcome: "not_sent",
+      })
+    }
+    expect(load).not.toHaveBeenCalled()
+    const prompt = "a".repeat(32000)
+    await requestCodexImage({}, auth, { ...request, prompt })
+    expect(JSON.parse(String(call.mock.calls[0][1].body))).toEqual({ prompt, background: "opaque" })
+    const gif = { frame_count: 5, frame_duration_ms: 120 }
+    await requestCodexImage({}, auth, { ...request, gif })
+    expect(JSON.parse(String(call.mock.calls[1][1].body))).toEqual({
+      prompt: request.prompt,
+      background: "opaque",
+      output_format: "gif",
+      ...gif,
+    })
+  })
   test.each(["xhigh", "max"])(
-    "passes explicit %s hints and separates conflicting response evidence",
+    "proxy passes explicit %s hints and separates conflicting response evidence",
     async (quality) => {
       const generationId = "47cd50a5-6336-42bd-a8ea-a1273fd98bdb"
       const call = intercept(() =>
@@ -63,7 +94,7 @@ describe("subscription Images protocol", () => {
         ),
       )
       const model = "gpt-image-2.6-sunburst"
-      const result = await requestCodexImage({}, auth, {
+      const result = await requestCodexImage(proxy, auth, {
         ...request,
         model,
         nativeQuality: quality,
@@ -136,11 +167,11 @@ describe("subscription Images protocol", () => {
       [key]: { image_url: png },
     })
   })
-  test("validates native GIF dimensions independently of still image sizes", async () => {
+  test("proxy validates native GIF dimensions independently of still image sizes", async () => {
     const call = intercept()
     const gif = { frame_count: 9, frame_duration_ms: 200 }
     for (const nativeSize of ["16x16", "307x511", "2048x2048"]) {
-      await requestCodexImage({}, auth, { ...request, nativeSize, gif })
+      await requestCodexImage(proxy, auth, { ...request, nativeSize, gif })
       const last = call.mock.calls.at(-1)
       expect(JSON.parse(last?.[1].body as string)).toEqual({
         size: nativeSize,
@@ -151,20 +182,20 @@ describe("subscription Images protocol", () => {
       })
     }
     for (const nativeSize of ["15x16", "16x2049", "3840x2160", "21x", "32x33x44", "32xNaN"]) {
-      expect(await failure(requestCodexImage({}, auth, { ...request, nativeSize, gif }))).toMatchObject({
+      expect(await failure(requestCodexImage(proxy, auth, { ...request, nativeSize, gif }))).toMatchObject({
         kind: "invalid_request",
         outcome: "not_sent",
       })
     }
-    expect(await failure(requestCodexImage({}, auth, { ...request, nativeSize: "16x16" }))).toMatchObject({
+    expect(await failure(requestCodexImage(proxy, auth, { ...request, nativeSize: "16x16" }))).toMatchObject({
       kind: "invalid_request",
       outcome: "not_sent",
     })
     expect(call).toHaveBeenCalledTimes(3)
   })
-  test("forwards an explicit SVG request without conflating it with the reported format", async () => {
+  test("proxy forwards an explicit SVG request without conflating it with the reported format", async () => {
     const call = intercept(() => Response.json({ data: [{ b64_json: "AAAA" }], output_format: "png" }))
-    const result = await requestCodexImage({}, auth, { ...request, outputFormat: "svg" })
+    const result = await requestCodexImage(proxy, auth, { ...request, outputFormat: "svg" })
     expect(JSON.parse(call.mock.calls[0][1].body as string).output_format).toBe("svg")
     expect(result.reportedFormat).toBe("png")
     expect(call).toHaveBeenCalledTimes(1)

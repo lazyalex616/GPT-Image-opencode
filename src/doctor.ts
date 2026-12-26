@@ -9,7 +9,7 @@ import { invoke } from "./engine"
 import { journal, stateDir } from "./journal"
 import { modelHint, nativeFields, type parseOptions } from "./options"
 import { decodeStatus, type ImageQueue, resourceStatus } from "./queue"
-import { IMAGE_SIZES } from "./size"
+import { aspectRatio, IMAGE_SIZES } from "./size"
 import type { Attachment, LoadOpenAIAuth } from "./types"
 
 type Config = ReturnType<typeof parseOptions>
@@ -38,17 +38,20 @@ const states = [
 const kinds = ["still", "edit", "gif"]
 const receiptId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
-const parameters = {
+const parameters = (proxy: boolean) => ({
   promptCharacters: PROMPT_LIMIT,
   images: { max: 5, maxMiB: 12, totalMiB: 24, formats: ["png", "jpeg", "webp"] },
-  model: models,
-  size: IMAGE_SIZES,
-  nativeSize: { multipleOf: 16, maxEdge: 3840, minPixels: 655360, maxPixels: 8294400, maxAspectRatio: 3 },
-  nativeQuality: qualities,
-  complexity,
+  aspectRatio: aspectRatio.description,
+  ...(proxy && {
+    model: models,
+    size: IMAGE_SIZES,
+    nativeSize: { multipleOf: 16, maxEdge: 3840, minPixels: 655360, maxPixels: 8294400, maxAspectRatio: 3 },
+    nativeQuality: qualities,
+    complexity,
+  }),
   nativeFormats: ["png", "gif"],
   experimental: {
-    probe: { format: "svg", note: "Manual probe only. A PNG response does not verify SVG." },
+    ...(proxy && { probe: { format: "svg", note: "Manual probe only. A PNG response does not verify SVG." } }),
     edits: {
       oneOf: ["mask", "markup"],
       guideMode: ["reference", "native"],
@@ -68,10 +71,10 @@ const parameters = {
     editGif: "2–3 sampled PNG references",
     frame_count: [2, 16],
     frame_duration_ms: [20, 2000],
-    nativeSizeEdge: [16, 2048],
+    ...(proxy && { nativeSizeEdge: [16, 2048] }),
   },
   localDelivery: { formats: ["png", "jpeg", "webp"], maxEdge: 16383, maxPixels: 16777216, export_quality: [1, 100] },
-}
+})
 
 function allowed(value: unknown, choices: readonly string[]) {
   return typeof value === "string" && choices.includes(value) ? value : undefined
@@ -165,7 +168,7 @@ function receipt(row: Entry) {
     issued: positive(row.issued),
     updated: positive(row.updated),
     guide: allowed(d.guide, ["mask", "markup"]),
-    shape: size(d.shape),
+    shape: size(d.shape) ?? aspectRatio.safeParse(d.shape).data,
     requested,
     reported,
     actual,
@@ -342,7 +345,7 @@ export async function doctor(
     ]
     const consistent = recent.filter((row) => !row.reported.conflict)
     Object.assign(metadata, {
-      parameters,
+      parameters: parameters(!!cfg.baseURL),
       observed: {
         saved: recent.length,
         sizes: unique(recent.map((row) => row.actual.size)),
@@ -350,7 +353,7 @@ export async function doctor(
         modelLabels: unique(consistent.map((row) => row.reported.model)),
         qualityLabels: unique(consistent.map((row) => row.reported.quality)),
       },
-      omitDefaults: cfg.omitDefaults ?? !cfg.baseURL,
+      omitDefaults: !cfg.baseURL || !!cfg.omitDefaults,
       recent,
       note: "These are plugin request ranges. Recent saved sources are from this project and route, across accounts. Verification compares decoded files or server labels for model and quality. A matching label cannot establish the underlying model. No live probe.",
     })

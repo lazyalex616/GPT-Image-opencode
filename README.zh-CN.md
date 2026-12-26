@@ -1,10 +1,12 @@
-# GPT-Image-opencode
+# GPT-Image Hub
 
 [English](README.md) · **简体中文**
 
 用 OpenCode 已有的 ChatGPT 登录画图、基于参考图编辑、批量生成和制作动图。Rust 负责图片校验和本地导出。可选的 Python 扩展可以为已有动画补帧。
 
 [下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
+
+**开发分支。** npm 包名沿用 `gpt-image-opencode`。当前发布版请看 [0.6.0 使用说明](https://github.com/lazyalex616/GPT-Image-opencode/blob/v0.6.0/README.zh-CN.md)。本分支精简了订阅参数。
 
 ## 安装
 
@@ -44,7 +46,7 @@
 
 ```json
 {
-  "defaults": { "size": "1254x1254", "style": "纸雕", "palette": ["湖蓝", "米白"] },
+  "defaults": { "aspectRatio": "1:1", "style": "纸雕", "palette": ["湖蓝", "米白"] },
   "presets": { "小舟": { "images": ["boat.png"], "referenceRoles": ["保留船身和字样"] } },
   "jobs": [
     { "id": "rain", "preset": "小舟", "prompt": "换成雨天", "out": "rain.png" },
@@ -55,16 +57,16 @@
 
 清单保存为 `weather.json` 后，用 `{"batch":"weather","manifest":"weather.json","maxCalls":0}` 预检，改为 1 试画一张。用 `{"batch":"weather","action":"resume","maxCalls":1}` 继续。清单含原始文字和图片路径，请放在私有目录。
 
-### 0.6.0 怎么用
+### 检查和试画
 
 - **先查能力。** 让 OpenCode 调用 `gpt_image_review`，传 `{"mode":"health"}` 检查版本、组件校验值、磁盘和排队情况。加 `checkLogin: true` 可检查宿主有无适用的登录凭据。`{"mode":"capabilities"}` 列出插件参数范围、当前项目在该通道拿到的原图和服务器标签。这两项不发起生图，工具列表以宿主能提供的为限。
-- **只花一张额度试 4K。** 使用下面的参数。`probe` 必须显式允许 `maxCalls: 1`。要求原生时以解码原图为准，未能核实的模型会标明。订阅通道省略用户没指定的模型、画质和尺寸字段。模型、`xhigh`、`max` 和 `complexity` 都可能被忽略。代理保留旧默认值，也可通过 `omitDefaults` 调整。
+- **先试构图。** 下方的 `probe` 请求消耗一次生图额度，必须设置 `maxCalls: 1`。结果以原图实际尺寸和透明像素为准。
 - **先看样图再批量。** 严格原生请求会按能力组合先试一张，失败的组暂停，恢复时仍然生效。`autoReview: true` 让当前 Agent 复核样图，`action: "review"` 查询待办。按任务 ID 和版本给出接受或修改决定。`maxCorrections` 限制单项修正次数，`maxTotalRequests` 限制累计生成次数，原图保留。详见[批量示例](docs/batch-roadmap.md)。
 
 ```json
 {
   "mode": "probe",
-  "probe": { "model": "gpt-image-2.6-sunburst", "nativeSize": "3840x2160", "nativeQuality": "max" },
+  "probe": { "format": "png", "aspectRatio": "16:9" },
   "maxCalls": 1,
   "out": "landscape.png"
 }
@@ -79,7 +81,7 @@
 
 单图、原生 GIF 和批量任务中的每一张图，主提示词和各种说明合计可使用 **32000 个 Unicode 码点**，含字段标签和分隔符。527 字的风格描述可以原样使用。风格和人物各建议 8000 字，单条配色建议 1000 字，单条排除要求建议 2000 字，每张参考图的用途建议 4000 字。某一项超过建议值时可以使用其他项剩余的空间。配色和排除要求各最多 64 条。
 
-总量超限会在提交前报告字段占用及需要减少的字符数。仅当自动追加的尺寸说明放不下时，插件会保留完整创作要求，改用尺寸参数传递。额外重画要求放不下时跳过重画。文字核对清单 `checkText` 和验收清单 `criteria` 各允许 64 条，每份清单合计最多 8192 个字符。
+总量超限会在提交前报告字段占用及需要减少的字符数。自动追加的构图说明放不下时，订阅请求会保留用户完整的创作要求，省略这句说明。额外重画要求放不下时跳过重画。文字核对清单 `checkText` 和验收清单 `criteria` 各允许 64 条，每份清单合计最多 8192 个字符。
 
 ## 格式、分辨率和透明度
 
@@ -87,7 +89,7 @@
 {
   "prompt": "One emerald origami crane with gold accents, isolated on a clear background",
   "out": "crane.png",
-  "size": "1672x941",
+  "aspectRatio": "16:9",
   "output_format": "png",
   "resolution": "1920x1080",
   "alpha": true,
@@ -95,19 +97,19 @@
 }
 ```
 
-`size` 为构图提示，可选 1254x1254、1536x1024、1024x1536、1448x1086、1086x1448、1672x941、941x1672。用 `resolution` 指定准确交付尺寸。服务端决定原图尺寸和质量。转换时保留原始 PNG，单独回报实际交付路径。4K 导出可在本地完成，不能据此声称原生 4K。
+`aspectRatio` 控制静图构图提示，支持 `auto`、`1:1`、`16:9`、`9:16`、`4:3`、`3:4`、`3:2`、`2:3` 和 `21:9` 等自定义宽高比。省略时可从交付尺寸推断画幅。显式填写 `auto` 可让 GPT 自行构图。用 `resolution` 指定本地导出尺寸，原始 PNG 单独保留。
 
 - `output_format` 选 png、jpeg 或 webp，扩展名须匹配。省略格式时按扩展名推断。可加 `maxBytes` 和 `export_quality`，后者控制本地 JPEG、WebP 的质量或 PNG 的无损压缩力度。
 - `fit` 可选 contain 补边、cover 居中裁切、stretch 拉伸。透明图用 `alpha: true` 或 `background: "transparent"`。工具分别检查通道与透明像素，只有补边透明时也会告警。JPEG 无透明通道。
 - `images` 最多五张静图，每张上限 12 MiB，总量上限 24 MiB。支持 PNG、JPEG、WebP。
-- `model` 可提交 gpt-image-2、gpt-image-2.6、gpt-image-2.6-sunburst 或 gpt-image-2.6-flare。订阅接口可能回报 gpt-image-2-codex。应区分请求值和回报值，不能由成功状态推断模型版本。
+- 订阅服务决定模型、画质和原图尺寸。原生 GIF 可以要求帧数和时长，实际画幅由服务端决定。
 - OpenCode 2 视觉模型可接收最长边 256 像素的缩略图。明确允许时用 `review: true` 同时对比前两张参考图。用 `checkText` 给出要核对的文字。小字应查看原件。视觉判断由 Agent 完成。V1 和已知纯文本模型仅接收文字。设 `preview: false` 可禁止缩略图进入当前对话模型。
 - `gpt_image_convert` 需要 `inputs`、`outDir`、`format`，每次最多 16 张。支持 `size` 或 `preset`、`quality`、`fit`、`background` 和 `maxBytes`。重编码时清除源文件元数据。
 
 ### 原生参数与验收
 
-- `nativeSize: "3840x2160"` 和 `nativeQuality: "high"` 直接提交给订阅接口。填写 `nativeSize` 或 `resolution` 时可省略 `size`，插件将自动匹配构图比例。尺寸允许使用 x、X 或 × 和两侧空格。两边为 16 的倍数，最长边 3840，长宽比至多 3 比 1，总像素 655360 到 8294400。合法的参数不代表当前账号有相应的原生能力。
-- 加 `requireNative: true` 时，任何指定的模型、画质、原图尺寸或透明要求未满足或未得到确认，都保留实际源图并停止交付转换，`nativeSatisfied` 为 false。不会再请求一次。只关心原图尺寸时不用指定模型。`resolution` 是另行转换的交付尺寸。
+- `requireNative: true` 要求先验收原图，静图宽高比允许 1% 的舍入误差。未满足要求时保留原件，停止转换和重画。本地导出 4K 会标记为转换。
+- 兼容旧清单和历史记录。旧版非严格任务中无效的模型、质量、复杂度和原生尺寸参数会被省略并提示。严格任务可复用已达标的历史原件，需要新提交时会暂停，避免静默降级或浪费额度。显式设置的兼容代理保留旧选项。
 - 参考图抠图用 `cutout: "subject"`，要保留接触阴影可选 `"shadow"`。边缘和毛发由 GPT 处理。`trim: true` 另存去掉全透明边缘的版本。`gpt_image_convert` 的 `centerAlpha` 可在原画布居中，两者互斥。
 - 用 `gpt_image_review` 的 `inputs` 并排看最多 16 张图，可指定 `out` 保存对照图。`mode: "gif"` 检查单个 GIF，`mode: "grid"` 检查单张网格。相似图、空白、疑似裁边、残色、重复帧、跳帧和循环接缝只作提醒。用 `criteria` 提醒当前视觉 Agent 对照人物、产品标识或字幕，不能保证识别正确。
 

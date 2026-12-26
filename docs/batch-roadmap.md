@@ -1,11 +1,11 @@
 # Batch generation and version history
 
-## 0.6 controls
+## Subscription controls
 
 Use `requireNative: true` for strict jobs. Before starting concurrent work,
 the scheduler tests each capability group separately. It distinguishes still
-images and GIFs, generation and editing, size, quality, model, background,
-complexity and animation timing. A mismatched original remains available for
+images and GIFs, generation and editing, composition, background and animation
+timing. Legacy settings remain part of the identity of saved jobs. A mismatched original remains available for
 review. Its group stays on hold across segment boundaries and resume. Other
 groups can proceed. Requests already submitted may still finish. Changing
 only the acceptance policy rechecks earlier files and receipts locally,
@@ -26,7 +26,7 @@ revision or changed generation inputs.
       "frame_count": 8,
       "frame_duration_ms": 100
     },
-    { "id": "cover", "out": "cover.png", "prompt": "A paper boat", "size": "1254x1254", "text": ["A voyage"] }
+    { "id": "cover", "out": "cover.png", "prompt": "A paper boat", "aspectRatio": "1:1", "text": ["A voyage"] }
   ]
 }
 ```
@@ -58,8 +58,8 @@ workflow. No local model runs and no correction is submitted automatically.
   "maxCorrections": 1,
   "maxTotalRequests": 3,
   "jobs": [
-    { "id": "first", "prompt": "A small boat", "out": "first.png", "size": "1254x1254" },
-    { "id": "second", "prompt": "A large boat", "out": "second.png", "size": "1254x1254" }
+    { "id": "first", "prompt": "A small boat", "out": "first.png", "aspectRatio": "1:1" },
+    { "id": "second", "prompt": "A large boat", "out": "second.png", "aspectRatio": "1:1" }
   ]
 }
 ```
@@ -102,11 +102,12 @@ accept 1–100 jobs. A local JSON manifest can hold 1–10,000 jobs.
 Batch names, job IDs and preset names accept up to 128 Unicode characters.
 Spaces inside names and punctuation are welcome. Avoid leading and trailing
 whitespace, path separators, control characters and line breaks. IDs stay
-case sensitive. Size hints and export dimensions accept `x`, `X` or `×` with
-optional spaces. Equivalent spellings share the same generation receipt.
-If a merged job omits `size`, the nearest composition hint is inferred from
-`nativeSize`, then from `resolution`. To reuse a source for exports with
-different aspect ratios, keep the same explicit `size` across calls.
+case sensitive. Set `aspectRatio` for still composition, or leave it at `auto`.
+A custom ratio uses positive integer terms such as `21:9`. Equivalent shapes
+can reuse earlier results. Omit the field to infer a shape from `resolution`
+when supplied. Use a fixed ratio across local exports to keep the same source.
+Old manifest files with a `size` field still work. Do not mix old dimensions
+and a new ratio on one job.
 
 Validation distinguishes unreadable UTF-8, invalid JSON and invalid fields.
 Job errors use the original zero-based `jobs[i]` position even when processing
@@ -123,10 +124,10 @@ segment without generation, export or updating the progress cursor. With
   "batch": "field-guide",
   "action": "run",
   "maxCalls": 1,
-  "defaults": { "size": "1024x1536", "palette": ["sage", "ochre"] },
+  "defaults": { "aspectRatio": "2:3", "palette": ["sage", "ochre"] },
   "presets": {
     "chapter": { "style": "watercolor", "avoid": ["lettering"] },
-    "map": { "style": "fine ink lines", "size": "1536x1024" }
+    "map": { "style": "fine ink lines", "aspectRatio": "3:2" }
   },
   "jobs": [
     { "id": "cover", "preset": "chapter", "prompt": "A river valley", "out": "cover.png" },
@@ -195,7 +196,7 @@ parent revision as image 1. Up to five reference images are allowed, with
 ```json
 {
   "batch": "cards",
-  "defaults": { "size": "1254x1254", "output_format": "webp", "resolution": "512x512", "fit": "contain" },
+  "defaults": { "aspectRatio": "1:1", "output_format": "webp", "resolution": "512x512", "fit": "contain" },
   "presets": {
     "speaker": {
       "character": "Blue tabletop speaker",
@@ -217,9 +218,10 @@ parent revision as image 1. Up to five reference images are allowed, with
 }
 ```
 
-- `size` is the generation shape hint. `model`, `nativeSize` and `nativeQuality`
-  request provider capabilities subject to availability. `requireNative` keeps
-  the source but blocks delivery conversion when the result misses that requirement.
+- `aspectRatio` is a composition hint. The subscription chooses the actual
+  dimensions, model and quality. `requireNative` keeps the source and blocks
+  conversion if validation fails. Unsupported strict legacy requirements
+  hold a new submission. Previous verified results can still be reused.
 - `background` or `alpha` selects transparency. Edits inherit the first reference's
   transparency by default. `cutout` accepts `subject` or `shadow` and requires
   a reference and transparent output. JPEG cannot preserve transparency.
@@ -258,7 +260,7 @@ creates a new revision. Changing only the output filename reuses the original.
       "id": "cover",
       "parent": { "id": "cover", "revision": 1 },
       "prompt": "Change the sky to sunset.",
-      "size": "1024x1536",
+      "aspectRatio": "2:3",
       "out": "cover.png"
     }
   ]

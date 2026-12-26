@@ -5,7 +5,16 @@ import { applyBrief, briefFields, PROMPT_LIMIT } from "./brief"
 import { checkEngine, invoke, PREVIEW_EDGE } from "./engine"
 import { readReferenceImages } from "./input-image"
 import { nativeRequest } from "./native"
-import { filePath, modelHint, nativeFields, parseOptions, wantsPreview } from "./options"
+import {
+  filePath,
+  hasProxyHints,
+  modelHint,
+  nativeFields,
+  parseOptions,
+  proxyHints,
+  unsupportedHints,
+  wantsPreview,
+} from "./options"
 
 import { recheckFile, resolveFile } from "./paths"
 import type { ImageQueue } from "./queue"
@@ -93,6 +102,7 @@ const schema = z
     tolerance: bounded(0, 255),
   })
   .strict()
+const subscriptionSchema = schema.omit(proxyHints)
 type Args = z.infer<typeof schema>
 const report = z
   .object({
@@ -237,8 +247,8 @@ export function createAnimationTool(
 ) {
   return {
     description:
-      "Create an animation. For a native GIF use prompt, optional images or editGif, motion, nativeSize, nativeQuality, frame_count (2 to 16) and frame_duration_ms (20 to 2000), out .gif. Local processing only when requested. For offline animation supply one sheet grid, inputs or sourceGif. Export GIF, WebP, APNG, PNG sheet, PNG sequence or optionally MP4/WebM. Use WebP for 60 fps playback. Preserve files and disclose actual timing and interpolated frames. No automatic fallback.",
-    schema,
+      "Create an animation. For a native GIF use prompt, optional images or editGif, motion, background, frame_count (2 to 16) and frame_duration_ms (20 to 2000), out .gif. Local processing only when requested. For offline animation supply one sheet grid, inputs or sourceGif. Export GIF, WebP, APNG, PNG sheet, PNG sequence or optionally MP4/WebM. Use WebP for 60 fps playback. Preserve files and disclose actual timing and interpolated frames. No automatic fallback.",
+    schema: options?.baseURL ? schema : subscriptionSchema,
     async execute(input: unknown, directory: string, signal?: AbortSignal, host: HostAccess = {}) {
       const parsed = schema.safeParse(input)
       if (!parsed.success) throw new Error(validationMessage(parsed.error, input))
@@ -246,6 +256,8 @@ export function createAnimationTool(
       const format = formats.parse(a.format ?? path.extname(a.out).slice(1).toLowerCase())
       validate(a, format)
       const cfg = parseOptions(options)
+      const legacy = !cfg.baseURL && hasProxyHints(a)
+      if (legacy && a.requireNative) throw new Error(`${unsupportedHints} No request sent.`)
       return queue.run(
         signal,
         async () => {
@@ -271,7 +283,7 @@ export function createAnimationTool(
                 .parse(JSON.parse(await invoke(engine, ["gif-references", "--input", file])))
               for (const sample of samples.images) images.push(`data:image/png;base64,${sample}`)
             }
-            requestedModel = a.model ?? undefined
+            requestedModel = cfg.baseURL ? (a.model ?? undefined) : undefined
             const response = await nativeRequest(
               cfg,
               auth,
@@ -281,9 +293,11 @@ export function createAnimationTool(
                 images,
                 background: a.background ?? "opaque",
                 size: "1254x1254",
-                nativeSize: a.nativeSize,
-                nativeQuality: a.nativeQuality,
-                complexity: a.complexity,
+                ...(cfg.baseURL && {
+                  nativeSize: a.nativeSize,
+                  nativeQuality: a.nativeQuality,
+                  complexity: a.complexity,
+                }),
                 gif,
               },
               signal,
@@ -302,7 +316,7 @@ export function createAnimationTool(
             asset = response.asset
             const details = response.details
             reportedModel = details.reportedModel
-            const issues = []
+            const issues = legacy ? [`${unsupportedHints} Legacy hints omitted.`] : []
             if (asset.frames !== gif.frame_count || asset.durationMs !== gif.frame_count * gif.frame_duration_ms)
               issues.push("Provider timing or frame count differs from the request.")
             if (a.nativeSize && a.nativeSize !== [asset.width, asset.height].join("x"))

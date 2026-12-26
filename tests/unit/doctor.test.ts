@@ -126,7 +126,11 @@ test("capabilities distinguish local measurements, requested hints and unverifie
     modelLabels: ["gpt-image-2-codex"],
     formats: ["gif", "png"],
   })
-  expect(report.metadata.parameters).toMatchObject({ nativeSize: { maxEdge: 3840 }, gif: { frame_count: [2, 16] } })
+  expect(report.metadata.parameters).toMatchObject({
+    aspectRatio: expect.stringContaining("W:H"),
+    gif: { frame_count: [2, 16] },
+  })
+  expect(JSON.stringify(report.metadata.parameters)).not.toMatch(/nativeSize|nativeQuality|"model"|"complexity"|"svg"/)
   expect(report.metadata.recent).toMatchObject([
     {
       receiptId: id,

@@ -34,8 +34,15 @@ export const nativeFields = {
   requireNative: z
     .boolean()
     .optional()
-    .describe("Preserve the source but skip local delivery and redraws on an unmet or unconfirmed native request."),
+    .describe("Check the original image. On mismatch retain it and skip local delivery and redraws."),
 }
+// Retain legacy fields in the reader for 0.6 receipts, manifests and proxy requests.
+// Do not advertise them to an agent using the ChatGPT subscription.
+export const proxyHints = { nativeSize: true, nativeQuality: true, model: true, complexity: true } as const
+export function hasProxyHints(value: Partial<Record<keyof typeof proxyHints, unknown>>) {
+  return (Object.keys(proxyHints) as (keyof typeof proxyHints)[]).some((key) => value[key] != null)
+}
+export const unsupportedHints = "Subscriptions cannot select the model, quality, complexity or exact pixels."
 export const filePath = z.string().min(1).max(4096)
 
 const optionsSchema = z.object({
