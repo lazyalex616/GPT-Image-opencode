@@ -19,7 +19,7 @@ To reproduce the workflow with your own prompt, follow the [batch example](hub-b
 
 ## Windows manager
 
-Choose your agents, sign in once through Codex and close the manager. Ask the agent to create images in your project. The screens below use simulated accounts, counters, clients and tasks from the offline UI tests.
+Choose your agents, sign in once through Codex and close the manager. Ask the agent to create images in your project. The screenshots show the 1.0.0 manager with simulated accounts, counters, clients and tasks. In 1.0.2, scans start with no selection and the deployment list excludes Codex and ChatGPT.
 
 | Overview                           | Agent discovery                            |
 | ---------------------------------- | ------------------------------------------ |
@@ -27,8 +27,8 @@ Choose your agents, sign in once through Codex and close the manager. Ask the ag
 | **Route and cost controls**        | **Queue and review**                       |
 | ![Defaults](showcase/defaults.png) | ![Activity](showcase/tasks.png)            |
 
-[Get GPT-Image Hub](https://github.com/lazyalex616/GPT-Image-opencode/releases/tag/v1.0.1) · [CLI guide](../hub/README.md) · [OpenCode plugin](../README.md)
+[Get GPT-Image Hub](https://github.com/lazyalex616/GPT-Image-opencode/releases/tag/v1.0.2) · [CLI guide](../hub/README.md) · [OpenCode plugin](../README.md)
 
 ## 中文说明
 
-这组图通过 ChatGPT 订阅实测。第一轮并发生成海报和透明贴纸。海报上的四个字准确，原图为 1672 × 941，未达到 4K，服务也未返回具体图片模型。人工接受原图后，续跑只生成了最后一张透明动图。三次提交，三张原图，付费调用为零。上面的管理器截图使用离线模拟数据。
+这组图通过 ChatGPT 订阅实测。第一轮并发生成海报和透明贴纸。海报上的四个字准确，原图为 1672 × 941，未达到 4K，服务也未返回具体图片模型。人工接受原图后，续跑只生成了最后一张透明动图。三次提交，三张原图，付费调用为零。上图是 1.0.0 管理器的离线演示。1.0.2 扫描后默认不勾选任何客户端，部署列表也已排除 Codex 和 ChatGPT。

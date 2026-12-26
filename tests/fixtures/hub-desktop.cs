@@ -28,7 +28,8 @@ class DesktopInterop
         Json scan = task.GetAwaiter().GetResult();
         if (!(scan["managed"] is bool)) return 1;
         var targets = (Json[])hub.GetMethod("Rows",Methods).Invoke(null,new object[]{scan,"targets"});
-        if (!targets.Any(t => (string)t["id"] == "codex") || !targets.Any(t => (string)t["id"] == "opencode"))
+        if (targets.Any(t => (string)t["id"] == "codex" || (string)t["id"] == "chatgpt") ||
+            !targets.Any(t => (string)t["id"] == "opencode"))
             return 2;
         foreach (var t in targets)
         {

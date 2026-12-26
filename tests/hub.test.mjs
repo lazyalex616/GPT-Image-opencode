@@ -115,7 +115,19 @@ test("offline plans, no billing from input or account fallback", () => {
   assert.equal(call(["key", "set", "--stdin"], "invalid").status, 1)
 })
 test("skill install, collision and managed registry", () => {
+  for (const client of [".codex", ".chatgpt"]) {
+    assert.equal(call(["skill", "export", "--dir", path.join(root, client, "skills")]).status, 1)
+    assert.equal(existsSync(path.join(root, client)), false)
+  }
+  const config = path.join(root, ".codex", "config.toml")
+  mkdirSync(path.dirname(config))
+  const settings = '# existing\n[[skills.config]]\npath = "other/SKILL.md"\nenabled = true\n'
+  writeFileSync(config, settings)
   const location = ok(["skill", "install", "--target", "shared"]).path
+  const updated = readFileSync(config, "utf8")
+  assert.ok(updated.startsWith(settings))
+  assert.ok(updated.endsWith(`path = ${JSON.stringify(path.join(location, "SKILL.md"))}\nenabled = false\n`))
+  assert.equal((updated.match(/enabled = false/g) || []).length, 1)
   assert.equal(
     readFileSync(path.join(location, "SKILL.md"), "utf8"),
     readFileSync("skills/gpt-image-hub/SKILL.md", "utf8"),
@@ -123,6 +135,7 @@ test("skill install, collision and managed registry", () => {
   const bin = path.join(location, "bin", `gpt-image-hub${suffix}`)
   assert.ok(existsSync(path.join(location, "bin", "THIRD-PARTY.txt")))
   assert.equal(call(["skill", "install", "--target", "shared"]).status, 1)
+  assert.equal(readFileSync(config, "utf8"), updated)
   const managed = path.join(root, "managed", "skill-registry")
   mkdirSync(managed, { recursive: true })
   writeFileSync(path.join(managed, "registry.json"), "{}")
@@ -207,10 +220,10 @@ test("manager deploys one shared runtime, preserves existing user files and coun
   const profile = path.join(root, "deployment")
   const bindir = path.join(profile, "command")
   mkdirSync(bindir, { recursive: true })
-  for (const cmd of ["opencode", "claude", "cursor", "qwen", "workbuddy", "grok"])
+  for (const cmd of ["opencode", "claude", "cursor", "qwen", "workbuddy", "grok", "codex", "chatgpt"])
     copyFileSync(mock, path.join(bindir, cmd + suffix))
   const subenv = { ...env, HOME: profile, USERPROFILE: profile, PATH: bindir, COMPUTERNAME: "desk" }
-  const run = (args, input, options = {}) => {
+  const run = (args, input, { expected = 0, ...options } = {}) => {
     const r = spawnSync(exe, args, {
       env: subenv,
       encoding: "utf8",
@@ -220,8 +233,8 @@ test("manager deploys one shared runtime, preserves existing user files and coun
       timeout: 15000,
       ...options,
     })
-    assert.equal(r.status, 0, r.stderr)
-    return JSON.parse(r.stdout)
+    assert.equal(r.status, expected, r.stderr)
+    return expected === 0 ? JSON.parse(r.stdout) : null
   }
   const scan = () => run(["agents", "scan"]).targets
   const deploy = (...targets) => run(["agents", "deploy", "--stdin"], { targets }).results
@@ -243,14 +256,24 @@ test("manager deploys one shared runtime, preserves existing user files and coun
   const before = scan()
   assert.equal(before.find((x) => x.id === "qwen").canInstall, false)
   assert.equal(before.find((x) => x.id === "workbuddy").canInstall, false)
-  assert.equal(before.find((x) => x.id === "codex").canInstall, true)
+  const initial = readFileSync(reg, "utf8")
+  for (const excluded of ["codex", "chatgpt"]) {
+    assert.ok(!before.some((r) => r.id === excluded))
+    for (const action of ["deploy", "repair"]) {
+      for (const targets of [[excluded], ["opencode", excluded]]) {
+        run(["agents", action, "--stdin"], { targets }, { expected: 1 })
+      }
+    }
+  }
+  assert.equal(readFileSync(reg, "utf8"), initial)
+  assert.equal(existsSync(shared), false)
   assert.equal(existsSync(store), false)
   assert.equal(call(["agents", "deploy", "--stdin"], { targets: ["../../bad"] }).status, 1)
-  assert.equal(call(["agents", "deploy", "--stdin"], { targets: ["codex"], directory: "other" }).status, 1)
-  const request = ["codex", "opencode", "claude", "cursor", "grok"]
+  assert.equal(call(["agents", "deploy", "--stdin"], { targets: ["opencode"], directory: "other" }).status, 1)
+  const request = ["opencode", "claude", "cursor", "grok"]
   assert.deepEqual(
     deploy(...request, "qwen").map((r) => r.success),
-    [true, true, true, true, true, false],
+    [true, true, true, true, false],
   )
   assert.ok(deploy(...request).every((r) => r.success))
   assert.equal(readFileSync(path.join(blocked, "SKILL.md"), "utf8"), "owned by user")
@@ -260,9 +283,12 @@ test("manager deploys one shared runtime, preserves existing user files and coun
   const registry = JSON.parse(readFileSync(reg, "utf8"))
   assert.equal(registry.skills.length, 2)
   assert.deepEqual(registry.skills[0].machines, ["desk"])
+  assert.equal(registry.skills[0].class, "opencode-only")
+  assert.deepEqual(registry.skills[0].clients, ["opencode"])
   assert.deepEqual(registry.skills[1], { name: "existing" })
   const after = scan()
   assert.ok(request.every((id) => after.find((r) => r.id === id).installed))
+  assert.ok(!after.some((r) => r.id === "codex" || r.id === "chatgpt"))
   const active = readFileSync(path.join(store, "active.txt"), "utf8")
   assert.match(active, /^[a-f0-9]{64}$/)
   assert.deepEqual(readdirSync(path.join(store, "runtime")), [active])
@@ -296,7 +322,7 @@ test("manager deploys one shared runtime, preserves existing user files and coun
     /纸灯笼|managed.gif|profile|prompt|api_key/i,
   )
   writeFileSync(path.join(shared, "SKILL.md"), "user edit")
-  assert.equal(deploy("codex")[0].success, false)
+  assert.equal(deploy("opencode")[0].success, false)
   assert.equal(readFileSync(path.join(shared, "SKILL.md"), "utf8"), "user edit")
 })
 test("packaged OpenCode V2 to Rust Hub and back through real pipes", async () => {

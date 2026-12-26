@@ -2,6 +2,7 @@ mod agents;
 mod api;
 mod batch;
 mod codex;
+mod codex_visibility;
 mod credentials;
 mod media;
 mod settings;

@@ -233,14 +233,39 @@ mod tests {
         new.apply().unwrap();
         assert!(new.preflight().unwrap().current);
         assert!(!exists(&old.store.join("registry.owner")));
-        assert_eq!(read_small(&old.registry()).unwrap(), entry);
+        let migrated = entry
+            .replace("\"shared\"", "\"opencode-only\"")
+            .replace("[\"opencode\",\"codex\"]", "[\"opencode\"]");
+        assert_eq!(read_small(&old.registry()).unwrap(), migrated);
         assert_eq!(
             read_small(&folder.join(&new.package[0].0)).unwrap(),
             "original"
         );
         assert_eq!(new.remove().unwrap()["removed"], true);
-        assert_eq!(read_small(&old.registry()).unwrap(), entry);
+        assert_eq!(read_small(&old.registry()).unwrap(), migrated);
         assert!(verified_runtime(&old.home, &old.id));
+    }
+
+    #[test]
+    fn uninstall_recognizes_owned_legacy_registration_before_or_after_repair() {
+        for repair in [false, true] {
+            let (_root, d) = fixture();
+            let file = d.registry();
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let old = json!({"version":1,"skills":[{"name":NAME,"class":"shared","source":"~/.agents/skills/gpt-image-hub","clients":["opencode","codex"],"machines":["desk"]}]});
+            fs::write(&file, old.to_string()).unwrap();
+            fs::write(d.store.join("registry.owner"), "desk").unwrap();
+            if repair {
+                assert!(!d.preflight().unwrap().current);
+                d.restore().unwrap();
+                assert!(d.preflight().unwrap().current);
+                let current: Value = serde_json::from_str(&read_small(&file).unwrap()).unwrap();
+                assert_eq!(current["skills"][0]["clients"], json!(["opencode"]));
+            }
+            assert_eq!(d.remove().unwrap()["removed"], true);
+            let after: Value = serde_json::from_str(&read_small(&file).unwrap()).unwrap();
+            assert_eq!(after, json!({"version":1,"skills":[]}));
+        }
     }
     #[test]
     fn registration_and_alias_cleanup_only_touch_the_owned_scope() {

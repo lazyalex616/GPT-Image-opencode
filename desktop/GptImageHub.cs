@@ -17,7 +17,7 @@ using Json = System.Collections.Generic.Dictionary<string, object>;
 
 [assembly: System.Reflection.AssemblyTitle("GPT-Image Hub")]
 [assembly: System.Reflection.AssemblyProduct("GPT-Image Hub")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
 
 namespace GptImageHub
 {
@@ -481,7 +481,7 @@ namespace GptImageHub
         Entry secret;
         ActionButton login, keyButton, install;
         Json[] agents = new Json[0];
-        bool signedIn, storedKey, fromEnv, statusKnown, busy, quotaRead, scanned, managed, readingStatus, engineReady;
+        bool signedIn, storedKey, fromEnv, statusKnown, busy, quotaRead, scanned, readingStatus, engineReady;
         const int Home = 3, Defaults = 4, Settings = 5, Usage = 2;
         readonly string[] modes = { "subscription", "auto", "api" };
         readonly string[] languages = { "system", "en", "zh" };
@@ -955,7 +955,7 @@ namespace GptImageHub
             Copy(p, Ui.T("可同时连接 ChatGPT 订阅和 OpenAI API，两者分别计费。","ChatGPT and the OpenAI API can both be connected. Billing is separate."), 0, 42, PageWidth, 28, 13, Ink.Muted, false);
             Caption(p, Ui.T("ChatGPT 订阅","ChatGPT subscription"), 0, 93, 290);
             accountHint = Copy(p, "", 0, 116, 332, 49, 13, Ink.Muted, false);
-            login = ButtonFor(p, Ui.T("登录 Codex","Sign in"), 350, 111, 132, 38, false, Login);
+            login = ButtonFor(p, Ui.T("登录 ChatGPT","Sign in"), 350, 111, 132, 38, false, Login);
             Rule(p, 192);
             Caption(p, Ui.T("OpenAI API Key","OpenAI API key"), 0, 217, 310);
             storageInfo = Copy(p, "", 0, 242, PageWidth, 42, 13, Ink.Muted, false);
@@ -1024,7 +1024,7 @@ namespace GptImageHub
             if (detected && installed && !update && receipt==null && Ui.ReasonCode(target)!="import" && channel!="")
             {
                 decimal? count=Measure(target,"generations");
-                string auth=id=="codex" && statusKnown && signedIn ? "signedIn" : Hub.Field(target,"login");
+                string auth=Hub.Field(target,"login");
                 string signIn=auth=="signedIn" ? Ui.T("已登录","Signed in") :
                     auth=="signedOut" ? Ui.T("未登录","Signed out") : Ui.T("登录状态未知","Login unknown");
                 detail.Text=detailText+"  ·  "+signIn+"  ·  "+(count>0 ?
@@ -1052,8 +1052,10 @@ namespace GptImageHub
             if (items.Any(t => String.IsNullOrWhiteSpace(Hub.Field(t,"name")) ||
                 !new [] {"detected","installed","canInstall","update"}.All(k => t.ContainsKey(k) && t[k] is bool)))
                 throw new Hub.Failure(Ui.T("客户端清单不完整，请重新扫描。","Incomplete agent list. Scan again."));
-            agents = items.OrderByDescending(t => Hub.Flag(t,"detected")).ToArray();
-            managed = Hub.Flag(data,"managed");
+            // A legacy companion may still list the subscription client as an agent.
+            var excluded = new [] {"codex","chatgpt"};
+            agents = items.Where(t => !excluded.Contains(Hub.Field(t,"id"),StringComparer.OrdinalIgnoreCase))
+                .OrderByDescending(t => Hub.Flag(t,"detected")).ToArray();
             scanned = true;
             targets.SuspendLayout();
             try
@@ -1072,8 +1074,6 @@ namespace GptImageHub
                     Copy(targets,Ui.T("没有发现部署目标。你仍可导出技能包。","No agents found. You can still export the skill."),0,94,PageWidth,46,14,Ink.Muted,false);
             }
             finally { targets.ResumeLayout(true); }
-            if (receipts.Length == 0)
-                foreach (var item in agents.Where(Hub.Eligible)) boxes[Hub.Field(item,"id")].Checked = true;
             int count = agents.Count(t => Hub.Flag(t,"detected"));
             summary.Text = Ui.Format("已检测到 {0}，其中 {1} 个可安装或更新。",
                 "Found {0} · {1} ready for installation or update",Ui.Agents(count),agents.Count(Hub.Eligible));
@@ -1085,8 +1085,11 @@ namespace GptImageHub
             healthLine.Text=Ui.Format("检测到 {0} 个 Agent，可修复 {1} 个。\n运行中的任务不受影响。移除共享技能会影响所有 Agent。",
                 "{0} agents detected  ·  {1} repairable\nRemoving the shared skill affects every compatible agent.",count,repairCount);
             UpdateHome();
-            guidance.Text = managed ? Ui.T("部署会在共享技能库登记本机，兼容的 Agent 可共同发现。","This PC will be added to the shared skill registry. Other compatible agents can discover the skill.") :
-                Ui.T("兼容的 Agent 可共同发现共享技能。\n部署时保留已有修改，不重启客户端。","Compatible agents can discover shared skills. Installation preserves local edits and leaves agents running.");
+            guidance.Text = Hub.Flag(data,"managed") ?
+                Ui.T("其他客户端可以发现共享技能。部署时会从技能登记中排除 Codex，保留订阅登录。",
+                    "Other clients can discover this shared skill. The registry excludes Codex. Your sign-in stays active.") :
+                Ui.T("其他客户端可以发现共享技能。部署时会在已有的 Codex 配置中关闭此技能，保留订阅登录。",
+                    "Other clients can discover this shared skill. Hub disables it in existing Codex settings and keeps your sign-in.");
             UpdateSelection();
         }
 
@@ -1134,7 +1137,7 @@ namespace GptImageHub
         {
             return Guard(Ui.T("正在检测本机上的 Agent…","Looking for agents on this PC…"), async delegate {
                 await Scan(new Json[0]);
-                SetNote(agents.Any(Hub.Eligible) ? Ui.T("已选中可用目标，点击安装即可部署。","Compatible agents are selected. Review and install.") :
+                SetNote(agents.Any(Hub.Eligible) ? Ui.T("请选择要安装或更新的 Agent。","Choose the agents to install or update.") :
                     Ui.T("没有可部署的目标。可重新扫描或导出技能包。","No agents ready. Scan again or export the skill."),Ink.Muted);
             });
         }
@@ -1517,8 +1520,7 @@ namespace GptImageHub
             engineReady=statusKnown && Hub.Flag(data,"engine");
             bool subError = Hub.Flag(data,"statusError");
             bool hasKey = Hub.Flag(data,"apiKey");
-            var codex = Hub.Flag(data,"codexInstalled") ||
-                agents.Any(t => Hub.Field(t,"id") == "codex" && Hub.Flag(t,"detected"));
+            var codex = Hub.Flag(data,"codexInstalled");
             signedIn = Hub.Flag(data,"subscription");
             storedKey = Hub.Flag(data,"storedKey");
             fromEnv = Hub.Field(data,"keySource") == "environment";
@@ -1568,13 +1570,6 @@ namespace GptImageHub
                         quotaRead=false;
                         stamp.Text=Ui.T("账号状态已变更，请刷新。","Account changed. Refresh to check usage.");
                         DisplayQuota(new Json());
-                        if (scanned && page!=Home)
-                        {
-                            // Preserve checked targets while refreshing sign-in evidence.
-                            string[] chosen=Selected();
-                            DisplayTargets(new Json {{"targets",agents},{"managed",managed}},new Json[0]);
-                            foreach (var checkbox in boxes) checkbox.Value.Checked=chosen.Contains(checkbox.Key);
-                        }
                     }
                 }
             }
@@ -1680,7 +1675,7 @@ namespace GptImageHub
             if (page!=Home || !saveDefaults.Enabled || route.SelectedIndex!=0) throw new Exception("Home or preferences");
             Switch(0);
             var list = new [] {
-                SampleAgent("codex","Codex",true,false,false),
+                SampleAgent("gemini","Gemini CLI",true,false,false),
                 SampleAgent("opencode","OpenCode",true,false,false),
                 SampleAgent("cursor","Cursor",true,false,false),
                 SampleAgent("grok","Grok Build",true,false,false),
@@ -1698,22 +1693,34 @@ namespace GptImageHub
             list[4]["reasonCode"] = "import";
             list[4]["reason"] = "unused legacy text";
             var json = new JavaScriptSerializer();
-            var data = json.Deserialize<Json>(json.Serialize(new Json {{"targets",list},{"managed",true}}));
+            var legacy = list.Concat(new [] {
+                SampleAgent("codex","Codex",true,false,false),
+                SampleAgent("chatgpt","ChatGPT",true,false,false)
+            }).ToArray();
+            var data = json.Deserialize<Json>(json.Serialize(new Json {{"targets",legacy},{"managed",true}}));
             DisplayTargets(data,new Json[0]);
-            if (!install.Enabled || Selected().Length != 4 || boxes["claude"].Enabled || boxes["qwen"].Enabled || boxes["workbuddy"].Enabled || boxes["doubao"].Enabled)
+            if (agents.Length!=list.Length || boxes.ContainsKey("codex") || boxes.ContainsKey("chatgpt"))
+                throw new Exception("Subscription clients cannot be deployment targets");
+            if (install.Enabled || Selected().Length != 0 || boxes.Values.Any(b => b.Checked) ||
+                !boxes["opencode"].Enabled || boxes["claude"].Enabled || boxes["qwen"].Enabled || boxes["workbuddy"].Enabled || boxes["doubao"].Enabled)
                 throw new Exception("Availability guard");
+            try { DeploymentInput(); throw new Exception("No deployment without an explicit choice"); }
+            catch (Hub.Failure) { }
             if (Ui.ReasonCode(list[4]) != "import" || Ui.ReasonCode(list[5]) != "import")
                 throw new Exception("Legacy and code-based manual imports");
             Snap(dir,"agents");
-            boxes["cursor"].Checked = boxes["grok"].Checked = false;
-            if (DeploymentInput() != "{\"targets\":[\"codex\",\"opencode\"]}") throw new Exception("Deployment payload");
+            boxes["gemini"].Checked = boxes["opencode"].Checked = true;
+            if (!install.Enabled || DeploymentInput() != "{\"targets\":[\"gemini\",\"opencode\"]}") throw new Exception("Deployment payload");
             list[0]["installed"] = list[0]["update"] = true;
             DisplayTargets(new Json {{"targets",list},{"managed",false}},new Json[0]);
+            if (install.Enabled || Selected().Length != 0 || !boxes["gemini"].Enabled)
+                throw new Exception("Rescan must clear choices, including available updates");
+            boxes["gemini"].Checked = true;
+            if (!install.Enabled || !install.Text.StartsWith(Ui.T("更新所选","Update")) ||
+                DeploymentInput() != "{\"targets\":[\"gemini\"]}") throw new Exception("Update action");
             Snap(dir,"update");
-            boxes["opencode"].Checked = boxes["cursor"].Checked = boxes["grok"].Checked = false;
-            if (!install.Text.StartsWith(Ui.T("更新所选","Update"))) throw new Exception("Update action");
             var receipts = new [] {
-                new Json {{"id","codex"},{"success",true},{"reason",""}},
+                new Json {{"id","gemini"},{"success",true},{"reason",""}},
                 new Json {{"id","opencode"},{"success",false},{"reasonCode","protected"},{"reason","ignored"}}
             };
             list[0]["canInstall"] = list[0]["update"] = false;
@@ -1723,7 +1730,7 @@ namespace GptImageHub
             list[0]["channel"]="cli";
             list[1]["canInstall"] = false;
             DisplayTargets(new Json {{"targets",list},{"managed",false}},receipts);
-            if (install.Enabled || boxes["opencode"].Enabled || boxes["codex"].Enabled)
+            if (install.Enabled || boxes["opencode"].Enabled || boxes["gemini"].Enabled)
                 throw new Exception("Scan did not clear invalid selections");
             SetNote(Ui.T("成功 1 个，未完成 1 个。请查看列表中的原因。","1 complete, 1 incomplete. See the list for details."),Ink.Error);
             Snap(dir,"results");
@@ -1762,7 +1769,7 @@ namespace GptImageHub
                 {"rateLimitsAvailable",true},{"codex",new Json {{"secondary",period}}},
                 {"local",new Json {{"available",true},{"today",0},{"total",214},{"subscription",202},{"api",12},
                     {"week",19},{"month",47},{"failures",3},{"retries",2},{"estimatedCents",109},
-                    {"agents",new Json {{"codex",81},{"opencode",74},{"grok",59}}}}}
+                    {"agents",new Json {{"gemini",81},{"opencode",74},{"grok",59}}}}}
             };
             DisplayQuota(json.Deserialize<Json>(json.Serialize(quota)));
             if (!track.Visible || bar.Width != (int)Math.Round(track.Width*.89m) || plan.Text != "Pro" || imageRemaining.Text != "89%" || imageReset.Text == Absent ||
@@ -1798,18 +1805,18 @@ namespace GptImageHub
             if (!rejected) throw new Exception("Missing cost guard");
             DisplaySettings(defaults);
             Switch(Settings);
-            DisplayUpdate(new Json {{"available",false},{"version","1.0.1"},{"installed",false}});
+            DisplayUpdate(new Json {{"available",false},{"version","1.0.2"},{"installed",false}});
             if (applyUpdate.Enabled || !remove.Enabled) throw new Exception("Maintenance guard");
             Snap(dir,"settings");
             // Exercise the same disabled-parent interval as a real update check and scan.
-            var broken=SampleAgent("codex","Codex",true,false,false);
+            var broken=SampleAgent("gemini","Gemini CLI",true,false,false);
             broken["repairable"]=true;
             Guard("fixture",delegate {
-                DisplayUpdate(new Json {{"available",true},{"version","1.0.1"},{"installed",false}});
+                DisplayUpdate(new Json {{"available",true},{"version","1.0.3"},{"installed",false}});
                 DisplayTargets(new Json {{"targets",new [] {broken}}},new Json[0]);
                 return Task.FromResult(true);
             }).GetAwaiter().GetResult();
-            if (!applyUpdate.Enabled || !versionLine.Text.Contains(Ui.T("发现稳定版","1.0.1 available")) ||
+            if (!applyUpdate.Enabled || !versionLine.Text.Contains(Ui.T("发现稳定版","1.0.3 available")) ||
                 !fix.Enabled || !remove.Enabled || healthLine.ForeColor!=Ink.Error) throw new Exception("Disabled parent state");
             DisplayTargets(new Json {{"targets",list}},new Json[0]);
             language.SelectedIndex=2;

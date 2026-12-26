@@ -19,9 +19,6 @@ fn usable(path: &Path) -> bool {
 }
 
 fn command_path(client: &Client) -> Option<PathBuf> {
-    if client.id == "codex" {
-        return codex::executable();
-    }
     let path = env::var_os("PATH").unwrap_or_default();
     let exts: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".ps1", ".bat"]
@@ -141,7 +138,6 @@ fn win_version(path: &Path) -> Option<String> {
 
 fn version(client: &Client, path: &Path) -> Option<String> {
     let package = match client.id {
-        "codex" => "@openai/codex",
         "opencode" => "opencode-ai",
         "qwen" => "@qwen-code/qwen-code",
         "claude" => "@anthropic-ai/claude-code",
