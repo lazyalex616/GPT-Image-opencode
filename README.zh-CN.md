@@ -6,6 +6,8 @@
 
 [下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
 
+**1.0.1** 让 Hub 在内存中处理参考图。等待 Codex 返回结果时强制结束进程，也不会留下参考图副本或空的输出文件。请同时更新插件和 [Hub CLI](hub/README.md)。
+
 **1.0.0** 支持多个 Agent 通过 CLI 共用[批量任务和断点恢复](docs/hub-batches.md)。六页 Windows 管理器提供安装、修复、升级和用量统计。[查看原生生图演示](docs/showcase.md)。多客户端部署请下载 Hub 压缩包。npm 包名仍为 `gpt-image-opencode`，用于安装 OpenCode 插件。
 
 ## Agent 管理器

@@ -216,11 +216,16 @@ fn submit(
     if plan.format == "gif" {
         media::require_gif_support(&engine)?;
     }
-    let mut inputs = media::prepare(job, &engine, plan.paid)?;
+    let inputs = media::prepare(job, &engine, plan.paid)?;
     let dest = media::Destination::new(&job.out)?;
     let (bytes, meta) = if plan.paid {
         let key = credentials::load()?;
-        let mut payload = plan.payload(&job.prompt, std::mem::take(&mut inputs.images))?;
+        let images = inputs
+            .images
+            .into_iter()
+            .map(media::Reference::into_api_image)
+            .collect();
+        let mut payload = plan.payload(&job.prompt, images)?;
         if let Some(mask) = inputs.mask {
             payload["mask"] = mask;
         }
@@ -230,7 +235,7 @@ fn submit(
             &plan.prompt(&job.prompt),
             plan.frame_count.zip(plan.frame_duration_ms),
             plan.background.as_deref() == Some("transparent"),
-            &inputs.files,
+            inputs.images,
             before,
         )?
     };

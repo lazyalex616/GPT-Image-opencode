@@ -1,6 +1,6 @@
 [package]
 name = "gpt-image"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Local image validation, previews and conversion for GPT-Image-opencode"

@@ -1,10 +1,22 @@
 // Isolated archive-level checks. The only child provider is the offline Codex fixture.
 import assert from "node:assert/strict"
-import { execFileSync, spawnSync } from "node:child_process"
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { once } from "node:events"
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { after, test } from "node:test"
+import { setTimeout as sleep } from "node:timers/promises"
 
 const win = process.platform === "win32"
 const ext = win ? ".exe" : ""
@@ -13,31 +25,35 @@ const stage =
   path.resolve("artifacts", `GPT-Image-Hub-${win ? "Windows" : process.platform}-${process.arch}`)
 const exe = path.join(stage, `gpt-image-hub${ext}`)
 const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), "hub-batch-")))
-after(() => rmSync(root, { recursive: true, force: true }))
+after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
 const mock = path.join(root, `mock${ext}`)
 execFileSync("rustc", ["--edition", "2024", "tests/fixtures/hub-codex.rs", "-o", mock], { windowsHide: true })
-const env = {
-  PATH: process.env.PATH,
-  TMP: root,
-  TEMP: root,
-  TMPDIR: root,
-  SystemRoot: process.env.SystemRoot,
-  WINDIR: process.env.WINDIR,
-  HOME: root,
-  USERPROFILE: root,
-  CODEX_HOME: root,
-  CODEX_BIN: mock,
-  GPT_IMAGE_HUB_API_KEY: "offline",
-}
+const sandbox = (dir) => ({
+  cwd: dir,
+  windowsHide: true,
+  env: {
+    PATH: process.env.PATH,
+    TMP: dir,
+    TEMP: dir,
+    TMPDIR: dir,
+    SystemRoot: process.env.SystemRoot,
+    WINDIR: process.env.WINDIR,
+    HOME: dir,
+    USERPROFILE: dir,
+    CODEX_HOME: dir,
+    CODEX_BIN: mock,
+    GPT_IMAGE_HUB_API_KEY: "offline",
+  },
+})
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg=="
 const gif =
   "R0lGODlhCAAIAIAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCgAAACwAAAAACAAIAIAAAAAAaYACDESOYXnLniCSjVVbAAAh+QQJCgAAACwAAAAACAAIAIAAAAABaYACDESOYXnLniCSjVVbAAA7"
 writeFileSync(path.join(root, "sample.png"), Buffer.from(png, "base64"))
-function fixture(result) {
+function fixture(result, dir = root) {
   const turn = { threadId: "t", turnId: "n" }
   const item = { id: "i", type: "imageGeneration" }
   writeFileSync(
-    path.join(root, "events.jsonl"),
+    path.join(dir, "events.jsonl"),
     [
       { method: "item/started", params: { ...turn, item } },
       { method: "item/completed", params: { ...turn, item: { ...item, status: "completed", result } } },
@@ -48,18 +64,17 @@ function fixture(result) {
   )
 }
 fixture(gif)
-function run(input, success = true) {
+function run(input, expected = true, dir = root) {
   const result = spawnSync(exe, input ? ["batch", "--stdin"] : ["tasks"], {
-    cwd: root,
-    env,
+    ...sandbox(dir),
     encoding: "utf8",
-    windowsHide: true,
     input: JSON.stringify(input),
     timeout: 30000,
   })
-  assert.equal(result.status, success ? 0 : 1, result.stderr)
+  assert.equal(result.status, expected === true ? 0 : 1, result.stderr)
   assert.doesNotMatch(result.stderr + result.stdout, /纸灯笼|sensitive|data:image\//)
-  return success ? JSON.parse(result.stdout) : null
+  if (expected instanceof RegExp) assert.match(result.stderr, expected)
+  return expected === true ? JSON.parse(result.stdout) : null
 }
 const job = (out) => ({
   out: `${out}.gif`,
@@ -173,6 +188,201 @@ test("malformed provider bytes and modified outputs require a deliberate decisio
   assert.equal(run(m).state, "uncertain")
   assert.equal(run(m).attempts, 4)
 })
+
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex")
+const original = Buffer.from(gif, "base64")
+const reference = Buffer.from(png, "base64")
+const userFiles = new Map([
+  ["sample.png", reference],
+  [".gih-abc123", Buffer.alloc(0)],
+  ["reference-0.png", Buffer.from("unrelated user file")],
+])
+
+// HOME, TMP, the output directory and CODEX_HOME all live in this sandbox.
+// Check before recovery so startup cleanup cannot conceal a leaked reference.
+function leftovers(dir) {
+  for (const [name, bytes] of userFiles) {
+    assert.ok(readFileSync(path.join(dir, name)).equals(bytes), `Unexpected change to ${name}`)
+  }
+  const leaked = []
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const file = path.join(entry.parentPath, entry.name)
+    const name = path.relative(dir, file)
+    if (userFiles.has(name)) continue
+    if (/^(reference-|\.gih-)/.test(entry.name)) {
+      leaked.push(name)
+    } else if (statSync(file, { throwIfNoEntry: false })?.size >= reference.length) {
+      const bytes = readFileSync(file)
+      if (bytes.includes(reference) || bytes.includes(png)) leaked.push(name)
+    }
+  }
+  return leaked
+}
+
+// Wait for evidence of a specific checkpoint, never a guessed time to kill.
+async function waitFor(file, child, ready = () => true) {
+  const deadline = Date.now() + 15000
+  while (!existsSync(file) || !ready()) {
+    if (child) {
+      assert.equal(child.exitCode, null, `Process exited before ${path.basename(file)}`)
+      assert.equal(child.signalCode, null)
+    }
+    assert.ok(Date.now() < deadline, `Timed out waiting for ${path.basename(file)}`)
+    await sleep(10)
+  }
+}
+
+async function crash(phase) {
+  const dir = mkdtempSync(path.join(root, "crash-"))
+  const file = (name) => path.join(dir, name)
+  const cli = (input, expected) => run(input, expected, dir)
+  const m = { ...manifest("crash"), concurrency: 1, preflightRetries: 2, maxTotalRequests: 2 }
+  for (const entry of m.jobs) entry.job.prompt += ` fixture-${entry.id}.`
+  const before = phase === "before"
+  if (before) m.jobs = m.jobs.slice(0, 1)
+  const status = () => cli({ id: m.id, action: "status" })
+  const counts = file(".local/share/gpt-image-hub/usage.json")
+  const savedCount = () => {
+    const { subscription, api } = JSON.parse(readFileSync(counts, "utf8"))
+    assert.equal(api, 0)
+    return subscription
+  }
+  const base = file(`.local/share/gpt-image-hub/batches/${sha256(m.id)}`)
+  const journal = () => JSON.parse(readFileSync(`${base}.json`, "utf8"))
+  const turns = () => readFileSync(file("turns"), "utf8")
+  const outputs = () =>
+    readdirSync(dir)
+      .filter((name) => name.endsWith(".gif"))
+      .sort()
+  fixture(gif, dir)
+  for (const [name, bytes] of userFiles) writeFileSync(file(name), bytes)
+  writeFileSync(file("turns"), "")
+  writeFileSync(file("pause"), phase)
+
+  const options = { ...sandbox(dir), stdio: ["pipe", "ignore", "inherit"] }
+  const runner = spawn(exe, ["batch", "--stdin"], options)
+  const exited = once(runner, "exit")
+  let holder
+  try {
+    runner.stdin.end(JSON.stringify(m))
+    await waitFor(file("ready"), runner)
+    const live = status()
+    assert.equal(live.state, "running")
+    assert.equal(live.inFlight, before ? 0 : 1)
+    assert.equal(live.attempts, before ? 0 : 2)
+    assert.equal(turns(), before ? "" : "ab")
+    cli(m, /already has an active runner/)
+    const liveFiles = leftovers(dir)
+    if (phase === "published") {
+      // Hold only the journal transaction while Codex replies. The output can
+      // appear, but the runner cannot commit its receipt before we kill it.
+      holder = spawn(mock, ["hold-lock", `${base}.lock`], options)
+      await waitFor(file("locked"), holder)
+      await waitFor(counts, runner, () => savedCount() === 2)
+      assert.deepEqual(readFileSync(file("crashb.gif")), original)
+    }
+    assert.equal(runner.kill("SIGKILL"), true)
+    const [code, signal] = await exited
+    assert.ok(signal === "SIGKILL" || (win && Number.isInteger(code) && code !== 0))
+    if (!holder) await waitFor(file("eof"))
+    assert.deepEqual({ live: liveFiles, killed: leftovers(dir) }, { live: [], killed: [] })
+  } finally {
+    if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL")
+    await exited
+    if (holder && holder.exitCode === null && holder.signalCode === null) {
+      holder.stdin.end()
+      assert.equal((await once(holder, "exit"))[0], 0)
+    }
+  }
+  return { m, cli, status, journal, turns, outputs, file, savedCount, dir }
+}
+
+function verifyReceipt(item, file) {
+  assert.equal(item.state, "completed")
+  assert.equal(item.receipt.path, file)
+  assert.equal(item.receipt.sha256, sha256(original))
+  assert.deepEqual(readFileSync(file), original)
+}
+
+test("CLI crash before submission leaves the item queued and consumes no requests", async () => {
+  const { m, cli, status, journal, turns, outputs, file, savedCount, dir } = await crash("before")
+  assert.equal(journal().items[0].state, "queued")
+  const recovered = status()
+  assert.equal(recovered.state, "queued")
+  assert.equal(recovered.attempts, 0)
+  assert.equal(recovered.paidAttempts, 0)
+  assert.equal(turns(), "")
+  assert.deepEqual(outputs(), [])
+  const resume = { ...m, action: "resume", maxTotalRequests: 1 }
+  verifyReceipt(cli(resume).items[0], file("crasha.gif"))
+  assert.equal(cli(resume).attempts, 1)
+  assert.equal(turns(), "a")
+  assert.equal(savedCount(), 1)
+  assert.deepEqual(outputs(), ["crasha.gif"])
+  assert.deepEqual(leftovers(dir), [])
+})
+
+for (const phase of ["submitted", "published"]) {
+  test(`CLI crash with a ${phase} item preserves files and requires an explicit revision`, async () => {
+    const { m, cli, status, journal, turns, outputs, file, savedCount, dir } = await crash(phase)
+    const published = phase === "published"
+    const saved = published ? ["crasha.gif", "crashb.gif"] : ["crasha.gif"]
+    assert.deepEqual(outputs(), saved)
+    assert.equal(savedCount(), saved.length)
+    const snapshot = () =>
+      saved.map((name) => {
+        const { ino, mtimeNs } = statSync(file(name), { bigint: true })
+        assert.deepEqual(readFileSync(file(name)), original)
+        return { ino, mtimeNs }
+      })
+    const prior = snapshot()
+    assert.equal(journal().items[1].state, "submitted")
+    const resume = { ...m, action: "resume" }
+    const revise = { id: m.id, action: "revise", item: "b", revision: 1, job: m.jobs[1].job }
+    for (const result of [status(), cli(m), cli(resume)]) {
+      assert.equal(result.state, "uncertain")
+      assert.equal(result.reason, "interrupted")
+      assert.equal(result.inFlight, 0)
+      assert.equal(result.attempts, 2)
+      assert.equal(result.paidAttempts, 0)
+      assert.deepEqual(
+        result.items.map((item) => item.state),
+        ["completed", "uncertain", "queued"],
+      )
+      verifyReceipt(result.items[0], file("crasha.gif"))
+      assert.equal(result.items[1].receipt, null)
+    }
+    assert.equal(journal().items[1].state, "uncertain")
+    cli(revise, /No request budget remains/)
+    assert.equal(status().items[1].revision, 1)
+    const raised = cli({ ...resume, maxTotalRequests: 3 })
+    assert.equal(raised.attempts, 2)
+    assert.equal(raised.state, "uncertain")
+    assert.equal(turns(), "ab")
+    assert.deepEqual(outputs(), saved)
+
+    const revised = cli(revise)
+    assert.equal(revised.attempts, 3)
+    assert.equal(revised.items[1].revision, 2)
+    assert.deepEqual(revised.items[1].history, [{ revision: 1, state: "uncertain", receipt: null }])
+    const target = published ? "crashb-v2.gif" : "crashb.gif"
+    verifyReceipt(revised.items[1], file(target))
+    assert.equal(cli({ ...resume, maxTotalRequests: 3 }).state, "limited")
+    assert.equal(turns(), "abb")
+    const done = cli({ ...resume, maxTotalRequests: 4 })
+    assert.equal(done.state, "completed")
+    assert.equal(done.paidAttempts, 0)
+    verifyReceipt(done.items[2], file("crashc.gif"))
+    assert.equal(cli({ ...resume, maxTotalRequests: 5 }).attempts, 4)
+    assert.equal(turns(), "abbc")
+    // Usage counts saved images, including a published GIF without a receipt.
+    assert.equal(savedCount(), saved.length + 2)
+    assert.deepEqual(outputs(), [...saved, target, "crashc.gif"].sort())
+    assert.deepEqual(snapshot(), prior)
+    assert.deepEqual(leftovers(dir), [])
+  })
+}
 
 test("unmet native requirements enter review and journals exclude prompts and media", () => {
   const input = { id: "timing", jobs: [{ id: "a", job: { ...job("timing"), frame_duration_ms: 150 } }] }
