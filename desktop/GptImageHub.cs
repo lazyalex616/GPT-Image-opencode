@@ -24,12 +24,15 @@ namespace GptImageHub
         [STAThread]
         static int Main(string[] args)
         {
+#if OFFLINE
+            // The pipe child has no desktop or attached console on a hosted runner.
+            if (args.Length == 1 && args[0] == "--pipe-test") return Preview.PipeTest();
+#endif
             SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 #if OFFLINE
             if (args.Length != 1) return 2;
-            if (args[0] == "--pipe-test") return Preview.PipeTest();
             try { return Preview.Run(args[0]); }
             catch (Exception ex) { Console.Error.WriteLine(ex.GetType().Name + " " + ex.Message); return 1; }
 #else
@@ -258,7 +261,11 @@ namespace GptImageHub
                     }
                     child.WaitForExit();
                     Task.WaitAll(stdout, stderr);
+#if OFFLINE
+                    if (child.ExitCode != 0) throw new InvalidOperationException("UTF-8 pipe fixture exited " + child.ExitCode);
+#else
                     if (child.ExitCode != 0) throw Classify(command);
+#endif
                     if (!requireJson) return new Json();
                     Json result = new JavaScriptSerializer { MaxJsonLength = 65536 }.Deserialize<Json>(stdout.Result);
                     if (result == null) throw new Failure(Ui.T("没有收到有效回执，操作结果尚未确认。","No valid response. The result is unconfirmed."));
@@ -1270,10 +1277,16 @@ namespace GptImageHub
             using (var bytes = new MemoryStream())
             {
                 Console.OpenStandardInput().CopyTo(bytes);
-                if (!bytes.ToArray().SequenceEqual(new UTF8Encoding(false).GetBytes(Fixture))) return 1;
+                // The .NET Framework process writer may emit its own preamble
+                // before BaseStream is exposed on UTF-8 Windows hosts.
+                byte[] raw = bytes.ToArray();
+                int offset = raw.Take(3).SequenceEqual(Encoding.UTF8.GetPreamble()) ? 3 : 0;
+                if (!raw.Skip(offset).SequenceEqual(new UTF8Encoding(false).GetBytes(Fixture))) return 1;
             }
-            Console.OutputEncoding = new UTF8Encoding(false);
-            Console.WriteLine("{\"marker\":\"通过\"}");
+            // Setting Console.OutputEncoding changes the code page and can fail
+            // when stdout is only a redirected pipe. Match the raw Rust output.
+            byte[] result = new UTF8Encoding(false).GetBytes("{\"marker\":\"通过\"}\n");
+            using (Stream output = Console.OpenStandardOutput()) output.Write(result,0,result.Length);
             return 0;
         }
 

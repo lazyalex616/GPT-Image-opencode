@@ -107,9 +107,13 @@ fn bounded(mut reader: impl Read, max: u64) -> Result<Zeroizing<String>> {
     let mut buf = Zeroizing::new(String::new());
     reader
         .by_ref()
-        .take(max + 1)
+        .take(max + 4)
         .read_to_string(&mut buf)
         .context("Expected UTF-8 input.")?;
+    // Some UTF-8 Windows hosts add a preamble to redirected stdin.
+    if buf.starts_with('\u{feff}') {
+        buf.drain(..3);
+    }
     ensure!(buf.len() as u64 <= max, "Input too large.");
     Ok(buf)
 }
@@ -123,7 +127,7 @@ impl Input {
             None => Box::new(io::stdin().lock()),
         };
         let buf = bounded(source, 256 * 1024)?;
-        let job: Job = serde_json::from_str(buf.trim_start_matches('\u{feff}')).map_err(|_| {
+        let job: Job = serde_json::from_str(&buf).map_err(|_| {
             anyhow::anyhow!(
                 "Invalid job. Provide prompt, out and supported options in one JSON object."
             )
@@ -247,5 +251,23 @@ fn main() -> ExitCode {
             eprintln!("{e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded;
+    #[test]
+    fn only_one_optional_utf8_preamble_is_removed_before_applying_the_limit() {
+        assert_eq!(
+            bounded("\u{feff}中文".as_bytes(), 6).unwrap().as_str(),
+            "中文"
+        );
+        assert!(bounded("\u{feff}中文".as_bytes(), 5).is_err());
+        assert!(bounded("abc".as_bytes(), 2).is_err());
+        assert_eq!(
+            bounded("\u{feff}\u{feff}x".as_bytes(), 4).unwrap().as_str(),
+            "\u{feff}x"
+        );
     }
 }
