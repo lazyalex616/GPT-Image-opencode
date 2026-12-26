@@ -48,6 +48,7 @@
     "python/requirements.txt",
     "python/requirements-flow.txt",
     "win32-x64/dist",
+    "win32-arm64/dist",
     "linux-x64/dist",
     "linux-arm64/dist",
     "darwin-x64/dist",

@@ -22,8 +22,23 @@ import {
   AlertCircle,
   Terminal,
 } from "lucide-react"
-import { allowance, eligible, estimate, language, mergeSettings, models, repairable, targets } from "./state.ts"
-import type { Config, Language, Quota, Status, Target, Task } from "./state.ts"
+import {
+  accountState,
+  afterLanguageSave,
+  periodLabel,
+  refreshAfter,
+  settle,
+  taskPage,
+  allowance,
+  eligible,
+  estimate,
+  language,
+  mergeSettings,
+  models,
+  repairable,
+  targets,
+} from "./state.ts"
+import type { Config, Language, Quota, Status, Target, TaskList } from "./state.ts"
 import "./style.css"
 
 type Platform = { os: string; arch: string; version: string }
@@ -60,7 +75,8 @@ function App() {
     [status, setStatus] = useState<Status>()
   const [agents, setAgents] = useState<Target[]>(),
     [quota, setQuota] = useState<Quota>()
-  const [tasks, setTasks] = useState<Task[]>(),
+  const [tasks, setTasks] = useState<TaskList | null>(),
+    [taskIndex, setTaskIndex] = useState(0),
     [selected, setSelected] = useState<string[]>([])
   const [receipts, setReceipts] = useState<Report[]>([])
   const [caps, setCaps] = useState<Caps>()
@@ -115,6 +131,10 @@ function App() {
       PRICE: t("设置预算前请先填写单次预估费用。", "Set an estimated unit cost before using a budget."),
       NO_CLI: t("找不到配套的命令行程序。", "The companion CLI is missing."),
       TIMEOUT: t("请求超时，请先刷新确认状态。", "Request timed out. Refresh to check the result."),
+      LOGIN_FAILED: t(
+        "登录未完成，请检查终端权限和官方客户端后重试。",
+        "Sign-in failed. Check terminal permissions and the official client, then retry.",
+      ),
       INVALID_INPUT: t("请检查输入内容。", "Check the input values."),
       FAILED: t("操作未完成，请检查命令行工具和账号状态。", "Operation failed. Check the CLI and account status."),
       EXPORT_FAILED: t("导出失败，请选择可写的空目录。", "Export failed. Choose a writable, empty directory."),
@@ -154,42 +174,50 @@ function App() {
     })
     setAgents(targets(data.targets))
   }
+  const taskView = taskPage(tasks, taskIndex)
   async function loadTasks() {
-    const data = await call<{ tasks: Task[] }>("tasks").catch((e) => {
-      setTasks(undefined)
+    try {
+      const data = await call<TaskList>("tasks")
+      setTasks({ ...data, tasks: data.tasks.sort((a, b) => b.updatedAt - a.updatedAt) })
+    } catch (e) {
+      setTasks(null)
       throw e
-    })
-    setTasks(data.tasks.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100))
+    }
   }
+  async function loadStatus() {
+    try {
+      setStatus(await call<Status>("status"))
+    } catch (e) {
+      setStatus(undefined)
+      throw e
+    }
+  }
+  async function loadQuota() {
+    try {
+      setQuota(await call<Quota>("quota"))
+    } catch (e) {
+      setQuota(undefined)
+      throw e
+    }
+  }
+  const read = { scan, status: loadStatus, quota: loadQuota, clearCatalog: () => setCatalog(undefined) }
   function refresh() {
     void run(async () => {
       setReceipts([])
       setCaps(undefined)
       setCatalog(undefined)
       setUpdate(undefined)
-      const results = await Promise.allSettled([
+      await settle([
         call<Platform>("platform").then(setHost),
         call<Config>("settings").then((p) => {
           setPref(p)
           setDraft(p)
         }),
         scan(),
-        call<Status>("status")
-          .then(setStatus)
-          .catch((e) => {
-            setStatus(undefined)
-            throw e
-          }),
+        loadStatus(),
         loadTasks(),
-        call<Quota>("quota")
-          .then(setQuota)
-          .catch((e) => {
-            setQuota(undefined)
-            throw e
-          }),
+        loadQuota(),
       ])
-      const failed = results.find((r) => r.status === "rejected")
-      if (failed) throw failed.reason
     })
   }
   useEffect(() => {
@@ -227,7 +255,14 @@ function App() {
       : status.subscription
         ? t("已登录", "Connected")
         : t("未登录", "Not connected")
-  const key = !status ? unknown : status.apiKey ? t("已配置", "Configured") : t("未配置", "Not configured")
+  const account = accountState(status)
+  const key = !status
+    ? unknown
+    : account.api === "invalid"
+      ? t("密钥不可用", "Invalid key")
+      : status.apiKey
+        ? t("已配置", "Configured")
+        : t("未配置", "Not configured")
   const remaining = exact ? fmt(exact.remaining) : lowest == null ? "—" : lowest + "%"
   const labels = exact ? t("剩余生图次数", "Images left") : t("共享额度剩余", "Shared allowance left")
   const reason = (id: string) =>
@@ -250,7 +285,7 @@ function App() {
   async function deploy(action: "deploy" | "repair", ids: string[]) {
     const data = await call<{ results: Report[] }>(action, { targets: ids })
     setReceipts(data.results)
-    await scan()
+    await refreshAfter(action, read)
     const ok = data.results.filter((r) => r.success).length
     setNotice({ bad: ok !== ids.length, msg: t("处理成功 ", "Completed ") + ok + " / " + ids.length })
   }
@@ -258,8 +293,9 @@ function App() {
     if (!pref) return
     const merged = mergeSettings(pref, await call<Config>("settings"), next, langOnly)
     const saved = await call<Config>("saveSettings", merged)
-    setPref(saved)
-    setDraft(langOnly && draft ? { ...draft, language: saved.language } : saved)
+    const state = langOnly && draft ? afterLanguageSave(pref, draft, saved) : { pref: saved, draft: saved }
+    setPref(state.pref)
+    setDraft(state.draft)
     if (!langOnly) done(t("已保存生图设置。", "Image defaults saved."))
   }
   const go = (n: number) => {
@@ -348,13 +384,44 @@ function App() {
   const unavailable = t("不可用", "Unavailable")
   const onWindows = host?.os === "windows" && status?.credentialStore !== "none"
   const editKey = onWindows && status && status.keySource !== "environment"
+  const accountUnknown = t("无法读取连接状态，请刷新后重试。", "Connection status unavailable. Refresh and retry.")
+  const loginHint = {
+    unknown: accountUnknown,
+    pending: t("请先在终端中完成登录，然后刷新。", "Sign-in is pending. Finish in the terminal, then refresh."),
+    failed: t(
+      "上次登录失败，请检查官方客户端后重试。",
+      "Last sign-in failed. Check the official client and try again.",
+    ),
+    connected: t("已通过官方 Codex 客户端连接。", "Connected through the official Codex client."),
+    missing: t("请安装官方 Codex 客户端，然后刷新。", "Install the official Codex client, then refresh."),
+    retry: t(
+      "无法确认登录状态，请检查官方 Codex 客户端后刷新。",
+      "Could not verify sign-in. Check the official Codex client and refresh.",
+    ),
+    ready: t("使用官方设备码登录。完成后刷新页面。", "Use device sign-in and refresh when finished."),
+  }[account.login]
+  const keyHint = !status
+    ? accountUnknown
+    : account.api === "invalid"
+      ? t(
+          "环境变量 GPT_IMAGE_HUB_API_KEY 中的密钥不可用。请先修正或移除该变量。",
+          "GPT_IMAGE_HUB_API_KEY is invalid. Correct or unset it before continuing.",
+        )
+      : account.api === "environment"
+        ? t("当前使用环境变量 GPT_IMAGE_HUB_API_KEY。", "Using GPT_IMAGE_HUB_API_KEY from the environment.")
+        : editKey
+          ? t("密钥保存在 Windows 凭据管理器。", "Keys are kept in Windows Credential Manager.")
+          : t(
+              "如需启用，请在启动应用前设置环境变量 GPT_IMAGE_HUB_API_KEY。",
+              "Set GPT_IMAGE_HUB_API_KEY in the environment before launching the app to enable access.",
+            )
   async function saveKey() {
     const input = keyField.current
     if (!input?.value.trim()) return
     const key = input.value.trim()
     input.value = ""
     await call("setKey", { key, replace: !!status?.storedKey })
-    setStatus(await call<Status>("status"))
+    await refreshAfter("setKey", read)
     done(t("已保存项目密钥。", "Project key saved."))
   }
   return (
@@ -531,24 +598,22 @@ function App() {
               <section>
                 <div className="row">
                   <h2>ChatGPT</h2>
-                  {badge(sub, status?.subscription)}
+                  {badge(sub, account.login === "connected")}
                 </div>
-                <p>
-                  {status?.subscription
-                    ? t("已通过官方 Codex 客户端连接。", "Connected through the official Codex client.")
-                    : status?.codexInstalled
-                      ? t("使用官方设备码登录。完成后刷新页面。", "Use device sign-in and refresh when finished.")
-                      : t(
-                          "请安装官方 Codex 客户端，然后刷新。",
-                          "Install the official Codex client, then refresh.",
-                        )}
-                </p>
+                <p>{loginHint}</p>
                 <button
                   className="primary"
-                  disabled={busy || !status?.codexInstalled || status.subscription || status.statusError}
+                  disabled={busy || !["ready", "failed"].includes(account.login)}
                   onClick={() =>
                     run(async () => {
-                      await call("login")
+                      const reply = await call<{ subscription?: boolean }>("login")
+                      if (reply.subscription) {
+                        await refreshAfter("login", read)
+                        return
+                      }
+                      setStatus((previous) =>
+                        previous ? { ...previous, loginPending: true, loginFailed: false } : previous,
+                      )
                       done(t("请在新窗口中完成登录，然后刷新。", "Finish sign-in in the new window and refresh."))
                     })
                   }
@@ -564,17 +629,7 @@ function App() {
                 </div>
                 <p>
                   {t("API 用量单独计费。", "API usage is billed separately. ")}
-                  {editKey
-                    ? t("密钥保存在 Windows 凭据管理器。", "Keys are kept in Windows Credential Manager.")
-                    : status?.keySource === "environment"
-                      ? t(
-                          "当前使用环境变量 GPT_IMAGE_HUB_API_KEY。",
-                          "Using GPT_IMAGE_HUB_API_KEY from the environment.",
-                        )
-                      : t(
-                          "如需启用，请在启动应用前设置环境变量 GPT_IMAGE_HUB_API_KEY。",
-                          "Set GPT_IMAGE_HUB_API_KEY in the environment before launching the app to enable access.",
-                        )}
+                  {keyHint}
                 </p>
                 {editKey && (
                   <form
@@ -605,7 +660,10 @@ function App() {
                     <button
                       disabled={busy}
                       onClick={() =>
-                        run(async () => setCatalog((await call<{ models: string[] }>("models")).models))
+                        run(async () => {
+                          setCatalog(undefined)
+                          setCatalog((await call<{ models: string[] }>("models")).models)
+                        })
                       }
                     >
                       {t("查询 API 模型", "List API models")}
@@ -732,7 +790,7 @@ function App() {
                 {periods.map((p, i) => (
                   <div className="period" key={i}>
                     <div className="row">
-                      <strong>{p.windowDurationMins / 60} h</strong>
+                      <strong>{periodLabel(p) ?? t("额度窗口 ", "Window ") + (i + 1)}</strong>
                       {p.remainingPercent}%<span className="spacer" />
                       <small>{p.resetsAt ? reset(p.resetsAt) : ""}</small>
                     </div>
@@ -767,15 +825,46 @@ function App() {
               </section>
               <section>
                 <h2>{t("最近批次", "Recent batches")}</h2>
-                <p>
-                  {tasks?.length
-                    ? t(
-                        "暂停或取消只会停止后续请求。在原项目中通过 Agent 继续。",
-                        "Pause and cancel stop future requests. Resume in the original agent project.",
-                      )
-                    : t("暂无批次，请在 Agent 里发起任务。", "No batches yet. Start one from your agent.")}
-                </p>
-                {tasks?.map((job) => (
+                {tasks === undefined && <p>{t("正在读取批次…", "Loading batches…")}</p>}
+                {tasks === null && (
+                  <p role="alert">
+                    {t("无法读取批次记录，请刷新后重试。", "Could not load batch history. Refresh and retry.")}
+                  </p>
+                )}
+                {taskView.unreadable > 0 && (
+                  <p role="alert">
+                    {t("无法读取的批次记录数量 ", "Unreadable batch records ")}
+                    {taskView.unreadable}
+                  </p>
+                )}
+                {taskView.empty && (
+                  <p>{t("暂无批次，请在 Agent 里发起任务。", "No batches yet. Start one from your agent.")}</p>
+                )}
+                {taskView.total > 0 && (
+                  <p>
+                    {t(
+                      "暂停或取消只会停止后续请求。在原项目中通过 Agent 继续。",
+                      "Pause and cancel stop future requests. Resume in the original agent project.",
+                    )}
+                  </p>
+                )}
+                {taskView.pages > 1 && (
+                  <div className="row">
+                    <button disabled={!taskView.page} onClick={() => setTaskIndex(taskView.page - 1)}>
+                      {t("上一页", "Previous")}
+                    </button>
+                    <small>
+                      {taskView.page + 1} / {taskView.pages} · {taskView.total} {t("个批次", "batches")}
+                    </small>
+                    <button
+                      disabled={taskView.page + 1 >= taskView.pages}
+                      onClick={() => setTaskIndex(taskView.page + 1)}
+                    >
+                      {t("下一页", "Next")}
+                    </button>
+                  </div>
+                )}
+                {taskView.rows.map((job) => (
                   <div className="row line" key={job.id}>
                     <div className="flow">
                       <strong>{job.id}</strong>
@@ -881,8 +970,7 @@ function App() {
                         ),
                         async () => {
                           const r = await call<{ removed: boolean }>("uninstall", { confirm: true })
-                          await scan()
-                          setStatus(await call<Status>("status"))
+                          await refreshAfter("uninstall", read)
                           done(
                             r.removed
                               ? t("已移除共享技能。", "Shared skill removed.")

@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && 'public' || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -156,7 +156,7 @@ jobs:
       - name: Package Linux installers
         if: runner.os == 'Linux'
         working-directory: desktop/app
-        run: npm run tauri -- bundle --ci --bundles deb,rpm,appimage
+        run: npm run tauri -- bundle --ci --verbose --bundles deb,rpm,appimage
       - name: Verify desktop installers
         run: node scripts/collect-desktop.mjs
       - name: Archive the original Windows manager
@@ -234,20 +234,34 @@ jobs:
           sha256sum --strict --check SHA256SUMS
           tag="v$VERSION"
           sha=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq .sha)
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "::error::Release already exists. Published files are immutable in this workflow."
-            exit 1
-          fi
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$sha" ]]
           fi
           if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
             [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$sha" ]]
           fi
-          gh release create "$tag" --target "$sha" --draft --title "GPT-Image Hub $VERSION" --generate-notes --notes "Desktop installers for Windows, macOS and Linux. Use the matching CPU architecture. Treat Windows or macOS builds without a verified publisher as test builds. See [installation and signing](https://github.com/$GH_REPO/blob/$tag/desktop/README.md)."
-          gh release upload "$tag" ./*
           sha256sum SHA256SUMS > "$RUNNER_TEMP/expected"
           cat SHA256SUMS >> "$RUNNER_TEMP/expected"
+          if existing=$(gh release view "$tag" --json isDraft,targetCommitish,assets 2>/dev/null); then
+            jq -e --arg sha "$sha" '.isDraft and .targetCommitish == $sha' <<<"$existing" >/dev/null || {
+              echo "::error::Refusing to modify a published release or an unrelated draft."
+              exit 1
+            }
+            jq -r '.assets[] | [(.digest|sub("^sha256:";"")),.name]|join("  ")' <<<"$existing" > "$RUNNER_TEMP/present"
+            if grep -Fxv -f "$RUNNER_TEMP/expected" "$RUNNER_TEMP/present"; then
+              echo "::error::Unexpected asset in draft. Inspect the draft before resuming."
+              exit 1
+            fi
+          else
+            gh release create "$tag" --target "$sha" --draft --title "GPT-Image Hub $VERSION" --generate-notes --notes "Desktop installers for Windows, macOS and Linux. Use the matching CPU architecture. Treat Windows or macOS builds without a verified publisher as test builds. See [installation and signing](https://github.com/$GH_REPO/blob/$tag/desktop/README.md)."
+            : > "$RUNNER_TEMP/present"
+          fi
+          # Never replace existing files. A retry uploads only missing assets from the same build.
+          mapfile -t missing < <(comm -23 <(sort "$RUNNER_TEMP/expected") <(sort "$RUNNER_TEMP/present") | cut -c 67-)
+          if (( ${#missing[@]} )); then
+            gh release upload "$tag" "${missing[@]}"
+          fi
           gh release view "$tag" --json assets --jq '.assets[] | [(.digest|sub("^sha256:";"")),.name]|join("  ")' > "$RUNNER_TEMP/actual"
           diff <(sort "$RUNNER_TEMP/expected") <(sort "$RUNNER_TEMP/actual")
           gh release edit "$tag" --draft=false --latest
+          [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$sha" ]]

@@ -2,7 +2,7 @@
 
 Generate and edit images with your ChatGPT subscription in OpenCode. Keep originals, resume batches, compare revisions and export stills or animations locally.
 
-[Full guide](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.0.2/README.md) · [Chinese guide](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.0.2/README.zh-CN.md) · [Release archives](https://github.com/lazyalex616/GPT-Image-opencode/releases/tag/v1.0.2)
+[Full guide](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.1.0/README.md) · [Chinese guide](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.1.0/README.zh-CN.md) · [Release archives](https://github.com/lazyalex616/GPT-Image-opencode/releases/tag/v1.1.0)
 
 ## Install in OpenCode 2
 
@@ -16,17 +16,17 @@ Add `gpt-image-opencode@latest` to the `plugins` array in `opencode.jsonc`. Keep
 
 Reload OpenCode and verify `gpt-image-opencode` in `opencode plugin list`. For generation, use `/connect` with an OpenAI Codex browser or device code login that has image access. Token sharing alone does not grant image access. Generation and edits consume subscription allowance. Model, quality, native resolution and native GIF availability depend on the service.
 
-The npm package bundles the five v1.0.2 builds: Windows x64, Linux x64/arm64 (glibc), and macOS x64/arm64. The plugin selects the build for the running process. No install script, additional binary download, Rust toolchain or local GPU is required.
+The npm package bundles the six v1.1.0 builds for Windows x64/arm64, Linux x64/arm64 (glibc), and macOS x64/arm64. The plugin selects the build for the running process. No install script, additional binary download, Rust toolchain or local GPU is required.
 
 ## Tools
 
 - `gpt_imagegen` generates a still or edits it using up to five references. Ask for a transparent cutout or set `requireNative` to verify the actual response before converting.
-- `gpt_image_batch` processes a series and keeps a local journal. Use `maxCalls: 0` to preflight, then `maxCalls: 1` for a pilot. Keep the original PNGs and [review uncertain submissions](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.0.2/docs/batch-roadmap.md) before continuing.
+- `gpt_image_batch` processes a series and keeps a local journal. Use `maxCalls: 0` to preflight, then `maxCalls: 1` for a pilot. Keep the original PNGs and [review uncertain submissions](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.1.0/docs/batch-roadmap.md) before continuing.
 - `gpt_image_review` compares existing stills, checks GIF timing and inspects sprite grids locally. Review flags are hints.
 - `gpt_image_convert` exports PNG, JPEG and WebP at exact dimensions. A resized 4K export does not establish native 4K resolution.
-- `gpt_imagegen_gif` requests a native GIF or assembles local frames. [Optional Python tools](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.0.2/python/README.md) add GIF retiming and optical-flow interpolation. Set `pythonPath` to an isolated interpreter and `ffmpegPath` to a local FFmpeg executable for video export.
+- `gpt_imagegen_gif` requests a native GIF or assembles local frames. [Optional Python tools](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.1.0/python/README.md) add GIF retiming and optical-flow interpolation. Set `pythonPath` to an isolated interpreter and `ffmpegPath` to a local FFmpeg executable for video export.
 
-## New in 1.0.2
+## New in 1.1.0
 
 The separate Hub manager now starts every scan with no agents selected. Codex and ChatGPT are excluded from deployment. You can still sign in through the official Codex client to use your subscription from supported agents. If the old manager cannot update, open the new version and select your agents again.
 
@@ -36,7 +36,7 @@ Hub keeps reference images in memory and waits for a validated result before sta
 
 ## Hub 1.0 features
 
-The optional Hub bridge accepts reference roles, literal text, native verification and paid edit masks. The separate Hub CLI supports shared resumable batches and review. Subscription jobs use composition ratios. The renderer picks the source pixels. For cross-agent setup, get the separate [GPT-Image Hub download](https://github.com/lazyalex616/GPT-Image-opencode/releases/tag/v1.0.2). The Windows manager deploys the Skill and CLI and reports usage. Point `GPT_IMAGE_HUB_BIN` at the trusted absolute CLI path before starting OpenCode to opt in to the additional `gpt_image_hub` tool. Existing installations keep five tools. The [Hub guide](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.0.2/hub/README.md) explains subscription and optional paid access.
+The optional Hub bridge accepts reference roles, literal text, native verification and paid edit masks. The separate Hub CLI supports shared resumable batches and review. Subscription jobs use composition ratios. The renderer picks the source pixels. For cross-agent setup, get the separate [GPT-Image Hub download](https://github.com/lazyalex616/GPT-Image-opencode/releases/tag/v1.1.0). The desktop manager deploys the Skill and CLI and reports usage. Point `GPT_IMAGE_HUB_BIN` at the trusted absolute CLI path before starting OpenCode to opt in to the additional `gpt_image_hub` tool. Existing installations keep five tools. The [Hub guide](https://github.com/lazyalex616/GPT-Image-opencode/blob/v1.1.0/hub/README.md) explains subscription and optional paid access.
 
 ## Review and recovery
 

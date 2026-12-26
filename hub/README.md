@@ -1,10 +1,10 @@
 # GPT-Image Hub
 
-Install the tools once, then ask your local agent to generate or edit an image. You can close the Windows manager when setup is complete. The Rust CLI checks requests, routes them through the selected account and verifies saved files. The existing five OpenCode tools keep their own subscription session and support batches, history and conversions.
+Install the tools once, then ask your local agent to generate or edit an image. You can close the manager when setup is complete. The Rust CLI checks requests, routes them through the selected account and verifies saved files. The existing five OpenCode tools keep their own subscription session and support batches, history and conversions.
 
 ## Quick start
 
-1. The Windows manager follows your Windows display language. Chinese locales use Simplified Chinese. Other locales use English. Keep the three executables together and open **GPT-Image-Hub-Desktop.exe**. Under **Accounts / 账号连接** check your Codex sign-in or configure an optional OpenAI project key. An installed official Codex desktop or CLI with image support is needed for subscription use.
+1. Choose the desktop installer for your CPU from [Releases](https://github.com/lazyalex616/GPT-Image-opencode/releases/latest). The Windows ZIP includes the original manager (`GPT-Image-Hub-Desktop.exe`). Keep all three executables together. On macOS and Linux, the Hub tarball contains just the CLI and engine. Under **Accounts / 账号连接**, check your existing ChatGPT login. Subscription access uses the official Codex client. API access is optional.
 2. Open **Agents / Agent 部署**. All checkboxes start clear. Select the clients you want, then click **Install / 安装所选** or **Update / 更新所选**. All compatible agents that read the same directory may see the skill. Existing sessions stay open.
 3. In a new agent chat, ask “Use GPT-Image Hub to draw an orange lantern as a transparent PNG and save it as lantern.png.” The client needs permission to run local commands. **已部署** means the files are present. The host controls skill discovery, trust and tool use.
 4. **Usage / 额度与用量** shows the plan, remaining percentages and reset times that the official client reports. [Pro images count against shared usage](https://help.openai.com/en/articles/11084440-images-in-chatgpt). The shared allowance is rolling out to Plus. There is no reliable conversion to a number of images. Statistics only count files saved through this Hub since counting was installed. The counters contain a local date and totals, with no prompts, paths or identifiers.

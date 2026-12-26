@@ -1,4 +1,30 @@
-# GPT-Image Hub manager for Windows
+# GPT-Image Hub desktop
+
+[Download the latest build](https://github.com/lazyalex616/GPT-Image-opencode/releases/latest). Choose one installer for your operating system and CPU. Check its SHA256 against the accompanying `SHA256SUMS`. Unsigned Windows installers and ad-hoc signed Mac builds are for testing. They can trigger publisher warnings.
+
+| Platform | Intel/AMD  | ARM          | Install                                                                              |
+| -------- | ---------- | ------------ | ------------------------------------------------------------------------------------ |
+| Windows  | win32-x64  | win32-arm64  | Choose the EXE or MSI. Both include the same tools.                                  |
+| macOS    | darwin-x64 | darwin-arm64 | Open the DMG and copy GPT-Image Hub into Applications.                               |
+| Linux    | linux-x64  | linux-arm64  | Use DEB or RPM for your distribution, or mark the AppImage executable before launch. |
+
+The Tauri 2 app in `app/` uses React and TypeScript. Its Rust bridge only invokes predefined actions on the bundled Hub CLI. The original Windows Forms manager and the new app use the same account, settings, usage and batch formats. Both can be closed after setup. Image creation stays inside your agent.
+
+- **Settings** follows system appearance and display language until you choose light or dark, English or Simplified Chinese. The language setting is shared with the portable manager.
+- **Accounts** opens the official Codex device login in a terminal on request. A terminal and the official client are required. Refresh after signing in. Windows can store an optional project key in Credential Manager. On macOS and Linux, the CLI uses `GPT_IMAGE_HUB_API_KEY` inherited at launch. Login codes and keys are never included in exported skills.
+- **Agents** starts with no selection. Choose clients and click **Install or update**. Some clients need manual import. **Export skill** writes a portable directory with the matching binaries. Codex and ChatGPT are excluded as deployment targets.
+- **Image defaults** sets the route and budget. **Activity** shows reported quota, saved files and batch status. The app can pause or cancel pending work. Resume in the original project through your agent.
+- **Check for updates** checks the latest version. Use the release link to get the desktop installer. Replacing the desktop app does not restart running agents.
+
+### Appearance
+
+Sample data in the light and dark previews illustrates the interface. The displayed percentages are shared account usage.
+
+| Light · 简体中文                     | Dark · English                     |
+| ------------------------------------ | ---------------------------------- |
+| ![Light overview](preview-light.png) | ![Dark overview](preview-dark.png) |
+
+## Original Windows portable manager
 
 This small Windows Forms app manages agent installation, credentials and usage. Image requests stay in your chosen agent. You can close the manager after setup.
 

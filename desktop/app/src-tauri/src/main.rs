@@ -49,19 +49,75 @@ fn staged(app: &tauri::AppHandle, cli: &Path) -> Result<Option<tempfile::TempDir
     Ok(Some(dir))
 }
 
+#[cfg(unix)]
+fn desktop_path() -> Result<std::ffi::OsString> {
+    // Desktop launchers can omit package-manager paths. Sign-in and account
+    // inspection must resolve the same Codex executable.
+    let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|d| d.is_absolute())
+        .collect();
+    dirs.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    if let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".bun/bin"));
+    }
+    env::join_paths(dirs).map_err(|_| FAILED)
+}
+
+const LOGIN_FAILED: &str = "LOGIN_FAILED";
+// A slow device login can outlive the IPC call. Keep its handle to prevent
+// duplicate windows and to check for a later failure on the next refresh.
+struct PendingLogin {
+    child: tokio::process::Child,
+    started: std::time::Instant,
+}
+
+static LOGIN: tokio::sync::Mutex<Option<PendingLogin>> = tokio::sync::Mutex::const_new(None);
+
+fn login_result(success: Option<bool>, direct: bool) -> Result<Value> {
+    if success == Some(false) {
+        return Err(LOGIN_FAILED);
+    }
+    // Only a directly launched Hub CLI confirms the account before exiting.
+    // Terminal launchers can exit while the user is still signing in.
+    Ok(json!({"started":true, "subscription":direct && success == Some(true)}))
+}
+
+fn poll_login(child: &mut Option<PendingLogin>) -> Option<bool> {
+    let login = child.as_mut()?;
+    let success = match login.child.try_wait() {
+        Ok(Some(status)) => status.success(),
+        // Release a persistent terminal after the CLI device-code deadline,
+        // without closing any external window or terminating a user process.
+        Ok(None) if login.started.elapsed() < Duration::from_secs(915) => return None,
+        _ => false,
+    };
+    *child = None;
+    Some(success)
+}
+
 // "login" deliberately requires a real terminal. Only the official client
 // displays the challenge. The webview never receives codes or terminal output.
-fn login(cli: &Path) -> Result<Value> {
-    use std::process::Command;
+async fn login(cli: &Path) -> Result<Value> {
+    let mut pending = LOGIN.lock().await;
+    if let Some(success) = poll_login(&mut pending) {
+        return login_result(Some(success), cfg!(windows));
+    }
+    if pending.is_some() {
+        return login_result(None, false);
+    }
     #[cfg(windows)]
-    let mut child = {
-        use std::os::windows::process::CommandExt;
-        Command::new(cli)
-            .arg("login")
-            .creation_flags(0x10) // CREATE_NEW_CONSOLE
-            .spawn()
-            .map_err(|_| FAILED)?
-    };
+    let mut child = Command::new(cli)
+        .arg("login")
+        .creation_flags(0x10) // CREATE_NEW_CONSOLE
+        .spawn()
+        .map_err(|_| LOGIN_FAILED)?;
     #[cfg(target_os = "macos")]
     let mut child = Command::new("/usr/bin/osascript")
         .args([
@@ -70,37 +126,62 @@ fn login(cli: &Path) -> Result<Value> {
             "-e",
             "set exePath to quoted form of (item 1 of argv)",
             "-e",
-            "tell application \"Terminal\" to do script exePath & \" login\"",
+            "set searchPath to quoted form of (item 2 of argv)",
+            "-e",
+            "set launchLine to \"PATH=\" & searchPath & \" \" & exePath & \" login\"",
+            "-e",
+            "tell application \"Terminal\" to do script launchLine",
             "-e",
             "tell application \"Terminal\" to activate",
             "-e",
             "end run",
         ])
         .arg(cli)
+        .arg(desktop_path()?)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
-        .map_err(|_| FAILED)?;
+        .map_err(|_| LOGIN_FAILED)?;
     #[cfg(target_os = "linux")]
-    let mut child = [
-        ("/usr/bin/x-terminal-emulator", "-e"),
-        ("/usr/bin/gnome-terminal", "--"),
-        ("/usr/bin/konsole", "-e"),
-        ("/usr/bin/xfce4-terminal", "-x"),
-        ("/usr/bin/xterm", "-e"),
-    ]
-    .into_iter()
-    .find_map(|(bin, flag)| {
-        Command::new(bin)
-            .arg(flag)
-            .arg(cli)
-            .arg("login")
-            .spawn()
-            .ok()
-    })
-    .ok_or(FAILED)?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(json!({"started":true}))
+    let mut child = {
+        let path = desktop_path()?;
+        [
+            ("/usr/bin/x-terminal-emulator", "-e"),
+            ("/usr/bin/gnome-terminal", "--"),
+            ("/usr/bin/konsole", "-e"),
+            ("/usr/bin/xfce4-terminal", "-x"),
+            ("/usr/bin/xterm", "-e"),
+        ]
+        .into_iter()
+        .find_map(|(bin, flag)| {
+            Command::new(bin)
+                .env("PATH", &path)
+                .arg(flag)
+                .arg(cli)
+                .arg("login")
+                .spawn()
+                .ok()
+        })
+        .ok_or(LOGIN_FAILED)?
+    };
+    let seconds = if cfg!(target_os = "macos") { 90 } else { 8 };
+    match timeout(Duration::from_secs(seconds), child.wait()).await {
+        Ok(exit) => login_result(
+            Some(exit.map_err(|_| LOGIN_FAILED)?.success()),
+            cfg!(windows),
+        ),
+        // macOS can still be asking permission to control Terminal. Do not
+        // report that the login window opened if the launcher timed out.
+        Err(_) if cfg!(target_os = "macos") => Err("TIMEOUT"),
+        Err(_) => {
+            *pending = Some(PendingLogin {
+                child,
+                started: std::time::Instant::now(),
+            });
+            login_result(None, false)
+        }
+    }
 }
 
 async fn execute(
@@ -130,26 +211,7 @@ async fn execute(
     #[cfg(windows)]
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     #[cfg(unix)]
-    {
-        // Finder and desktop launchers may omit package-manager locations.
-        let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|d| d.is_absolute())
-            .collect();
-        dirs.extend([
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-        ]);
-        if let Some(home) = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
-            dirs.push(home.join(".local/bin"));
-            dirs.push(home.join(".bun/bin"));
-        }
-        if let Ok(path) = env::join_paths(dirs) {
-            command.env("PATH", path);
-        }
-    }
+    command.env("PATH", desktop_path()?);
     let mut child = command.spawn().map_err(|_| NO_CLI)?;
     if let Some(input) = req.stdin {
         let mut pipe = child.stdin.take().ok_or(FAILED)?;
@@ -191,7 +253,7 @@ async fn hub(app: tauri::AppHandle, action: Action, input: Option<Value>) -> Res
                 open::that_detached(LATEST).map_err(|_| FAILED)?;
                 return Ok(json!({"ok":true}));
             }
-            Action::Login => return login(&sidecar("gpt-image-hub")?),
+            Action::Login => return login(&sidecar("gpt-image-hub")?).await,
             _ => {}
         }
     }
@@ -227,6 +289,14 @@ async fn hub(app: tauri::AppHandle, action: Action, input: Option<Value>) -> Res
     .await
     .map_err(|_| "TIMEOUT")??;
     if action == Action::Status {
+        let mut pending = LOGIN.lock().await;
+        let failed = poll_login(&mut pending) == Some(false);
+        let signed_in = reply["subscription"] == true;
+        if signed_in {
+            *pending = None;
+        }
+        reply["loginPending"] = json!(!signed_in && pending.is_some());
+        reply["loginFailed"] = json!(!signed_in && failed);
         reply["credentialStore"] = json!(if cfg!(windows) { "windows" } else { "none" });
     }
     Ok(reply)
@@ -249,4 +319,29 @@ fn main() {
         .invoke_handler(tauri::generate_handler![hub])
         .run(tauri::generate_context!())
         .expect("Could not start GPT-Image Hub");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_success_is_not_account_confirmation() {
+        assert_eq!(
+            login_result(Some(true), false).unwrap()["subscription"],
+            false
+        );
+        assert_eq!(login_result(None, true).unwrap()["subscription"], false);
+        assert_eq!(
+            login_result(Some(true), true).unwrap()["subscription"],
+            true
+        );
+    }
+
+    #[test]
+    fn terminal_and_cli_failures_are_reported() {
+        for direct in [true, false] {
+            assert_eq!(login_result(Some(false), direct), Err(LOGIN_FAILED));
+        }
+    }
 }
