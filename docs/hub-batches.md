@@ -1,6 +1,8 @@
 # Shared Hub batches
 
-Any local agent with the installed Hub CLI can start a batch. Another agent on the same computer and OS account can continue it. Give both agents the same private manifest and project directory. Existing OpenCode plugin journals stay separate.
+A supported local agent with the installed Hub CLI can start a batch. Another agent on the same computer and OS account can continue it. Give both agents the same private manifest and project directory. Existing OpenCode plugin journals stay separate.
+
+After upgrading to 1.0.2, you can still read older journals with `tasks` or `batch` status. To resume a manifest that labels jobs with `"agent": "codex"`, change the label to your current supported agent, such as `opencode`. Keep the batch ID, ordered jobs and output paths unchanged.
 
 ## Try three covers
 

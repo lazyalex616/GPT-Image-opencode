@@ -6,15 +6,19 @@
 
 [下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
 
+**1.0.2** 每次扫描后都默认不勾选任何客户端。Codex 和 ChatGPT 不再作为部署目标，其他 Agent 仍可通过官方 Codex 客户端使用 ChatGPT 订阅。
+
 **1.0.1** 让 Hub 在内存中处理参考图。等待 Codex 返回结果时强制结束进程，也不会留下参考图副本或空的输出文件。请同时更新插件和 [Hub CLI](hub/README.md)。
 
 **1.0.0** 支持多个 Agent 通过 CLI 共用[批量任务和断点恢复](docs/hub-batches.md)。六页 Windows 管理器提供安装、修复、升级和用量统计。[查看原生生图演示](docs/showcase.md)。多客户端部署请下载 Hub 压缩包。npm 包名仍为 `gpt-image-opencode`，用于安装 OpenCode 插件。
 
 ## Agent 管理器
 
-[Windows 管理器](desktop/README.md) 负责登录、配置、部署和查看用量。运行 `npm run build:hub` 构建便携包，打开 `GPT-Image-Hub-Desktop.exe`，在「账号连接」复用 Codex 的 ChatGPT 登录或填写可选的 API Key。「Agent 部署」会预选支持安装的客户端。确认后点一次「安装所选」，即可部署[共享 Skill 和命令行](hub/README.md)。管理器会跟随 Windows 显示语言，中文系统用简体中文，其他系统用英文。
+[Windows 管理器](desktop/README.md) 负责登录、配置、部署和查看用量。运行 `npm run build:hub` 构建便携包，打开 `GPT-Image-Hub-Desktop.exe`，在「账号连接」复用 Codex 的 ChatGPT 登录或填写可选的 API Key。在「Agent 部署」里勾选需要的客户端，点「安装所选」或「更新所选」，即可部署[共享 Skill 和命令行](hub/README.md)。管理器会跟随 Windows 显示语言，中文系统用简体中文，其他系统用英文。
 
 部署后关闭窗口，在 Agent 的新会话中说「用 GPT-Image Hub 画一张透明背景的橙色纸灯笼，保存为 lantern.png」。账号和密钥留在当前电脑。读取同一共享目录的客户端也能发现技能。使用自有技能市场的客户端可尝试「导出技能包」，按客户端要求导入 ZIP。
+
+如果旧版自动升级失败，请直接打开 1.0.2 管理器，重新勾选支持的 Agent。受管电脑通过技能登记排除 Codex。其他电脑如已有 Codex 配置目录，Hub 会单独禁用这个共享技能，保留账号和其他技能。遇到同一路径的手动启用或配置冲突时，部署会停止。原有批次记录仍可读取。
 
 「额度与用量」按账号实际返回显示剩余百分比和重置时间。Pro 生图会消耗共享周额度，百分比不能换算成剩余张数，详见 [OpenAI 生图说明](https://help.openai.com/en/articles/11084440-images-in-chatgpt)。本机计数仅含本版本 Hub 成功保存的图片。
 

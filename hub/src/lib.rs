@@ -125,8 +125,7 @@ impl Job {
         ensure!(
             self.agent.as_deref().is_none_or(|a| matches!(
                 a,
-                "codex"
-                    | "opencode"
+                "opencode"
                     | "cursor"
                     | "grok"
                     | "claude"
@@ -484,6 +483,21 @@ mod tests {
         assert!(
             serde_json::from_str::<Job>(r#"{"prompt":"x","out":"x.png","allowApi":true}"#).is_err()
         );
+    }
+    #[test]
+    fn native_clients_cannot_request_hub_generation() {
+        for id in ["codex", "chatgpt", "Codex", "ChatGPT"] {
+            let j = Job {
+                agent: Some(id.into()),
+                ..job("png")
+            };
+            assert!(j.plan().is_err());
+        }
+        let j = Job {
+            agent: Some("opencode".into()),
+            ..job("png")
+        };
+        assert!(!j.plan().unwrap().paid);
     }
     #[test]
     fn gif_timing_and_references() {

@@ -1,5 +1,5 @@
-//! Strictly opt into the version-1 shared skill registry layout. Never change
-//! existing registrations, permissions, clients, machine scopes or sync settings.
+//! Register the shared guide for OpenCode only. Older Hub installers also
+//! opted Codex in. Narrow only an exact, verified single-machine Hub entry.
 use super::{NAME, atomic, regular};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -10,7 +10,16 @@ use std::{
 
 const SOURCE: &str = "~/.agents/skills/gpt-image-hub";
 
+fn entry(machine: &str) -> Value {
+    json!({"name":NAME,"class":"opencode-only","source":SOURCE,"clients":["opencode"],"machines":[machine.to_ascii_lowercase()]})
+}
+
+fn legacy_entry(machine: &str) -> Value {
+    json!({"name":NAME,"class":"shared","source":SOURCE,"clients":["opencode","codex"],"machines":[machine.to_ascii_lowercase()]})
+}
+
 pub(super) struct Registration {
+    pub(super) created: bool,
     path: PathBuf,
     before: Vec<u8>,
     after: String,
@@ -24,8 +33,12 @@ impl Registration {
         atomic(&self.path, self.after.as_bytes())
     }
 }
-pub(super) fn prepare(file: &Path, machine: &str) -> Result<Option<Registration>> {
-    if !file.try_exists()? {
+pub(super) fn prepare(
+    file: &Path,
+    machine: &str,
+    can_migrate: bool,
+) -> Result<Option<Registration>> {
+    if !super::exists(file) {
         return Ok(None);
     }
     ensure!(
@@ -49,29 +62,44 @@ pub(super) fn prepare(file: &Path, machine: &str) -> Result<Option<Registration>
     };
     let mut existing = rows
         .iter()
-        .filter(|row| row["name"] == NAME || row["source"] == SOURCE);
-    if let Some(row) = existing.next() {
+        .enumerate()
+        .filter(|(_, row)| row["name"] == NAME || row["source"] == SOURCE);
+    let add = entry(machine);
+    if let Some((index, row)) = existing.next() {
         ensure!(
             existing.next().is_none()
                 && row["name"] == NAME
                 && row["source"] == SOURCE
-                && row["class"] == "shared"
-                && eligible(&row["machines"])
-                && ["opencode", "codex"].iter().all(|name| row["clients"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|x| x == name))),
+                && eligible(&row["machines"]),
             "Existing registration has a different scope."
         );
-        return Ok(None);
+        if (row["class"] == "opencode-only" || row["class"] == "shared")
+            && row["clients"] == add["clients"]
+        {
+            return Ok(None);
+        }
+        ensure!(
+            can_migrate && *row == legacy_entry(machine),
+            "Existing registration has a different scope."
+        );
+        // Require the precise serialization originally written by Hub.
+        // Compare parsed documents too, so no unrelated row can be changed.
+        let after = raw.replacen(&row.to_string(), &add.to_string(), 1);
+        let mut expected = doc;
+        expected["skills"][index] = add;
+        let actual: Value = serde_json::from_str(after.trim_start_matches('\u{feff}'))?;
+        ensure!(actual == expected, "Unexpected registry delta.");
+        return Ok(Some(Registration {
+            created: false,
+            path: file.to_owned(),
+            before,
+            after,
+        }));
     }
-    // Only install where both registered clients already include this machine.
     ensure!(
-        ["opencode", "codex"]
-            .iter()
-            .all(|name| eligible(&doc["fleets"][name])),
+        eligible(&doc["fleets"]["opencode"]),
         "Machine outside the registered scope."
     );
-    let add = json!({"name":NAME,"class":"shared","source":SOURCE,"clients":["opencode","codex"],"machines":[machine.to_ascii_lowercase()]});
     let (_, tail) = raw.split_once("\"skills\"").context("No skills.")?;
     let rest = tail
         .trim_start()
@@ -99,6 +127,7 @@ pub(super) fn prepare(file: &Path, machine: &str) -> Result<Option<Registration>
         "Unexpected registry delta."
     );
     Ok(Some(Registration {
+        created: true,
         path: file.to_owned(),
         before,
         after,
@@ -120,21 +149,21 @@ pub(super) fn remove(file: &Path, machine: &str) -> Result<Option<Registration>>
     let mut doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
     ensure!(doc["version"] == 1, "Unknown registry.");
     let rows = doc["skills"].as_array_mut().context("Invalid skills.")?;
-    let entry = json!({"name":NAME,"class":"shared","source":SOURCE,"clients":["opencode","codex"],"machines":[machine.to_ascii_lowercase()]});
     let Some(index) = rows
         .iter()
         .position(|v| v["name"] == NAME || v["source"] == SOURCE)
     else {
         return Ok(None);
     };
+    let removed = rows.remove(index);
     ensure!(
-        rows.remove(index) == entry
+        (removed == entry(machine) || removed == legacy_entry(machine))
             && rows
                 .iter()
                 .all(|v| v["name"] != NAME && v["source"] != SOURCE),
         "Registration scope changed."
     );
-    let needle = entry.to_string();
+    let needle = removed.to_string();
     let mut start = raw.find(&needle).context("Registration format changed.")?;
     let mut end = start + needle.len();
     if let Some(rest) = raw[end..].trim_start().strip_prefix(',') {
@@ -147,6 +176,7 @@ pub(super) fn remove(file: &Path, machine: &str) -> Result<Option<Registration>>
     let check: Value = serde_json::from_str(after.trim_start_matches('\u{feff}'))?;
     ensure!(check == doc, "Unexpected registry delta.");
     Ok(Some(Registration {
+        created: false,
         path: file.to_owned(),
         before,
         after,
@@ -162,19 +192,61 @@ mod tests {
         let file = dir.path().join("registry.json");
         let text = "{\"version\":1,\"fleets\":{\"opencode\":[\"desk\",\"peer\"],\"codex\":[\"desk\"]},\"skills\":[{\"name\":\"other\"}]}";
         fs::write(&file, text).unwrap();
-        assert!(prepare(&file, "peer").is_err());
-        let change = prepare(&file, "DESK").unwrap().unwrap();
+        assert!(prepare(&file, "unknown", false).is_err());
+        // Membership in the Codex fleet is unrelated to this deployment.
+        assert!(prepare(&file, "peer", false).unwrap().unwrap().created);
+        let change = prepare(&file, "DESK", false).unwrap().unwrap();
+        assert!(change.created);
         assert_eq!(fs::read_to_string(&file).unwrap(), text);
         change.commit().unwrap();
-        assert!(prepare(&file, "desk").unwrap().is_none());
-        assert!(prepare(&file, "peer").is_err());
+        assert!(prepare(&file, "desk", false).unwrap().is_none());
+        assert!(prepare(&file, "peer", true).is_err());
         assert!(change.commit().is_err());
         let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(doc["skills"][0]["machines"], json!(["desk"]));
+        assert_eq!(doc["skills"][0], entry("desk"));
         assert_eq!(doc["skills"][1], json!({"name":"other"}));
         assert!(remove(&file, "peer").is_err());
         remove(&file, "desk").unwrap().unwrap().commit().unwrap();
         let restored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(restored, serde_json::from_str::<Value>(text).unwrap());
+    }
+
+    #[test]
+    fn migration_only_narrows_the_exact_legacy_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("registry.json");
+        let document = |row: &str| {
+            format!(
+                "\u{feff}{{\"version\":1,\"skills\":[{{\"name\": \"other\"}},\r\n    {row}]}}\r\n"
+            )
+        };
+        let legacy = legacy_entry("desk");
+        let old = document(&legacy.to_string());
+        fs::write(&file, &old).unwrap();
+        assert!(prepare(&file, "desk", false).is_err());
+        let change = prepare(&file, "DESK", true).unwrap().unwrap();
+        assert!(!change.created);
+        assert_eq!(fs::read_to_string(&file).unwrap(), old);
+        change.commit().unwrap();
+        let expected = document(&entry("desk").to_string());
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+        assert!(prepare(&file, "desk", true).unwrap().is_none());
+        assert!(change.commit().is_err());
+
+        for row in [
+            serde_json::to_string_pretty(&legacy).unwrap(),
+            format!("{legacy},{legacy}"),
+            legacy.to_string().replace("\"desk\"", "\"desk\",\"peer\""),
+            legacy
+                .to_string()
+                .replace("\"codex\"", "\"codex\",\"other\""),
+            legacy.to_string().replace("\"opencode\"", "\"excluded\""),
+        ] {
+            let custom = document(&row);
+            fs::write(&file, &custom).unwrap();
+            assert!(prepare(&file, "desk", true).is_err());
+            assert!(remove(&file, "desk").is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), custom);
+        }
     }
 }

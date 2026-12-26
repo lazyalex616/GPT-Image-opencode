@@ -130,7 +130,7 @@ test("review groups, agent handoff and explicit single revisions never replay si
   run(approve)
   assert.equal(run(m).attempts, 2)
   run({ ...approve, item: "b" })
-  m.jobs[0].job.agent = "codex"
+  m.jobs[0].job.agent = "cursor"
   const done = run({ ...m, action: "resume" })
   assert.equal(done.review, 1)
   assert.equal(done.attempts, 3)
@@ -149,6 +149,18 @@ test("review groups, agent handoff and explicit single revisions never replay si
   m.jobs[0].job = next
   run({ ...approve, revision: 2 })
   assert.equal(run(m).attempts, 4)
+})
+
+test("unsupported agent labels never dispatch a batch or consume its budget", () => {
+  const m = manifest("unsupported")
+  for (const agent of ["codex", "chatgpt"]) {
+    m.jobs[1].job.agent = agent
+    run(m, /known agent ID/)
+    assert.equal(
+      run().tasks.some((t) => t.id === m.id),
+      false,
+    )
+  }
 })
 
 test("transactional request limits and terminal cancellation", () => {

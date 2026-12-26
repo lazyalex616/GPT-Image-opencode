@@ -5,7 +5,7 @@ Install the tools once, then ask your local agent to generate or edit an image. 
 ## Quick start
 
 1. The Windows manager follows your Windows display language. Chinese locales use Simplified Chinese. Other locales use English. Keep the three executables together and open **GPT-Image-Hub-Desktop.exe**. Under **Accounts / 账号连接** check your Codex sign-in or configure an optional OpenAI project key. An installed official Codex desktop or CLI with image support is needed for subscription use.
-2. Open **Agents / Agent 部署**. Review the preselected targets, then click **Install / 安装所选**. All compatible agents that read the same directory may see the skill. Existing sessions stay open.
+2. Open **Agents / Agent 部署**. All checkboxes start clear. Select the clients you want, then click **Install / 安装所选** or **Update / 更新所选**. All compatible agents that read the same directory may see the skill. Existing sessions stay open.
 3. In a new agent chat, ask “Use GPT-Image Hub to draw an orange lantern as a transparent PNG and save it as lantern.png.” The client needs permission to run local commands. **已部署** means the files are present. The host controls skill discovery, trust and tool use.
 4. **Usage / 额度与用量** shows the plan, remaining percentages and reset times that the official client reports. [Pro images count against shared usage](https://help.openai.com/en/articles/11084440-images-in-chatgpt). The shared allowance is rolling out to Plus. There is no reliable conversion to a number of images. Statistics only count files saved through this Hub since counting was installed. The counters contain a local date and totals, with no prompts, paths or identifiers.
 
@@ -25,11 +25,20 @@ Use `agents repair --stdin` with selected targets to restore managed files. `age
 
 [WorkBuddy](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market) supports importing skill packages. For WorkBuddy and Doubao Work, export and import a skill in a compatible local client. Check local executable support separately. Discovery alone cannot verify an account or permission to run commands.
 
-Run `gpt-image-hub agents scan` for a read-only inventory. For example, pipe `{"targets":["opencode","codex"]}` into `gpt-image-hub agents deploy --stdin`. Check the result for each selected ID. A client must be detected and support deployment. Use `gpt-image-hub quota` to refresh account and local usage without requesting an image.
+Run `gpt-image-hub agents scan` for a read-only inventory. For example, pipe `{"targets":["opencode","cursor"]}` into `gpt-image-hub agents deploy --stdin`. Check the result for each selected ID. A client must be detected and support deployment. Use `gpt-image-hub quota` to refresh account and local usage without requesting an image.
 
-- Codex, OpenCode, Cursor, Grok Build, Gemini CLI, Qwen Code and Copilot CLI can discover the shared guide at `~/.agents/skills/gpt-image-hub`. For Claude Code and TRAE CN, selecting the client links its dedicated folder to the same source. Other clients can require manual import. **Export skill / 导出技能包** creates a directory and a Windows ZIP with the guide, binaries and notices. No credential is included. Verify local command support and the client's package rules before import.
+- OpenCode, Cursor, Grok Build, Gemini CLI, Qwen Code and Copilot CLI can discover the shared guide at `~/.agents/skills/gpt-image-hub`. For Claude Code and TRAE CN, selecting the client links its dedicated folder to the same source. Other clients can require manual import. **Export skill / 导出技能包** creates a directory and a Windows ZIP with the guide, binaries and notices. No credential is included. Verify local command support and the client's package rules before import.
 - One runtime is installed per user under `~/.local/share/gpt-image-hub/runtime/<digest>`. The command reads the user's existing Codex session or the separate Hub key. The installer verifies the runtime before switching `active.txt`. Previous runtimes stay available to running commands. External edits and other same-name skills block replacement.
-- On installations using a compatible version-1 skill registry, deployment adds a shared registration for this machine only when both Codex and OpenCode already include the host. Existing registrations and account permissions stay unchanged. Unrecognized registries are left alone.
+
+### Upgrading from 1.0.1 or earlier
+
+Codex and ChatGPT are excluded from deployment and repair. The official Codex client still handles subscription sign-in and image requests for supported agents. Hub retains your account, generated images and batch history.
+
+An older manager may include Codex in its automatic update request. If that update fails, extract the 1.0.2 Hub archive, open the new manager, and select the supported agents again. Keep the shared skill directory in place for clients that use it. Existing sessions may retain the previous skill until a new chat starts.
+
+- With a compatible version-1 registry, Hub registers the skill for OpenCode on this machine. The visibility engine excludes Codex. Hub can migrate its own unmodified single-machine registration. It leaves custom entries alone.
+- Without a registry, Hub checks for an existing Codex profile in `CODEX_HOME` or `~/.codex`. It disables only the absolute path to the shared Hub `SKILL.md` in that profile. A conflicting entry, including an explicit manual enablement, stops deployment. Hub does not create a Codex profile.
+- Other clients may discover the skill by reading the shared directory, even if you did not select them. If you install Codex later or use a separate profile, check its skill visibility settings.
 
 ## Command-line jobs
 

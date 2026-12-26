@@ -8,13 +8,15 @@ Generate and edit images in OpenCode using your ChatGPT subscription. Keep the o
 
 This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). The OpenCode adapters are TypeScript. A bundled Rust executable handles decoding, validation, saving and export. No local AI model or GPU is required.
 
+**1.0.2** starts each scan with no agents selected. Choose the clients you want to install or update. Hub excludes Codex and ChatGPT from deployment. Other agents can still use your ChatGPT subscription through the official Codex client. [Upgrading a shared installation](hub/README.md#upgrading-from-101-or-earlier)
+
 **1.0.1** keeps Hub reference images in memory. Interrupting a request while waiting for Codex no longer leaves a reference copy or an empty output file. Update the [Hub CLI](hub/README.md) along with the plugin.
 
 **1.0.0** brings [resumable batches](docs/hub-batches.md) to the shared CLI. The six-page Windows manager handles setup, usage, repairs and verified updates. [See the native image demo](docs/showcase.md). Download the Hub archive to deploy to several agents. The npm package `gpt-image-opencode` installs the OpenCode plugin only.
 
 ## Agent manager
 
-Use the [Windows manager](desktop/README.md) to sign in with ChatGPT through Codex, configure an optional OpenAI project key, and deploy the [shared Skill and CLI](hub/README.md). Check usage in the manager and ask your agent to create the image. You can close the manager after deployment. Build the manager with `npm run build:hub`. Existing OpenCode installations keep their five tools and login.
+Use the [Windows manager](desktop/README.md) to sign in with ChatGPT through Codex, configure an optional OpenAI project key, and deploy the [shared Skill and CLI](hub/README.md) to the agents you select. Check usage in the manager and ask your agent to create the image. You can close the manager after deployment. Build the manager with `npm run build:hub`. Existing OpenCode installations keep their five tools and login.
 
 ## Install
 

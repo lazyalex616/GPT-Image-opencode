@@ -14,7 +14,9 @@ Use the local CLI from this skill. Keep the original files and send image reques
 
 ## Image jobs
 
-Label local counts with your own `agent` ID (codex, opencode, cursor, grok, claude, qwen, gemini, copilot, trae-cn, workbuddy, doubao, cli or other). Read `settings` for preferences. Respect explicit subscription-only requests even when defaults differ. Never infer payment consent from preferences.
+Codex and ChatGPT should use their built-in image tools. Do not invoke this skill from either client. Other clients may use a ChatGPT subscription through Hub.
+
+Label local counts with your own `agent` ID (opencode, cursor, grok, claude, qwen, gemini, copilot, trae-cn, workbuddy, doubao, cli or other). Read `settings` for preferences. Respect explicit subscription-only requests even when defaults differ. Never infer payment consent from preferences.
 
 1. Choose one prompt, a local `out` path and optional approved still references in `images`. Use absolute paths when the working directory is uncertain. Send one UTF-8 JSON object on stdin to `gpt-image-hub plan --stdin`. Planning does not contact a provider.
 2. Default to `subscription` for PNG or native GIF. Set `aspectRatio` as a composition hint, for example `16:9`. Use `background: "transparent"` for cutouts. For GIF, use 2–16 frames and delays of 20–2000 ms in 10 ms increments. No local interpolation is implied.

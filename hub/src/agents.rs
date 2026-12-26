@@ -5,7 +5,7 @@ mod maintenance;
 mod registry;
 use maintenance::verified_runtime;
 mod updates;
-use crate::{codex, media, skill};
+use crate::{media, skill};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -91,13 +91,13 @@ fn link(m: &fs::Metadata) -> bool {
         m.is_symlink()
     }
 }
-fn regular(p: &Path) -> bool {
+pub(crate) fn regular(p: &Path) -> bool {
     p.symlink_metadata().is_ok_and(|m| m.is_file() && !link(&m))
 }
-fn exists(p: &Path) -> bool {
+pub(crate) fn exists(p: &Path) -> bool {
     !matches!(p.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
 }
-fn check_dirs(root: &Path, p: &Path) -> Result<()> {
+pub(crate) fn check_dirs(root: &Path, p: &Path) -> Result<()> {
     let mut dir = root.to_owned();
     for c in p.strip_prefix(root)?.components() {
         ensure!(
@@ -144,13 +144,6 @@ enum Kind {
     Import,
 }
 const CLIENTS: &[Client] = &[
-    Client {
-        id: "codex",
-        name: "Codex",
-        commands: &["codex"],
-        private: ".codex/skills",
-        kind: Kind::Shared,
-    },
     Client {
         id: "opencode",
         name: "OpenCode",
@@ -366,7 +359,6 @@ impl Deployment {
         check_dirs(&self.home, &self.store.join("runtime"))?;
         check_dirs(&self.home, &self.guide)?;
         check_dirs(&self.home, &self.home.join(SKILLS).join("skill-registry"))?;
-        let registration = registry::prepare(&self.registry(), &self.machine)?;
         let guide = self.read_guide(repair)?;
         let file = self.store.join("active.txt");
         let active = if exists(&file) {
@@ -383,16 +375,32 @@ impl Deployment {
             && active
                 .as_ref()
                 .is_some_and(|id| verified_runtime(&self.home, id));
+        let owner = self.store.join("registry.owner");
+        let can_migrate = if exists(&owner) {
+            ensure!(
+                read_small(&owner)? == self.machine.to_ascii_lowercase(),
+                "Registry ownership changed."
+            );
+            true
+        } else {
+            // Older installations have no registry receipt. Only a verified
+            // local installation may narrow the exact legacy registration.
+            installed
+        };
+        let registration = registry::prepare(&self.registry(), &self.machine, can_migrate)?;
+        let visibility = crate::codex_visibility::prepare(&self.home)?;
         let current = installed
             && guide.as_deref() == Some(canonical_guide(skill::GUIDE).as_str())
             && active
                 .as_deref()
                 .is_some_and(|slot| maintenance::matches_slot(slot, &self.id))
-            && registration.is_none();
+            && registration.is_none()
+            && visibility.is_none();
         Ok(State {
             installed,
             current,
             registration,
+            visibility,
         })
     }
     fn alias(&self, c: &Client) -> PathBuf {
@@ -462,12 +470,17 @@ impl Deployment {
             return Ok(());
         }
         let slot = self.prepare_bundle()?;
+        if let Some(change) = state.visibility {
+            change.apply()?;
+        }
         if let Some(change) = state.registration {
             change.commit()?;
-            atomic(
-                &self.store.join("registry.owner"),
-                self.machine.to_ascii_lowercase().as_bytes(),
-            )?;
+            if change.created {
+                atomic(
+                    &self.store.join("registry.owner"),
+                    self.machine.to_ascii_lowercase().as_bytes(),
+                )?;
+            }
         }
         // Create in place for inherited permissions. Only change verified Hub files.
         let content = owned(&self.guide)?;
@@ -512,6 +525,7 @@ struct State {
     installed: bool,
     current: bool,
     registration: Option<registry::Registration>,
+    visibility: Option<crate::codex_visibility::Change>,
 }
 
 pub fn scan() -> Result<Value> {

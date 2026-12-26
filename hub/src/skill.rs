@@ -28,6 +28,24 @@ pub fn present() -> bool {
     })
 }
 pub fn install(root: &Path, hub: &Path, engine: &Path) -> Result<PathBuf> {
+    let root = &std::path::absolute(root)?;
+    let private = |p: &Path| {
+        p.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            name.eq_ignore_ascii_case(".codex") || name.eq_ignore_ascii_case(".chatgpt")
+        })
+    };
+    ensure!(
+        !private(root)
+            && !root
+                .ancestors()
+                .find(|p| p.exists())
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|p| private(&p))
+            && !std::env::var_os("CODEX_HOME")
+                .is_some_and(|p| root.starts_with(Path::new(&p).join("skills"))),
+        "Codex and ChatGPT use their built-in image tools."
+    );
     ensure!(
         hub.is_file() && engine.is_file(),
         "Install the matching Hub and engine first."
@@ -42,6 +60,12 @@ pub fn install(root: &Path, hub: &Path, engine: &Path) -> Result<PathBuf> {
         "Skill destination already exists or is inaccessible. Nothing was replaced."
     );
     fs::create_dir_all(root)?;
+    let shared = shared()?;
+    if (root == &shared || (shared.is_dir() && root.canonicalize()? == shared.canonicalize()?))
+        && let Some(change) = crate::codex_visibility::prepare(&crate::agents::home()?)?
+    {
+        change.apply()?;
+    }
     let staging = tempfile::Builder::new().prefix(".hub-").tempdir_in(root)?;
     fs::write(staging.path().join("SKILL.md"), GUIDE)?;
     let bin = staging.path().join("bin");
@@ -79,6 +103,11 @@ mod tests {
         let file = d.path().join("sample");
         fs::write(&file, b"offline fixture").unwrap();
         let root = d.path().join("shared");
+        for private in [".codex", ".chatgpt"] {
+            let dest = d.path().join(private).join("skills");
+            assert!(install(&dest, &file, &file).is_err());
+            assert!(!dest.exists());
+        }
         let target = install(&root, &file, &file).unwrap();
         assert!(target.join("SKILL.md").is_file());
         assert_eq!(fs::read_dir(target.join("bin")).unwrap().count(), 2);
