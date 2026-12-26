@@ -85,6 +85,7 @@ pub struct Report {
     source_frames: usize,
     interpolated_frames: usize,
     duration_ms: u32,
+    frame_delays_ms: Vec<u32>,
     fps: f64,
     bytes: usize,
     warnings: Vec<&'static str>,
@@ -251,6 +252,7 @@ impl Report {
             preview,
             warnings,
             duration_ms,
+            frame_delays_ms: times.to_vec(),
             path: PathBuf::new(),
             versioned: false,
             bytes: 0,
@@ -349,11 +351,18 @@ pub fn animate() -> Result<Report> {
     report.publish(&req.out, payload)
 }
 
-pub fn gif(input_path: &Path, out: Option<&Path>, preview: u32) -> Result<Report> {
+pub fn gif(
+    input_path: &Path,
+    out: Option<&Path>,
+    preview: u32,
+    require_motion: bool,
+) -> Result<Report> {
     let mut review = Review::new(preview)?;
     let bytes = input::read(input_path)?;
-    let verified = gif_codec::validate(&bytes, out.is_some(), |_, frame| review.observe(frame))
-        .context("invalid animated GIF")?;
+    let verified = gif_codec::validate(&bytes, out.is_some() || require_motion, |_, frame| {
+        review.observe(frame)
+    })
+    .context("invalid animated GIF")?;
     let mut report = Report::new(
         Format::Gif,
         verified.size,

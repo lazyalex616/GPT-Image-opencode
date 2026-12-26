@@ -5,6 +5,7 @@ dist/
 *.tsbuildinfo
 bun.lock
 engine/target/
+hub/target/
 artifacts/
 *.tgz
 *.tar.gz

@@ -1,6 +1,6 @@
 {
   "name": "gpt-image-opencode",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "GPT-Image Hub for OpenCode with ChatGPT image generation, review and Rust processing",
   "type": "module",
   "main": "./dist/index.js",
@@ -21,6 +21,8 @@
     "lint": "biome ci .",
     "fix": "biome check --write .",
     "build": "bun scripts/build.mjs",
+    "build:hub": "node scripts/build-hub.mjs",
+    "test:hub": "node --test tests/hub.test.mjs",
     "test": "bun test --timeout 30000 tests/unit experiments",
     "test:package": "node --test tests/package.test.mjs",
     "test:e2e": "bun test tests/e2e/gpt_imagegen.test.ts"

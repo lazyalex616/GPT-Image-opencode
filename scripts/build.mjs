@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
+import { licensesFor } from "./licenses.mjs"
 
 const pkg = JSON.parse(readFileSync("package.json", "utf8"))
 const exe = process.platform === "win32" ? "gpt-image.exe" : "gpt-image"
@@ -42,30 +43,4 @@ if (!build.success) throw new AggregateError(build.logs, "Plugin build failed")
 console.log(`GPT-Image Hub ${pkg.version} (${process.platform}-${process.arch})`)
 
 // Distribute the license texts of bundled code alongside the two runtime files.
-const notices = []
-function licenses(name, dir) {
-  for (const nameOnDisk of readdirSync(dir, { withFileTypes: true })
-    .filter((d) => d.isFile() && /^(license|copying|notice|patents|copyright)/i.test(d.name))
-    .map((d) => d.name)
-    .sort()) {
-    notices.push(`${name} / ${nameOnDisk}\n${readFileSync(path.join(dir, nameOnDisk), "utf8")}`)
-  }
-}
-for (const name of ["zod", "xdg-basedir"]) licenses(name, path.join("node_modules", name))
-const metadata = JSON.parse(
-  execFileSync("cargo", ["metadata", "--locked", "--format-version", "1", "--manifest-path", "engine/Cargo.toml"], {
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-    windowsHide: true,
-  }),
-)
-for (const dep of metadata.packages) {
-  if (!dep.source) continue
-  const dir = path.dirname(dep.manifest_path)
-  const name = `${dep.name} ${dep.version}`
-  const count = notices.length
-  licenses(name, dir)
-  if (notices.length === count) notices.push(`${name}\n${dep.license}\n${dep.repository ?? ""}`)
-  if (dep.name === "libwebp-sys") licenses("libwebp", path.join(dir, "vendor"))
-}
-writeFileSync("dist/THIRD-PARTY.txt", notices.join("\n\n"))
+writeFileSync("dist/THIRD-PARTY.txt", licensesFor(["engine/Cargo.toml"], ["zod", "xdg-basedir"]))

@@ -21,6 +21,9 @@ pub enum Command {
     Contact,
     /// Inspect an animated GIF from a file or stdin, without saving.
     InspectGif {
+        /// Require at least one visible frame change in provider output.
+        #[arg(long)]
+        require_motion: bool,
         #[arg(long)]
         input: PathBuf,
         #[command(flatten)]

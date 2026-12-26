@@ -30,7 +30,7 @@ test("local health matches the packaged engine, checks disk thresholds and never
   )
   expect(report.previews).toEqual([])
   expect(report.metadata).toMatchObject({
-    engine: { version: "0.6.0", status: "matched" },
+    engine: { version: "0.7.0", status: "matched" },
     resources: { concurrency: 1, profile: "eco" },
     login: "not_checked",
     disk: { project: { requiredMiB: 32 }, storage: { requiredMiB: 68 } },

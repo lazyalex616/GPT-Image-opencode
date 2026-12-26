@@ -1,0 +1,28 @@
+[package]
+name = "gpt-image-hub"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "Plan and run GPT image jobs through Codex or the OpenAI Images API"
+
+[dependencies]
+anyhow = "1"
+chrono = {version="0.4", default-features=false, features=["clock"]}
+sha2 = "0.10"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27"
+ureq = { version = "3.5", features = ["json"] }
+zeroize = "1.9"
+roxmltree = "0.21"
+
+[target.'cfg(windows)'.dependencies]
+junction = "1"
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Storage_Packaging_Appx", "Win32_Globalization"] }
+
+[profile.release]
+strip = true
