@@ -57,12 +57,12 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.11",
+    "@biomejs/biome": "^2.6.12",
     "@opencode-ai/plugin": "^1.19.6",
-    "@opencode/plugin": "^2.5.1",
+    "@opencode/plugin": "^2.6.7",
     "@tsconfig/node22": "^22.0.8",
-    "@types/bun": "^1.4.5",
-    "typescript": "^7.0.2"
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "xdg-basedir": "^5.1.0",
