@@ -1,4 +1,4 @@
-# Contributing to GPT-Image-opencode
+# Contributing to GPT-Image Hub
 
 This fork maintains its own distribution. Describe the user-visible effect and provide an offline regression test. Preserve upstream attribution. Keep platform differences in adapters and paths. New retries must distinguish a known rejection from an uncertain outcome.
 
@@ -20,6 +20,12 @@ npm run test:package
 The native command and plugin must have matching versions. The JavaScript bundle includes all runtime dependencies. The five native CI jobs stage platform archives. For releases, verify the exact tested commit on main, the platform hashes, and the files within each archive. Publish via GitHub Releases. Never reuse the upstream registry publisher.
 
 For manually authorized live acceptance, set OPENCODE_MODEL to a vision-capable provider/model, optionally set OPENCODE_BIN to the path to the native OpenCode 2 CLI, then use npm run test:e2e. This makes two generation requests if the agent follows the instructions, uses your active login and creates archived sessions. The generated test files stay in a disposable working directory for visual review. CI never does this.
+
+## Verifying macOS checks
+
+Use the project’s cloud Mac automation on pull requests and default branch pushes. Verify the tested commit against the PR head or push SHA. Check the actual Darwin architecture, command exit statuses, test counts, skipped tests and final working tree. The bot's PR comment and the private run must agree. A successful trigger alone does not verify a build. Pushes report privately.
+
+A Mac run validates the architecture that it actually executed. Keep separate evidence for Intel and Apple silicon when preparing a release. Never publish a missing, stale or untested binary as part of a new multi-platform package.
 
 ## npm distribution
 
