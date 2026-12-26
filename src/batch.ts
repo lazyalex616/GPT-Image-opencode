@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { batchValidation, type Input, type Job, schema, segment } from "./batch-manifest"
+import { batchValidation, type Input, type Job, schema, segment, subscriptionSchema } from "./batch-manifest"
 import {
   type Animation,
   classify,
@@ -18,7 +18,7 @@ import { type Details, digest, openStore, type Point, type Revision, type Store 
 import { applyBrief } from "./brief"
 import { type EngineOptions, runEngine, writeImage } from "./engine"
 import type { ImagegenTool } from "./imagegen"
-import { parseOptions } from "./options"
+import { hasProxyHints, parseOptions, unsupportedHints } from "./options"
 import { recheckFile, resolveFile } from "./paths"
 
 import type { Attachment, HostAccess } from "./types"
@@ -292,6 +292,13 @@ async function plan(
         }
         rows.push(entry)
       } else {
+        if (route === "direct" && job.requireNative && hasProxyHints(job)) {
+          // Legacy strict jobs can still reuse earlier sources, but must never
+          // spend quota on a new submission that cannot satisfy their request.
+          blocked.add(group)
+          rows.push({ id, state: "held", reason: unsupportedHints, review: true })
+          continue
+        }
         todo.push({ job: resolved, index: rows.length, fingerprint: old?.fingerprint ?? fingerprints[0], refs, group })
         rows.push({ id, state: "held" })
       }
@@ -473,6 +480,7 @@ async function generate(
           parent,
           ...result.details,
           nativeSatisfied: result.satisfied,
+          ...(route === "direct" && hasProxyHints(job) ? { reason: `${unsupportedHints} Legacy hints omitted.` } : {}),
         }
         const elapsed = now - started
         if (!pilot && now >= recoverAt && elapsed > Math.max(500, baseline * 2)) {
@@ -567,7 +575,7 @@ async function generate(
     if (fatal) throw fatal
     for (const item of queue) {
       const row = rows[item.index]
-      if (blocked.has(item.group) && row.state === "held") row.reason = "strict pilot hold"
+      if (blocked.has(item.group) && row.state === "held") row.reason ??= "strict pilot hold"
     }
     scheduling.estimatedRemainingMs = 0
     scheduling.heldGroups = blocked.size
@@ -600,7 +608,10 @@ async function generate(
     if (signal.aborted || store.progress()?.state === "cancelled")
       for (const row of rows) if (row.state === "held") row.state = "cancelled"
     const firstIncomplete = rows.findIndex(
-      (r) => r.reason !== "strict pilot hold" && ["held", "cancelled", "notSent", "exportPending"].includes(r.state),
+      (r) =>
+        r.reason !== "strict pilot hold" &&
+        r.reason !== unsupportedHints &&
+        ["held", "cancelled", "notSent", "exportPending"].includes(r.state),
     )
     const position = revising
       ? progress.position
@@ -686,8 +697,8 @@ export function createBatchTool(
 ) {
   return {
     description:
-      "Batch still images and native GIFs. Set .gif with optional frame_count and frame_duration_ms. Require native capabilities to stop mismatched groups. Up to 100 inline jobs or a local JSON manifest of up to 10000 jobs in segments. Use maxCalls:0 for preflight. Use run, status, pause, cancel or resume with the same batch name. Never replay unknown submissions. Edit with parent:{id,revision}, review history, restore original PNGs or GIFs, or reconcile user-confirmed files. Use overview with out for a local contact sheet. With autoReview inspect each sample, then use action review with id, revision and decision accept or revise. Revise also needs feedback and maxCalls:1. localOnly re-exports verified sources without generation.",
-    schema,
+      "Batch still images and native GIFs. Use aspectRatio for still composition. Resolution and file conversion are local. Set .gif with optional frame_count and frame_duration_ms. Require native capabilities to stop mismatched groups. Up to 100 inline jobs or a local JSON manifest of up to 10000 jobs in segments. Use maxCalls:0 for preflight. Use run, status, pause, cancel or resume with the same batch name. Never replay unknown submissions. Edit with parent:{id,revision}, review history, restore original PNGs or GIFs, or reconcile user-confirmed files. Use overview with out for a local contact sheet. With autoReview inspect each sample, then use action review with id, revision and decision accept or revise. Revise also needs feedback and maxCalls:1. localOnly re-exports verified sources without generation.",
+    schema: options?.baseURL ? schema : subscriptionSchema,
     async execute(
       input: unknown,
       directory: string,

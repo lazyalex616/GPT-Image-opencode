@@ -45,10 +45,9 @@ describe("createImagegenTool", () => {
           type: "string",
           description: expect.stringContaining("relative to the project directory unless absolute"),
         },
-        size: {
+        aspectRatio: {
           type: "string",
-          description: expect.stringContaining("Typical choices: 1672x941 for a 16:9 video thumbnail"),
-          pattern: expect.stringContaining("1672"),
+          description: expect.stringContaining("16:9"),
         },
         images: {
           description: expect.stringContaining("Optional reference image paths, up to 5"),
@@ -86,9 +85,7 @@ describe("createImagegenTool", () => {
       versioned: false,
     })
     const [, init] = fetchMock.mock.calls[0]
-    expect(JSON.parse(init.body as string).prompt).toBe(
-      "a cat Generate the image with a width of 1672 pixels and a height of 941 pixels (16:9 aspect ratio).",
-    )
+    expect(JSON.parse(init.body as string).prompt).toBe("a cat Use a 16:9 aspect ratio.")
   })
 
   test("ignores a quality argument from callers written for older versions", async () => {
@@ -119,16 +116,51 @@ describe("createImagegenTool", () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  test("rejects a missing size with the supported sizes without calling the backend", async () => {
-    const fetchMock = mock()
-    globalThis.fetch = fetchMock as unknown as typeof fetch
+  test("automatic and custom compositions preserve user text and respect source proportions", async () => {
+    const calls: Record<string, unknown>[] = []
+    globalThis.fetch = (async (_url, init) => {
+      calls.push(JSON.parse(String(init?.body)))
+      return imagesResponse(PNG_BASE64)
+    }) as typeof fetch
     const imagegen = createImagegenTool(undefined, loadAuth)
-    const args = { prompt: "a cat", out: "cat.png" }
-
-    const act = imagegen.execute(args, dir)
-
-    await expect(act).rejects.toThrow(`Missing size. Use one of: ${supportedSizes}.`)
-    expect(fetchMock).not.toHaveBeenCalled()
+    const req = { prompt: "a cat", out: "cat.png", background: "transparent", requireNative: true }
+    for (const ratio of [undefined, "auto", "1:1", "21:9"]) {
+      const r = await imagegen.execute({ ...req, aspectRatio: ratio }, dir)
+      expect(r.nativeSatisfied).toBe(ratio !== "21:9")
+    }
+    expect(calls.map((c) => c.prompt)).toEqual([
+      "a cat",
+      "a cat",
+      "a cat Use a 1:1 aspect ratio.",
+      "a cat Use a 21:9 aspect ratio.",
+    ])
+    expect(calls.every((c) => Object.keys(c).length === 2)).toBeTrue()
+    for (const invalid of ["0:2", "21:9\nextra", "1.8:1", "9:0", "4x3"])
+      await expect(imagegen.execute({ ...req, aspectRatio: invalid }, dir)).rejects.toThrow("W:H")
+    await expect(imagegen.execute({ ...req, aspectRatio: "1:1", size: "1254x1254" }, dir)).rejects.toThrow("Choose")
+    expect(calls.length).toBe(4)
+  })
+  test("old strict subscription hints fail before auth, loose hints are reported and omitted", async () => {
+    const fetchMock = mock(async (_url: string, _init: RequestInit) => imagesResponse(PNG_BASE64))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+    const load = mock(loadAuth)
+    const imagegen = createImagegenTool(undefined, load)
+    const request = {
+      prompt: "a cat",
+      out: "cat.png",
+      model: "gpt-image-2.6-flare",
+      nativeSize: "3840x2160",
+      nativeQuality: "high",
+      complexity: "high",
+    }
+    await expect(imagegen.execute({ ...request, requireNative: true }, dir)).rejects.toThrow("No request sent")
+    expect(load).not.toHaveBeenCalled()
+    const result = await imagegen.execute(request, dir)
+    expect(result.message).toContain("Legacy hints omitted")
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body)).prompt).toBe("a cat Use a 16:9 aspect ratio.")
+    expect(result.nativeSatisfied).toBeFalse()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(Object.keys(JSON.parse(String(fetchMock.mock.calls[0][1].body))).sort()).toEqual(["background", "prompt"])
   })
 
   test("generates without reference images when images is null", async () => {

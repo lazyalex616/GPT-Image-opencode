@@ -7,10 +7,10 @@ import { invoke, PREVIEW_EDGE, runEngine, writeImage } from "./engine"
 import type { ImagegenTool } from "./imagegen"
 import { journal } from "./journal"
 import { measurements } from "./native"
-import { filePath, modelHint, nativeFields, parseOptions, wantsPreview } from "./options"
+import { filePath, modelHint, nativeFields, parseOptions, proxyHints, wantsPreview } from "./options"
 import { recheckFile, resolveFile } from "./paths"
 import type { ImageQueue } from "./queue"
-import { sizeHint } from "./size"
+import { aspectRatio, sizeHint } from "./size"
 import type { Asset, Attachment, HostAccess, LoadOpenAIAuth } from "./types"
 import { reviewLines, validationMessage } from "./validation"
 
@@ -32,6 +32,7 @@ const schema = z.strictObject({
       prompt: z.string().trim().min(1).max(32000).optional(),
       model: modelHint,
       nativeSize: z.string().max(16).optional(),
+      aspectRatio,
       size: sizeHint.optional(),
       nativeQuality: nativeFields.nativeQuality,
       background: z.enum(["opaque", "transparent"]).optional(),
@@ -53,6 +54,12 @@ const schema = z.strictObject({
     .optional()
     .describe("Visual checks for the agent, such as character continuity or hand anatomy."),
 })
+
+const subscriptionProbe = schema.shape.probe
+  .unwrap()
+  .omit({ ...proxyHints, size: true })
+  .extend({ format: z.enum(["png", "gif"]).optional() })
+const subscriptionSchema = schema.extend({ probe: subscriptionProbe.optional() })
 
 async function digest(file: string, signal?: AbortSignal) {
   const hash = createHash("sha256")
@@ -78,8 +85,8 @@ type Services = { auth: LoadOpenAIAuth; imagegen: ImagegenTool; animation: Retur
 export function createReviewTool(options: Record<string, unknown> | undefined, queue: ImageQueue, services?: Services) {
   return {
     description:
-      "Inspect existing images locally. Compare stills, flag exact or likely duplicates, check GIF timing and motion or detect a sprite grid. Optional visual preview for the current agent. Use health, capabilities or history without generating. Recover a received original offline by receiptId and out. Only mode probe with explicit maxCalls:1 authorizes one generation. For SVG probes choose a .png to preserve any actual PNG response.",
-    schema,
+      "Inspect existing images locally. Compare stills, flag exact or likely duplicates, check GIF timing and motion or detect a sprite grid. Optional visual preview for the current agent. Use health, capabilities or history without generating. Recover a received original offline by receiptId and out. Only mode probe with explicit maxCalls:1 authorizes one generation.",
+    schema: options?.baseURL ? schema : subscriptionSchema,
     async execute(input: unknown, directory: string, signal?: AbortSignal, host: HostAccess = {}) {
       const parsed = schema.safeParse(input)
       if (!parsed.success) throw new Error(validationMessage(parsed.error, input))
@@ -109,9 +116,13 @@ export function createReviewTool(options: Record<string, unknown> | undefined, q
         if (!services || data.maxCalls !== 1 || !data.out || !data.probe)
           throw new Error("Probe requires probe options, maxCalls:1 and an output path. No request sent.")
         const { format = "png", prompt, size, frame_count, frame_duration_ms, ...hints } = data.probe
+        if (!cfg.baseURL && (format === "svg" || Object.keys(proxyHints).some((key) => Object.hasOwn(hints, key))))
+          throw new Error(
+            "Unsupported subscription probe. Choose PNG or GIF and omit model and pixel controls. No request sent.",
+          )
         const common = { ...hints, images: data.inputs, out: data.out, requireNative: true }
         if (format === "gif") {
-          if (size) throw new Error("Use nativeSize for GIF")
+          if (size || hints.aspectRatio) throw new Error("Composition hints apply only to still images")
           return services.animation.execute(
             {
               ...common,
@@ -129,7 +140,7 @@ export function createReviewTool(options: Record<string, unknown> | undefined, q
         const r = await services.imagegen.execute(
           {
             ...common,
-            size: size ?? (hints.nativeSize ? undefined : "1254x1254"),
+            size,
             prompt: prompt ?? "A single folded blue paper boat, centered. No text.",
           },
           directory,

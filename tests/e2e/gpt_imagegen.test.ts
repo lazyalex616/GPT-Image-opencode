@@ -65,14 +65,14 @@ test.skipIf(!manual)(
     await run(
       dir,
       config,
-      'Use gpt_imagegen once. Generate a single teal teapot sticker with an orange spout and the word TEA, size 1254x1254, out teapot.png, background transparent, checkText ["TEA"]. Describe the spout direction and actual lettering from the thumbnail. No other tools or retries.',
+      'Use gpt_imagegen once. Generate a single teal teapot sticker with an orange spout and the word TEA, aspectRatio 1:1, out teapot.png, background transparent, checkText ["TEA"]. Describe the spout direction and actual lettering from the thumbnail. No other tools or retries.',
     )
     const bytes = await readFile(source)
     expect(inspect(source).transparent).toBe(true)
     await run(
       dir,
       config,
-      'Use gpt_imagegen once with images ["teapot.png"], out teapot.png (intentional), size 1254x1254, background transparent, review true, checkText ["茶"]. Replace TEA with one black Chinese character 茶. Compare both thumbnails. Use gpt_image_convert once with inputs ["teapot.png","teapot-v2.png"], outDir exports, format webp, size 320x180, fit contain, maxBytes 80000. No other tools or retries.',
+      'Use gpt_imagegen once with images ["teapot.png"], out teapot.png (intentional), aspectRatio 1:1, background transparent, review true, checkText ["茶"]. Replace TEA with one black Chinese character 茶. Compare both thumbnails. Use gpt_image_convert once with inputs ["teapot.png","teapot-v2.png"], outDir exports, format webp, size 320x180, fit contain, maxBytes 80000. No other tools or retries.',
     )
     expect((await readFile(source)).equals(bytes)).toBe(true)
     expect(inspect(path.join(dir, "teapot-v2.png")).transparent).toBe(true)

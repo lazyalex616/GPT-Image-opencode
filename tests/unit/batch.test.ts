@@ -34,7 +34,8 @@ function fake(onCall?: (prompt: string, images: string[], signal?: AbortSignal) 
     throw new Error("Network prohibited")
   })
   imagegen.execute = async (input, directory, signal, host) => {
-    const args = imagegen.schema.parse(input)
+    // This stub consumes only the common fields of current and legacy jobs.
+    const args = imagegen.schema.strip().parse(input)
     for (const file of args.images ?? []) host?.verifyInput?.(file, await fs.readFile(file))
     host?.beforeSubmit?.()
     await onCall?.(args.prompt, args.images ?? [], signal)
@@ -47,9 +48,10 @@ function fake(onCall?: (prompt: string, images: string[], signal?: AbortSignal) 
 test("schema supports 100 jobs and execution verifies all permissions before the pilot", async () => {
   const tool = fake()
   expect(z.toJSONSchema(tool.schema, { io: "input" }).type).toBe("object")
-  expect(tool.schema.safeParse({ batch: "one", jobs: jobs(100) }).success).toBeTrue()
-  expect(tool.schema.safeParse({ batch: "one", jobs: jobs(101) }).success).toBeFalse()
-  expect(tool.schema.safeParse({ batch: "one", jobs: jobs(2), concurrency: 33 }).success).toBeFalse()
+  const current = jobs(100).map(({ size: _size, ...job }) => ({ ...job, aspectRatio: "1:1" }))
+  expect(tool.schema.safeParse({ batch: "one", jobs: current }).success).toBeTrue()
+  expect(tool.schema.safeParse({ batch: "one", jobs: [...current, current[0]] }).success).toBeFalse()
+  expect(tool.schema.safeParse({ batch: "one", jobs: current.slice(0, 2), concurrency: 33 }).success).toBeFalse()
   await expect(tool.execute({ batch: "one", jobs: [make(0), make(0)] }, dir)).rejects.toThrow("distinct")
   await expect(tool.execute({ batch: "one", jobs: [make(0), { ...make(1), out: "../bad.png" }] }, dir)).rejects.toThrow(
     "approval",

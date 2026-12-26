@@ -47,7 +47,7 @@ export async function nativeRequest<T extends Measurement>(
   const kind = gif ? "gif" : request.images.length ? "edit" : "still"
   const info = {
     requestedSize: request.nativeSize ?? undefined,
-    shape: gif ? undefined : request.size,
+    shape: gif ? undefined : (request.aspectRatio ?? request.size),
     requestedFormat: gif ? "gif" : (request.outputFormat ?? "png"),
     requestedBackground: request.background,
     requestedModel: request.model ?? undefined,
