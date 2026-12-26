@@ -8,7 +8,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use tempfile::NamedTempFile;
 
 pub fn sibling() -> Result<PathBuf> {
     Ok(std::env::current_exe()?
@@ -124,47 +123,65 @@ pub fn inspect(engine: &Path, bytes: &[u8], gif: bool) -> Result<Value> {
     );
     Ok(r)
 }
+// A reference holds only the inspected image, never a path or a caller-supplied URL.
+// Move its single base64 allocation into the selected provider's request.
+pub struct Reference(String);
+
+impl Reference {
+    pub fn from_bytes(format: &str, bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            match format {
+                "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+                "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+                _ => false,
+            },
+            "References must be PNG, JPEG or WebP."
+        );
+        let mut url = format!("data:image/{format};base64,");
+        url.reserve_exact(bytes.len().div_ceil(3) * 4);
+        STANDARD.encode_string(bytes, &mut url);
+        Ok(Self(url))
+    }
+
+    pub fn into_url(self) -> String {
+        self.0
+    }
+
+    pub fn into_api_image(self) -> Value {
+        let mut image = json!({});
+        image["image_url"] = Value::String(self.0);
+        image
+    }
+}
+
 pub struct Inputs {
-    pub files: Vec<PathBuf>,
-    pub images: Vec<Value>,
+    pub images: Vec<Reference>,
     pub mask: Option<Value>,
-    _dir: tempfile::TempDir,
 }
 pub fn prepare(job: &Job, engine: &Path, paid: bool) -> Result<Inputs> {
-    let dir = tempfile::tempdir()?;
-    let mut files = vec![];
-    let mut images = vec![];
+    let mut images = Vec::with_capacity(job.images.len());
     let mut first_size = None;
     let mut remaining = 24 * 1024 * 1024;
     for (index, f) in job.images.iter().enumerate() {
         let limit = (12 * 1024 * 1024).min(remaining);
         ensure!(f.is_file(), "A reference image is not a local file.");
-        let mut bytes = vec![];
-        File::open(f)?.take(limit + 1).read_to_end(&mut bytes)?;
+        let file = File::open(f)?;
+        let len = file.metadata()?.len();
         ensure!(
-            bytes.len() as u64 <= limit,
+            len <= limit,
             "Reference images exceed 12 MiB per file or 24 MiB in total."
         );
-        remaining -= bytes.len() as u64;
+        let mut bytes = Vec::with_capacity(len as usize + 1);
+        file.take(len + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 == len, "Image changed during read.");
+        remaining -= len;
         let r = inspect(engine, &bytes, false)?;
         let fmt = r["format"].as_str().unwrap();
         if index == 0 {
             first_size = Some((r["width"].clone(), r["height"].clone()));
         }
-        ensure!(
-            matches!(fmt, "png" | "jpeg" | "webp"),
-            "References must be PNG, JPEG or WebP."
-        );
-        if paid {
-            images.push(
-                json!({"image_url":format!("data:image/{fmt};base64,{}",STANDARD.encode(bytes))}),
-            );
-        } else {
-            // Freeze exactly the validated bytes. Never pass user paths to the model.
-            let path = dir.path().join(format!("reference-{index}.{fmt}"));
-            fs::write(&path, bytes)?;
-            files.push(path);
-        }
+        images.push(Reference::from_bytes(fmt, &bytes)?);
     }
     let mask = if let Some(f) = &job.mask {
         ensure!(
@@ -191,16 +208,11 @@ pub fn prepare(job: &Job, engine: &Path, paid: bool) -> Result<Inputs> {
             first_size == Some((r["width"].clone(), r["height"].clone())),
             "Mask size must match first image."
         );
-        Some(json!({"image_url":format!("data:image/png;base64,{}",STANDARD.encode(bytes))}))
+        Some(Reference::from_bytes("png", &bytes)?.into_api_image())
     } else {
         None
     };
-    Ok(Inputs {
-        mask,
-        files,
-        images,
-        _dir: dir,
-    })
+    Ok(Inputs { mask, images })
 }
 
 // Preserve a deliberately narrow, static SVG subset. Never render returned XML.
@@ -292,24 +304,28 @@ fn timing_matches(data: &Value, frames: u32, ms: u32) -> bool {
 }
 pub struct Destination {
     path: PathBuf,
-    tmp: NamedTempFile,
 }
 impl Destination {
     pub fn new(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let parent = path.parent().context("Expected output directory.")?;
         fs::create_dir_all(parent)?;
-        let tmp = tempfile::Builder::new()
-            .prefix(".gih-")
-            .tempfile_in(parent)?;
         if let Ok(existing) = fs::symlink_metadata(&path) {
             ensure!(existing.is_file(), "Output is not a regular file.");
         }
-        Ok(Self { path, tmp })
+        // Check write access before spending a request. Close the anonymous
+        // probe immediately so a killed provider wait leaves no placeholder.
+        drop(tempfile::tempfile_in(parent)?);
+        Ok(Self { path })
     }
-    fn publish(mut self, bytes: &[u8]) -> Result<PathBuf> {
-        self.tmp.write_all(bytes)?;
-        self.tmp.as_file().sync_all()?;
+    fn publish(self, bytes: &[u8]) -> Result<PathBuf> {
+        // Only stage validated output, on the same filesystem as its destination.
+        let parent = self.path.parent().context("Expected output directory.")?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".gih-")
+            .tempfile_in(parent)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
         let stem = self.path.file_stem().context("Missing file name")?;
         for n in 1..=999 {
             let mut dest = self.path.clone();
@@ -319,16 +335,16 @@ impl Destination {
                 name.push(self.path.extension().unwrap());
                 dest.set_file_name(name);
             }
-            match self.tmp.persist_noclobber(&dest) {
+            match tmp.persist_noclobber(&dest) {
                 Ok(_) => return Ok(dest),
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => self.tmp = e.file,
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = e.file,
                 Err(e) => {
-                    self.tmp = e.file;
+                    tmp = e.file;
                     break;
                 }
             }
         }
-        let (_, saved) = self.tmp.keep().context("Cannot retain received image.")?;
+        let (_, saved) = tmp.keep().context("Cannot retain received image.")?;
         bail!(
             "Cannot publish image. Recover the validated original from {}.",
             saved.display()
@@ -414,6 +430,20 @@ impl Destination {
 mod tests {
     use super::*;
     #[test]
+    fn inline_image_preserves_inspected_bytes_and_checks_the_format() {
+        let bytes = b"RIFF\x00\x00\x00\x00WEBPfixture";
+        let image = Reference::from_bytes("webp", bytes).unwrap();
+        let allocation = image.0.as_ptr();
+        let api = image.into_api_image();
+        let url = api["image_url"].as_str().unwrap();
+        assert_eq!(url.as_ptr(), allocation);
+        let encoded = url.strip_prefix("data:image/webp;base64,").unwrap();
+        assert_eq!(STANDARD.decode(encoded).unwrap(), bytes);
+        assert!(Reference::from_bytes("png", bytes).is_err());
+        assert!(Reference::from_bytes("jpeg", b"not an image").is_err());
+        assert!(Reference::from_bytes("gif", b"GIF89a").is_err());
+    }
+    #[test]
     fn same_total_does_not_prove_each_frame_delay() {
         let mut data = json!({"frames":2,"durationMs":300,"frameDelaysMs":[100,200]});
         assert!(!timing_matches(&data, 2, 150));
@@ -441,6 +471,22 @@ mod tests {
         ] {
             assert!(svg(svg_text(body).as_bytes()).is_err());
         }
+    }
+    #[test]
+    fn preflight_leaves_no_placeholder_and_publish_rechecks_collisions() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("shared.png");
+        let a = Destination::new(&out).unwrap();
+        let b = Destination::new(&out).unwrap();
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+        assert_eq!(b.publish(b"first").unwrap(), out);
+        let next = a.publish(b"second").unwrap();
+        assert_eq!(next, d.path().join("shared-v2.png"));
+        assert_eq!(fs::read(&out).unwrap(), b"first");
+        assert_eq!(fs::read(&next).unwrap(), b"second");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
+        assert!(Destination::new(&out.join("bad.png")).is_err());
+        assert!(Destination::new(d.path()).is_err());
     }
     #[test]
     fn never_overwrite() {

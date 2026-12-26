@@ -191,6 +191,34 @@ test("malformed provider bytes and modified outputs require a deliberate decisio
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex")
 const original = Buffer.from(gif, "base64")
+const reference = Buffer.from(png, "base64")
+const userFiles = new Map([
+  ["sample.png", reference],
+  [".gih-abc123", Buffer.alloc(0)],
+  ["reference-0.png", Buffer.from("unrelated user file")],
+])
+
+// HOME, TMP, the output directory and CODEX_HOME all live in this sandbox.
+// Check before recovery so startup cleanup cannot conceal a leaked reference.
+function leftovers(dir) {
+  for (const [name, bytes] of userFiles) {
+    assert.ok(readFileSync(path.join(dir, name)).equals(bytes), `Unexpected change to ${name}`)
+  }
+  const leaked = []
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const file = path.join(entry.parentPath, entry.name)
+    const name = path.relative(dir, file)
+    if (userFiles.has(name)) continue
+    if (/^(reference-|\.gih-)/.test(entry.name)) {
+      leaked.push(name)
+    } else if (statSync(file, { throwIfNoEntry: false })?.size >= reference.length) {
+      const bytes = readFileSync(file)
+      if (bytes.includes(reference) || bytes.includes(png)) leaked.push(name)
+    }
+  }
+  return leaked
+}
 
 // Wait for evidence of a specific checkpoint, never a guessed time to kill.
 async function waitFor(file, child, ready = () => true) {
@@ -228,7 +256,7 @@ async function crash(phase) {
       .filter((name) => name.endsWith(".gif"))
       .sort()
   fixture(gif, dir)
-  writeFileSync(file("sample.png"), Buffer.from(png, "base64"))
+  for (const [name, bytes] of userFiles) writeFileSync(file(name), bytes)
   writeFileSync(file("turns"), "")
   writeFileSync(file("pause"), phase)
 
@@ -245,6 +273,7 @@ async function crash(phase) {
     assert.equal(live.attempts, before ? 0 : 2)
     assert.equal(turns(), before ? "" : "ab")
     cli(m, /already has an active runner/)
+    const liveFiles = leftovers(dir)
     if (phase === "published") {
       // Hold only the journal transaction while Codex replies. The output can
       // appear, but the runner cannot commit its receipt before we kill it.
@@ -257,6 +286,7 @@ async function crash(phase) {
     const [code, signal] = await exited
     assert.ok(signal === "SIGKILL" || (win && Number.isInteger(code) && code !== 0))
     if (!holder) await waitFor(file("eof"))
+    assert.deepEqual({ live: liveFiles, killed: leftovers(dir) }, { live: [], killed: [] })
   } finally {
     if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL")
     await exited
@@ -265,7 +295,7 @@ async function crash(phase) {
       assert.equal((await once(holder, "exit"))[0], 0)
     }
   }
-  return { m, cli, status, journal, turns, outputs, file, savedCount }
+  return { m, cli, status, journal, turns, outputs, file, savedCount, dir }
 }
 
 function verifyReceipt(item, file) {
@@ -276,7 +306,7 @@ function verifyReceipt(item, file) {
 }
 
 test("CLI crash before submission leaves the item queued and consumes no requests", async () => {
-  const { m, cli, status, journal, turns, outputs, file, savedCount } = await crash("before")
+  const { m, cli, status, journal, turns, outputs, file, savedCount, dir } = await crash("before")
   assert.equal(journal().items[0].state, "queued")
   const recovered = status()
   assert.equal(recovered.state, "queued")
@@ -290,11 +320,12 @@ test("CLI crash before submission leaves the item queued and consumes no request
   assert.equal(turns(), "a")
   assert.equal(savedCount(), 1)
   assert.deepEqual(outputs(), ["crasha.gif"])
+  assert.deepEqual(leftovers(dir), [])
 })
 
 for (const phase of ["submitted", "published"]) {
   test(`CLI crash with a ${phase} item preserves files and requires an explicit revision`, async () => {
-    const { m, cli, status, journal, turns, outputs, file, savedCount } = await crash(phase)
+    const { m, cli, status, journal, turns, outputs, file, savedCount, dir } = await crash(phase)
     const published = phase === "published"
     const saved = published ? ["crasha.gif", "crashb.gif"] : ["crasha.gif"]
     assert.deepEqual(outputs(), saved)
@@ -349,7 +380,7 @@ for (const phase of ["submitted", "published"]) {
     assert.equal(savedCount(), saved.length + 2)
     assert.deepEqual(outputs(), [...saved, target, "crashc.gif"].sort())
     assert.deepEqual(snapshot(), prior)
-    assert.deepEqual(readFileSync(file("sample.png")), Buffer.from(png, "base64"))
+    assert.deepEqual(leftovers(dir), [])
   })
 }
 

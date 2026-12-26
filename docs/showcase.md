@@ -27,7 +27,7 @@ Choose your agents, sign in once through Codex and close the manager. Ask the ag
 | **Route and cost controls**        | **Queue and review**                       |
 | ![Defaults](showcase/defaults.png) | ![Activity](showcase/tasks.png)            |
 
-[Get GPT-Image Hub](https://github.com/lazyalex616/GPT-Image-opencode/releases/tag/v1.0.0) · [CLI guide](../hub/README.md) · [OpenCode plugin](../README.md)
+[Get GPT-Image Hub](https://github.com/lazyalex616/GPT-Image-opencode/releases/tag/v1.0.1) · [CLI guide](../hub/README.md) · [OpenCode plugin](../README.md)
 
 ## 中文说明
 

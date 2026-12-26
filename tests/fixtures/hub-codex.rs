@@ -7,6 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Both archive suites use this synthetic one-pixel PNG.
+const TEST_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==";
+
 // Crash tests opt in with an empty turns file. Count actual turn/start calls
 // across processes using only synthetic labels, never prompts or media.
 fn wait_for_disconnect(root: &Path, verb: &str, line: &str) -> bool {
@@ -83,6 +86,13 @@ fn main() {
             return;
         }
         assert!(line.contains(&format!(r#""method":"{verb}""#)));
+        if verb == "turn/start" {
+            // Check the full reference even when the fixture will block before replying.
+            assert!(!line.contains("reference-path.png") && !line.contains("sample.png"));
+            assert_eq!(line.matches("data:image/").count(), 1);
+            assert!(line.contains(&format!(r#""url":"data:image/png;base64,{TEST_PNG}""#)));
+            assert!(line.contains("纸灯笼"));
+        }
         if wait_for_disconnect(&root, verb, &line) {
             assert!(lines.next().is_none());
             fs::write(root.join("eof"), []).unwrap();
@@ -99,9 +109,6 @@ fn main() {
                 );
             }
             "turn/start" => {
-                assert!(!line.contains("reference-path.png"));
-                assert!(line.contains("data:image/png;base64,"));
-                assert!(line.contains("纸灯笼"));
                 println!(r#"{{"id":4,"result":{{"turn":{{"id":"n"}}}}}}"#);
                 println!("{}", fs::read_to_string(root.join("events.jsonl")).unwrap());
             }
