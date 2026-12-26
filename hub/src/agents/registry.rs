@@ -105,6 +105,54 @@ pub(super) fn prepare(file: &Path, machine: &str) -> Result<Option<Registration>
     }))
 }
 
+// Only remove the exact single-machine row written by this installer. If
+// another tool reformatted or expanded it, the installer no longer owns it.
+pub(super) fn remove(file: &Path, machine: &str) -> Result<Option<Registration>> {
+    if !super::exists(file) {
+        return Ok(None);
+    }
+    ensure!(
+        regular(file) && file.metadata()?.len() < 4 * 1024 * 1024 && !machine.is_empty(),
+        "Unknown registry."
+    );
+    let before = fs::read(file)?;
+    let raw = std::str::from_utf8(&before)?;
+    let mut doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+    ensure!(doc["version"] == 1, "Unknown registry.");
+    let rows = doc["skills"].as_array_mut().context("Invalid skills.")?;
+    let entry = json!({"name":NAME,"class":"shared","source":SOURCE,"clients":["opencode","codex"],"machines":[machine.to_ascii_lowercase()]});
+    let Some(index) = rows
+        .iter()
+        .position(|v| v["name"] == NAME || v["source"] == SOURCE)
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        rows.remove(index) == entry
+            && rows
+                .iter()
+                .all(|v| v["name"] != NAME && v["source"] != SOURCE),
+        "Registration scope changed."
+    );
+    let needle = entry.to_string();
+    let mut start = raw.find(&needle).context("Registration format changed.")?;
+    let mut end = start + needle.len();
+    if let Some(rest) = raw[end..].trim_start().strip_prefix(',') {
+        end = raw.len() - rest.len();
+    } else if let Some(prefix) = raw[..start].trim_end().strip_suffix(',') {
+        start = prefix.len();
+    }
+    let mut after = raw.to_owned();
+    after.replace_range(start..end, "");
+    let check: Value = serde_json::from_str(after.trim_start_matches('\u{feff}'))?;
+    ensure!(check == doc, "Unexpected registry delta.");
+    Ok(Some(Registration {
+        path: file.to_owned(),
+        before,
+        after,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +172,9 @@ mod tests {
         let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(doc["skills"][0]["machines"], json!(["desk"]));
         assert_eq!(doc["skills"][1], json!({"name":"other"}));
+        assert!(remove(&file, "peer").is_err());
+        remove(&file, "desk").unwrap().unwrap().commit().unwrap();
+        let restored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(restored, serde_json::from_str::<Value>(text).unwrap());
     }
 }

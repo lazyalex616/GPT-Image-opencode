@@ -47,6 +47,7 @@ pub(super) struct Verified {
     pub size: (u32, u32),
     pub times: Vec<u32>,
     pub once: bool,
+    pub plays: u32,
     pub transparent: bool,
 }
 
@@ -154,6 +155,10 @@ pub(super) fn validate(
             }
         }
     }
+    let plays = match reader.repeat() {
+        Repeat::Infinite => 0,
+        Repeat::Finite(n) => u32::from(n) + 1,
+    };
     let once = reader.repeat() == Repeat::Finite(0);
     ensure!(
         reader.into_inner().stream_position()? == data.len() as u64,
@@ -165,6 +170,7 @@ pub(super) fn validate(
         size,
         times,
         once,
+        plays,
         transparent: has_transparency,
     })
 }

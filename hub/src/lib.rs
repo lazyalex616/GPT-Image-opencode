@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-#[derive(Default, Clone, Copy, Deserialize, clap::ValueEnum, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Copy, Deserialize, Serialize, clap::ValueEnum, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     #[default]
@@ -13,7 +13,14 @@ pub enum Mode {
     Auto,
 }
 
-#[derive(Default, Deserialize)]
+pub const MODELS: &[&str] = &[
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
+    "gpt-image-2.5-flare",
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2",
+];
+#[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
     #[serde(default)]
@@ -22,6 +29,18 @@ pub struct Job {
     pub out: PathBuf,
     #[serde(default)]
     pub images: Vec<PathBuf>,
+    #[serde(default, rename = "referenceRoles")]
+    pub reference_roles: Vec<String>,
+    pub agent: Option<String>,
+    #[serde(skip)]
+    pub retry: bool,
+    pub mask: Option<PathBuf>,
+    #[serde(rename = "verifySize")]
+    pub verify_size: Option<String>,
+    #[serde(rename = "verifyModel")]
+    pub verify_model: Option<String>,
+    #[serde(rename = "exactText", default)]
+    pub exact_text: Vec<String>,
     pub model: Option<String>,
     pub size: Option<String>,
     #[serde(rename = "aspectRatio")]
@@ -51,6 +70,11 @@ pub struct Plan {
     pub output_compression: Option<u32>,
     pub reasons: Vec<&'static str>,
     pub references: usize,
+    pub masked: bool,
+    pub verify_size: Option<String>,
+    pub verify_model: Option<String>,
+    #[serde(skip_serializing)]
+    instructions: String,
 }
 
 pub fn format_of(path: &std::path::Path) -> Result<&'static str> {
@@ -98,19 +122,56 @@ impl Job {
             self.images.len() <= 5,
             "Up to five reference images are supported."
         );
+        ensure!(
+            self.agent.as_deref().is_none_or(|a| matches!(
+                a,
+                "codex"
+                    | "opencode"
+                    | "cursor"
+                    | "grok"
+                    | "claude"
+                    | "qwen"
+                    | "gemini"
+                    | "copilot"
+                    | "trae-cn"
+                    | "workbuddy"
+                    | "doubao"
+                    | "cli"
+                    | "other"
+            )),
+            "Use a known agent ID or other."
+        );
+        ensure!(
+            self.reference_roles.is_empty() || self.reference_roles.len() == self.images.len(),
+            "Supply one reference role per image."
+        );
+        let mut instructions = String::new();
+        for (i, role) in self.reference_roles.iter().enumerate() {
+            ensure!(!role.trim().is_empty(), "Empty reference role.");
+            instructions.push_str(&format!(
+                "
+Reference {}: {}",
+                i + 1,
+                role
+            ));
+        }
+        if !self.exact_text.is_empty() {
+            ensure!(
+                self.exact_text.iter().all(|s| !s.trim().is_empty()),
+                "Empty text line."
+            );
+            instructions.push_str(&format!("
+Reproduce exactly these lines, in order, preserving all glyphs and punctuation. Do not translate or add lettering. Lines: {}",serde_json::to_string(&self.exact_text)?));
+        }
         let format = format_of(&self.out)?;
+        if self.mask.is_some() {
+            ensure!(
+                !self.images.is_empty() && matches!(format, "webp" | "png" | "jpeg"),
+                "A mask requires a still edit with a reference."
+            );
+        }
         let gif = format == "gif";
-        let model = choice(
-            self.model.as_deref(),
-            "image model",
-            &[
-                "gpt-image-2.6-flare",
-                "gpt-image-2.6-sunburst",
-                "gpt-image-2.5-flare",
-                "gpt-image-2.5-sunburst",
-                "gpt-image-2",
-            ],
-        )?;
+        let model = choice(self.model.as_deref(), "image model", MODELS)?;
         let quality = choice(
             self.quality.as_deref(),
             "quality",
@@ -198,6 +259,23 @@ impl Job {
             );
         }
         let mut reasons = Vec::new();
+        if self.mask.is_some() {
+            reasons.push("mask");
+        }
+        let verify_model = choice(self.verify_model.as_deref(), "verification model", MODELS)?;
+        let verify_size = self
+            .verify_size
+            .as_deref()
+            .map(|s| pair(&s.replace(['×', 'X'], "x"), 'x').map(|(w, h)| format!("{w}x{h}")))
+            .transpose()?;
+        ensure!(
+            model.is_none() || verify_model.is_none() || model == verify_model,
+            "Conflicting required models."
+        );
+        ensure!(
+            size.is_none() || verify_size.is_none() || size == verify_size,
+            "Conflicting sizes."
+        );
         if model.is_some() {
             reasons.push("model")
         }
@@ -238,6 +316,10 @@ impl Job {
             output_compression: self.output_compression,
             reasons,
             references: self.images.len(),
+            masked: self.mask.is_some(),
+            verify_size,
+            verify_model,
+            instructions,
         };
         ensure!(
             plan.prompt(&self.prompt).chars().count() <= 32000,
@@ -248,10 +330,18 @@ impl Job {
 }
 impl Plan {
     pub fn prompt(&self, s: &str) -> String {
-        match &self.aspect_ratio {
-            Some(r) => format!("{s} Use a {r} aspect ratio."),
-            None => s.to_owned(),
+        let mut prompt = format!("{s}{}", self.instructions);
+        if let Some(r) = &self.aspect_ratio {
+            prompt.push_str(&format!(" Use a {r} aspect ratio."));
         }
+        if self.size.is_none()
+            && let Some(size) = &self.verify_size
+        {
+            prompt.push_str(&format!(
+                " Requested native canvas: {size} pixels. No upscaling."
+            ));
+        }
+        prompt
     }
     pub fn authorize(&self, allow_api: bool) -> Result<()> {
         ensure!(
@@ -285,6 +375,24 @@ mod tests {
             prompt: "private text".into(),
             ..Job::default()
         }
+    }
+    #[test]
+    fn verification_never_selects_api() {
+        let mut j = job("png");
+        j.verify_size = Some("3840x2160".into());
+        j.verify_model = Some(MODELS[0].into());
+        j.exact_text = vec!["示例".into()];
+        let p = j.plan().unwrap();
+        assert!(!p.paid);
+        assert!(p.prompt("test").contains("示例"));
+        assert!(!serde_json::to_string(&p).unwrap().contains("示例"));
+        j.reference_roles.push("style".into());
+        assert!(j.plan().is_err());
+        j.images.push("sample.png".into());
+        j.mask = Some("mask.png".into());
+        assert!(j.plan().is_err());
+        j.mode = Mode::Auto;
+        assert!(j.plan().unwrap().paid);
     }
     #[test]
     fn auto_is_not_paid_by_default() {

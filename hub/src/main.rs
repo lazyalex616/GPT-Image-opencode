@@ -1,8 +1,10 @@
 mod agents;
 mod api;
+mod batch;
 mod codex;
 mod credentials;
 mod media;
+mod settings;
 mod skill;
 mod usage;
 
@@ -31,6 +33,22 @@ enum Action {
     Status,
     /// Read account usage, reset windows and local image counts. Never generates.
     Quota,
+    /// Read current subscription tool support and measured native outcomes.
+    Capabilities,
+    /// Read or replace local preferences. Does not authorize billing.
+    Settings {
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// List local batch summaries without prompts.
+    Tasks,
+    /// Start, preflight, pause, cancel, review or resume a batch.
+    Batch {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long)]
+        allow_api: bool,
+    },
     /// Discover compatible agents or deploy one shared skill and user-local runtime.
     Agents {
         #[command(subcommand)]
@@ -65,6 +83,21 @@ enum Action {
 enum Agents {
     /// Read-only detection of local clients and existing installations.
     Scan,
+    /// Restore manager-owned files for selected agents.
+    Repair {
+        #[arg(long, required = true)]
+        stdin: bool,
+    },
+    /// Unregister managed files without deleting credentials.
+    Uninstall {
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Check for the latest verified Windows release and optionally install it.
+    Update {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Install selected agent IDs from one JSON object on stdin.
     Deploy {
         #[arg(long, required = true)]
@@ -118,7 +151,7 @@ fn bounded(mut reader: impl Read, max: u64) -> Result<Zeroizing<String>> {
     Ok(buf)
 }
 impl Input {
-    fn read(self) -> Result<Job> {
+    fn text(self, max: u64) -> Result<Zeroizing<String>> {
         let source: Box<dyn Read> = match self.file {
             Some(path) => {
                 ensure!(path.is_file(), "Expected a JSON job file.");
@@ -126,49 +159,83 @@ impl Input {
             }
             None => Box::new(io::stdin().lock()),
         };
-        let buf = bounded(source, 256 * 1024)?;
-        let job: Job = serde_json::from_str(&buf).map_err(|_| {
+        bounded(source, max)
+    }
+    fn read(self) -> Result<Job> {
+        let buf = self.text(1024 * 1024)?;
+        let mut job: Job = serde_json::from_str(&buf).map_err(|_| {
             anyhow::anyhow!(
                 "Invalid job. Provide prompt, out and supported options in one JSON object."
             )
         })?;
+        let explicit = serde_json::from_str::<Value>(&buf)?.get("mode").is_some();
+        settings::apply(&mut job, &settings::load()?, explicit)?;
         media::validate_paths(&job)?;
         Ok(job)
     }
 }
-fn generate(job: Job, allow_api: bool) -> Result<Value> {
+fn generate_guarded(
+    job: Job,
+    allow_api: bool,
+    before: impl FnOnce() -> Result<()>,
+) -> Result<Value> {
+    let cfg = settings::load()?;
+    let mut submitted = false;
+    let outcome = submit(&job, allow_api, &cfg, || {
+        before()?;
+        submitted = true;
+        Ok(())
+    });
+    let tracked = submitted && usage::record(&job, outcome.as_ref().ok(), cfg.unit_cents).is_ok();
+    let mut receipt = outcome?;
+    receipt["usageRecorded"] = json!(tracked);
+    receipt["estimatedCents"] = if receipt["paid"] == true {
+        if cfg.unit_cents > 0 {
+            json!(cfg.unit_cents)
+        } else {
+            Value::Null
+        }
+    } else {
+        json!(0)
+    };
+    Ok(receipt)
+}
+fn submit(
+    job: &Job,
+    allow_api: bool,
+    cfg: &settings::Settings,
+    before: impl FnOnce() -> Result<()>,
+) -> Result<Value> {
     let plan = job.plan()?;
     plan.authorize(allow_api)?;
+    if plan.paid {
+        settings::check_paid(cfg)?;
+    }
     let engine = media::sibling()?;
     media::require_engine(&engine)?;
     if plan.format == "gif" {
         media::require_gif_support(&engine)?;
     }
-    let mut inputs = media::prepare(&job, &engine, plan.paid)?;
+    let mut inputs = media::prepare(job, &engine, plan.paid)?;
     let dest = media::Destination::new(&job.out)?;
     let (bytes, meta) = if plan.paid {
         let key = credentials::load()?;
-        api::generate(
-            &key,
-            plan.payload(&job.prompt, std::mem::take(&mut inputs.images))?,
-        )?
+        let mut payload = plan.payload(&job.prompt, std::mem::take(&mut inputs.images))?;
+        if let Some(mask) = inputs.mask {
+            payload["mask"] = mask;
+        }
+        api::generate(&key, payload, before)?
     } else {
-        let prompt = plan.prompt(&job.prompt);
-        let gif = plan.frame_count.zip(plan.frame_duration_ms);
-        let bytes = codex::generate(
-            &prompt,
-            gif,
+        codex::generate(
+            &plan.prompt(&job.prompt),
+            plan.frame_count.zip(plan.frame_duration_ms),
             plan.background.as_deref() == Some("transparent"),
             &inputs.files,
-        )?;
-        (bytes, json!({}))
+            before,
+        )?
     };
-    let mut receipt = dest
-        .finish(&engine, &bytes, &plan, meta)
-        .context("Image received but validation or saving failed. Do not retry automatically.")?;
-    // A local statistics failure must never cause a duplicate image request.
-    receipt["usageRecorded"] = json!(usage::record(plan.paid).is_ok());
-    Ok(receipt)
+    dest.finish(&engine, &bytes, &plan, meta)
+        .context("Image received but validation or saving failed. Do not retry automatically.")
 }
 fn run(cmd: Action) -> Result<Value> {
     Ok(match cmd {
@@ -185,15 +252,43 @@ fn run(cmd: Action) -> Result<Value> {
                 "keySource":key_source,"skill":skill::present(),"engine":engine
             })
         }
+        Action::Settings { stdin: true } => settings::save(&bounded(io::stdin().lock(), 4096)?)?,
+        Action::Settings { stdin: false } => serde_json::to_value(settings::load()?)?,
+        Action::Batch { input, allow_api } => {
+            batch::run(&input.text(32 * 1024 * 1024)?, allow_api)?
+        }
+        Action::Tasks => batch::list()?,
+        Action::Capabilities => {
+            let reported = codex::capabilities().unwrap_or(Value::Null);
+            json!({"version":env!("CARGO_PKG_VERSION"),"subscription":{
+              "provider":reported,"formats":["png","gif"],"requestFields":["aspectRatio","background","frame_count","frame_duration_ms","referenceRoles","exactText"],
+              "verificationOnly":["verifySize","verifyModel"],"observed":usage::summary()["observedSubscription"]},
+              "api":{"requiresConsent":true,"supportedModels":gpt_image_hub::MODELS,"formats":["png","gif","jpeg","webp","svg"],"mask":true}
+            })
+        }
         Action::Quota => {
             let mut info = codex::quota().unwrap_or_else(
                 |_| json!({"plan":null,"image":{"available":false},"rateLimitsAvailable":false}),
             );
             info["local"] = usage::summary();
+            info["low"] = json!(["primary", "secondary"].iter().any(|key| {
+                info["codex"][key]["resetsAt"]
+                    .as_i64()
+                    .is_none_or(|at| at > chrono::Utc::now().timestamp())
+                    && info["codex"][key]["remainingPercent"]
+                        .as_u64()
+                        .is_some_and(|v| v <= 10)
+            }));
             info
         }
         Action::Agents { command } => match command {
             Agents::Scan => agents::scan()?,
+            Agents::Repair { .. } => agents::repair(&bounded(io::stdin().lock(), 4096)?)?,
+            Agents::Uninstall { confirm } => {
+                ensure!(confirm, "Explicit confirmation required.");
+                agents::uninstall()?
+            }
+            Agents::Update { apply } => agents::update(apply)?,
             Agents::Deploy { .. } => agents::deploy(&bounded(io::stdin().lock(), 4096)?)?,
         },
         Action::Login => {
@@ -222,8 +317,23 @@ fn run(cmd: Action) -> Result<Value> {
             credentials::set(key.trim_end_matches(['\n', '\r']), replace)?;
             json!({"storedKey":true})
         }
-        Action::Plan(input) => serde_json::to_value(input.read()?.plan()?)?,
-        Action::Generate { input, allow_api } => generate(input.read()?, allow_api)?,
+        Action::Plan(input) => {
+            let p = input.read()?.plan()?;
+            let cfg = settings::load()?;
+            let mut info = serde_json::to_value(&p)?;
+            info["estimatedCents"] = if !p.paid {
+                json!(0)
+            } else if cfg.unit_cents > 0 {
+                json!(cfg.unit_cents)
+            } else {
+                Value::Null
+            };
+            info["budgetAllows"] = json!(!p.paid || settings::check_paid(&cfg).is_ok());
+            info
+        }
+        Action::Generate { input, allow_api } => {
+            generate_guarded(input.read()?, allow_api, || Ok(()))?
+        }
     })
 }
 fn main() -> ExitCode {

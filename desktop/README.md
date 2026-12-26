@@ -2,17 +2,45 @@
 
 This small Windows Forms app manages agent installation, credentials and usage. Image requests stay in your chosen agent. You can close the manager after setup.
 
-The manager follows the Windows display language (`CurrentUICulture`) at launch. All Chinese locales use Simplified Chinese. Other locales use English. Navigation, agent status, messages, usage and local dates follow that choice. Windows supplies the native file picker and system buttons. Agent IDs, paths, CLI commands and JSON fields stay unchanged.
+The manager follows the Windows display language by default. Chinese locales use Simplified Chinese. Other locales use English. Override this in **Settings**. Applying a new language reopens only the manager. Windows translates native dialogs and buttons. Agent IDs, file paths, CLI commands and JSON fields remain unchanged.
 
 ## Use the manager
 
-- **Agents** (Agent 部署) is the home screen. The manager calls the adjacent Hub CLI to scan local agents. Review the preselected compatible targets and click once to install or update the skill and matching command-line tools. Only selected target IDs go through the UTF-8 pipe. The CLI resolves the destinations. Compatible agents may discover a shared skill even when only one is selected. On managed machines a shared deployment can register this machine in the skill registry. The app leaves running clients alone. **Export skill** (导出技能包) exports a folder and a ZIP for client-specific import. Both contain the same guide, local Windows binaries and notices. They contain no credentials. Clients that block executables or run in the cloud need a compatible local tool integration.
-- **Accounts** (账号连接) checks local sign-in and key availability. **Sign in** (登录 ChatGPT) starts official Codex device authorization in a separate window. The masked API key field sends only the new key to `key set --stdin`. Windows Credential Manager stores it. Replacing an existing key requires confirmation. The dedicated `GPT_IMAGE_HUB_API_KEY` environment override disables saving in this window.
-- **Usage** (额度与用量) runs `quota` on first view and on manual refresh. There is no background polling. Reset times are local. A Pro seven-day window is shared across ChatGPT and Codex tasks, including images. A percentage cannot tell you how many images remain. Other windows show the duration the account reports. If the service reports only the shared Pro window, the summary shows the remaining shared percentage and next reset. Unavailable figures are marked **Not reported** (未提供). Local totals count successful Hub operations on this machine only.
+### Overview · 首页
+
+Check ChatGPT sign-in, available allowance, detected applications, deployment and local usage at a glance. The app refreshes at startup and on demand. A local clock updates the countdown without polling the provider. When an image count is unavailable, the overview shows the lowest reported shared percentage. Shared allowance covers other tasks too. It cannot predict how many images remain. At 10% or less, check usage before starting a batch.
+
+### Agents · Agent 管理
+
+Review detected targets and select **Install** or **Update**. The manager passes selected IDs to the adjacent CLI through a UTF-8 pipe. Compatible applications may discover a common skill even if only one was selected. Existing sessions keep running.
+
+Detection, installation, sign-in and recorded saves are separate measures. A launcher on disk cannot establish that its associated editor is signed in. Hover over a row to inspect its executable and skill location. Counts use the agent ID supplied with each Hub job. Prior saves do not prove that credentials still work.
+
+**Export skill** creates a folder and a ZIP with the shared guide, local Windows binaries and notices. Both exclude credentials. Import depends on the destination client's ability to run local commands.
+
+### Accounts · 账号连接
+
+Sign in through the official Codex device flow. The masked project key field sends the new key to `key set --stdin` for Windows Credential Manager. Replacing an existing key requires confirmation. A dedicated `GPT_IMAGE_HUB_API_KEY` environment override disables local key edits.
+
+### Image defaults · 生图设置
+
+Choose a preferred route, paid API model, concurrency and request limits. Subscription is the default. Paid requests require explicit authorization from the calling agent. Setting the maximum paid request count to zero disables paid use.
+
+Enter an estimated per-call cost and a batch cap in US cents. The app shows the maximum estimated spend under these settings. A zero budget leaves request-count limits in effect. OpenAI determines actual charges. **Check capabilities** reads the official tool flag and locally measured subscription results without requesting a new image.
+
+### Activity · 任务与用量
+
+View quota windows and local reset times. Select **Tasks & stats** for weekly and monthly counts, failed attempts, retries, estimates and breakdowns by agent. Missing pricing is flagged separately. The batch list shows the 100 most recently updated local journals. Pause or cancel stops new submissions. In-flight requests may still finish. Resume through your agent in the original project with the same manifest. The journal omits prompts.
+
+### Settings · 设置
+
+Run diagnostics, repair detected damaged installations, or uninstall the shared skill and managed links. Uninstalling the skill affects all compatible agents on this PC. Accounts, saved images and runtime files are retained.
+
+Check GitHub for the latest stable release on demand. A confirmed update installs a verified package alongside the old one. The manager shows the path of the new executable. Open it for future management. Existing sessions remain open.
 
 ## Build and check
 
-Run `npm run build:hub` for a complete build. For the desktop check alone, use the following commands in PowerShell from the repository root on 64-bit Windows with .NET Framework 4.8. The offline harness tests simulated scan, deployment, account and quota states, verifies UTF-8 pipes with a hidden copy of itself, renders the sample screens at 100% and 150% in both languages, and writes the app icon. It checks Chinese and English fallback with `zh-TW` and `fr-FR`, along with deployment reason codes and older Chinese responses. Look under `en-US` and `zh-CN` in the output directory for each scale. Its real CLI calls and interactive prompts are disabled.
+Run `npm run build:hub` for a complete build. For the desktop check alone, use the following commands in PowerShell from the repository root on 64-bit Windows with .NET Framework 4.8. The offline harness tests simulated deployment, accounts, limits, defaults, queue and maintenance states, verifies UTF-8 pipes with a hidden copy of itself, renders the sample screens at 100% and 150% in both languages, and writes the app icon. It checks Chinese and English fallback with `zh-TW` and `fr-FR`, along with deployment reason codes and older Chinese responses. Look under `en-US` and `zh-CN` in the output directory for each scale. Its real CLI calls and interactive prompts are disabled.
 
 ```powershell
 $ErrorActionPreference='Stop'

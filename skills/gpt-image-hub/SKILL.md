@@ -14,6 +14,8 @@ Use the local CLI from this skill. Keep the original files and send image reques
 
 ## Image jobs
 
+Label local counts with your own `agent` ID (codex, opencode, cursor, grok, claude, qwen, gemini, copilot, trae-cn, workbuddy, doubao, cli or other). Read `settings` for preferences. Respect explicit subscription-only requests even when defaults differ. Never infer payment consent from preferences.
+
 1. Choose one prompt, a local `out` path and optional approved still references in `images`. Use absolute paths when the working directory is uncertain. Send one UTF-8 JSON object on stdin to `gpt-image-hub plan --stdin`. Planning does not contact a provider.
 2. Default to `subscription` for PNG or native GIF. Set `aspectRatio` as a composition hint, for example `16:9`. Use `background: "transparent"` for cutouts. For GIF, use 2–16 frames and delays of 20–2000 ms in 10 ms increments. No local interpolation is implied.
 3. Use `auto` for a specific model, exact native size, quality, complexity, JPEG, WebP or SVG. Read `paid` and `route` from the plan before running. A resized copy can be produced locally with the companion `gpt-image convert` command if requested. Label it as a local export.
@@ -44,4 +46,29 @@ Paid native WebP example
 }
 ```
 
-Use `status` for connection state and `quota` for subscription usage and local counts. Shared usage percentages cannot be converted into remaining images. `models` explicitly queries the OpenAI API catalog. A catalog entry does not guarantee access to every option. In OpenCode keep using the existing plugin for batches, history and local conversions.
+## Series and native evidence
+
+For a new series, keep a private manifest in the project. Use `gpt-image-hub batch --file series.json`. Plan first, change action to `run` once, then use `resume` with the same manifest. Never change IDs or switch schedulers to retry a failure. Keep historical OpenCode jobs on their original scheduler.
+
+```json
+{
+  "id": "postcards",
+  "action": "plan",
+  "shared": { "prompt": "Layered paper art" },
+  "concurrency": 2,
+  "reviewEvery": 1,
+  "maxTotalRequests": 2,
+  "jobs": [
+    { "id": "dusk", "job": { "mode": "subscription", "prompt": "Dusk", "out": "dusk.png" } },
+    { "id": "dawn", "job": { "mode": "subscription", "prompt": "Dawn", "out": "dawn.png" } }
+  ]
+}
+```
+
+Check `tasks` and pass `{"id":"postcards","action":"status"}` to `batch --stdin`. After a successful visual check use `{"id":"postcards","action":"approve","item":"dusk","revision":1}`. Pause or cancel using ID and action. Revise one item with its current revision and a replacement job. Check files and usage before any new attempt after an uncertain submission. Keep secrets out of IDs and filenames.
+
+Use `referenceRoles` (one per input) and `exactText` (literal lines) for posters. Check spelling visually. Only a paid still edit can use a local PNG `mask` where clear pixels indicate edits. For subscription edits use a reference and instructions. Other pixels may change.
+
+Use `verifySize` and `verifyModel` to check original pixels and provider evidence without forcing paid access. Report `unconfirmed` fields. GIF format cannot identify a model. Use `capabilities` for current support and previously observed outputs.
+
+Use `status` for connection state and `quota` for usage. Shared percentages cannot be converted into remaining images. `models` explicitly queries the OpenAI API catalog. A catalog entry does not guarantee access to every option.

@@ -136,6 +136,35 @@ test("skill install, collision and managed registry", () => {
   assert.deepEqual(v2.unconfirmed, ["timing"])
   assert.equal(v2.satisfied, false)
 })
+test("verification-only fields never route to paid generation, and settings cannot grant consent", () => {
+  const settings = ok(["settings"])
+  assert.equal(settings.mode, "subscription")
+  const replace = (v) => ok(["settings", "--stdin"], { ...settings, ...v })
+  assert.equal(call(["settings", "--stdin"], { ...settings, allowApi: true }).status, 1)
+  try {
+    replace({ mode: "auto", unitCents: 50, budgetCents: 10 })
+    const p = ok(["plan", "--stdin"], { prompt: "poster", out: "x.png", size: "3840x2160" })
+    assert.equal(p.paid, true)
+    assert.equal(p.estimatedCents, 50)
+    assert.equal(p.budgetAllows, false)
+    const check = ok(["generate", "--stdin"], {
+      ...base,
+      agent: "opencode",
+      referenceRoles: ["character"],
+      exactText: ["一"],
+      verifyModel: "gpt-image-2.6-flare",
+      verifySize: "3840x2160",
+    })
+    assert.equal(check.paid, false)
+    assert.equal(check.native, true)
+    assert.equal(check.loopPlays, 0)
+    assert.deepEqual(check.unconfirmed, ["size", "model"])
+    assert.equal(call(["plan", "--stdin"], { ...base, referenceRoles: ["style", "extra"] }).status, 1)
+    assert.equal(call(["plan", "--stdin"], { ...base, mask: "mask.png" }).status, 1)
+  } finally {
+    replace({})
+  }
+})
 test("malformed outputs have no public destination", () => {
   writeFileSync(file, events("R0lGODlhAAAA"))
   try {
@@ -250,7 +279,18 @@ test("manager deploys one shared runtime, preserves existing user files and coun
   assert.equal(JSON.parse(result.stdout).usageRecorded, true)
   const q = run(["quota"], undefined, { env: { ...subenv, CODEX_BIN: path.join(profile, "missing") } })
   assert.equal(q.image.available, false)
-  assert.deepEqual(q.local, { available: true, total: 1, subscription: 1, today: 1, api: 0 })
+  for (const [key, value] of Object.entries({
+    available: true,
+    total: 1,
+    subscription: 1,
+    today: 1,
+    api: 0,
+    week: 1,
+    month: 1,
+  }))
+    assert.equal(q.local[key], value)
+  assert.equal(q.local.agents.cli, 1)
+  assert.equal(q.local.observedSubscription.gif, 1)
   assert.doesNotMatch(
     readFileSync(path.join(store, "usage.json"), "utf8"),
     /纸灯笼|managed.gif|profile|prompt|api_key/i,

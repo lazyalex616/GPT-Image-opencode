@@ -11,6 +11,7 @@ pub struct Diagnostics {
     pub clipped_edges: Vec<&'static str>,
     pub fringe: bool,
     pub transparent_ratio: f64,
+    pub clear_ratio: f64,
     pub fingerprint: String,
     pub mean_rgb: [u8; 3],
 }
@@ -128,6 +129,7 @@ pub fn inspect(pixels: &RgbaImage) -> Diagnostics {
         clipped_edges,
         fringe: fringe >= 3 && fringe * 8 >= partial,
         transparent_ratio: nonopaque as f64 / n as f64,
+        clear_ratio: pixels.pixels().filter(|p| p[3] == 0).count() as f64 / n as f64,
         fingerprint: hash(pixels),
         mean_rgb: sum.map(|v| ((v + n / 2) / n) as u8),
     }

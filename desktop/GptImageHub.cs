@@ -15,12 +15,17 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Json = System.Collections.Generic.Dictionary<string, object>;
 
+[assembly: System.Reflection.AssemblyTitle("GPT-Image Hub")]
+[assembly: System.Reflection.AssemblyProduct("GPT-Image Hub")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+
 namespace GptImageHub
 {
     static class Program
     {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
+        internal static bool Reopen;
         [STAThread]
         static int Main(string[] args)
         {
@@ -36,7 +41,15 @@ namespace GptImageHub
             try { return Preview.Run(args[0]); }
             catch (Exception ex) { Console.Error.WriteLine(ex.GetType().Name + " " + ex.Message); return 1; }
 #else
-            Application.Run(new HubForm());
+            // Reopen only our management window for a language change. Agents are independent.
+            do {
+                Reopen = false;
+                Json preferences = null;
+                try { preferences = Hub.Call("settings",null,true).GetAwaiter().GetResult(); }
+                catch (Exception) { /* Keep deployment and login accessible if the CLI is missing. */ }
+                Ui.Language = preferences == null ? "system" : Hub.Field(preferences,"language");
+                using (var form = new HubForm(0,preferences)) Application.Run(form);
+            } while (Reopen);
             return 0;
 #endif
         }
@@ -45,9 +58,10 @@ namespace GptImageHub
     // Only display text is localized. Command names, IDs, paths and JSON stay unchanged.
     static class Ui
     {
+        internal static string Language = "system";
         internal static bool Chinese
         {
-            get { return CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh"; }
+            get { return Language == "zh" || (Language != "en" && CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh"); }
         }
 
         internal static CultureInfo Locale
@@ -198,6 +212,10 @@ namespace GptImageHub
                 return new Failure(Ui.T("导出失败，请检查目录权限和同名文件。","Export failed. Check folder permissions and existing files."));
             if (command == "agents scan") return new Failure(Ui.T("扫描失败，请重新扫描或导出技能包。","Scan failed. Scan again or export the skill."));
             if (command == "agents deploy --stdin") return new Failure(Ui.T("部署结果未知，请重新扫描，确认当前安装状态。","Could not verify installation. Scan again to check."));
+            if (command.StartsWith("settings",StringComparison.Ordinal)) return new Failure(Ui.T("无法确认偏好设置，请检查额度限制和本机设置文件。","Could not verify preferences. Check your limits and the local settings file."));
+            if (command.StartsWith("agents update",StringComparison.Ordinal)) return new Failure(Ui.T("更新未确认，请检查网络、版本或下载文件校验。","Update unconfirmed. Check connectivity, release availability and file integrity."));
+            if (command.StartsWith("agents ",StringComparison.Ordinal)) return new Failure(Ui.T("更改未确认，请重新扫描。已修改的文件会受到保护。","Change unconfirmed. Scan again. Local edits are protected."));
+            if (command == "tasks" || command == "batch --stdin") return new Failure(Ui.T("任务状态未确认，请刷新。","Task status unconfirmed. Refresh to check."));
             if (command == "quota") return new Failure(Ui.T("暂时无法读取额度。请检查登录状态后手动刷新。","Usage unavailable. Check your sign-in and refresh."));
             return new Failure(Ui.T("无法读取账号状态，请检查配套 CLI。","Could not read account status. Check the companion CLI."));
         }
@@ -259,7 +277,9 @@ namespace GptImageHub
                         Array.Clear(raw, 0, raw.Length);
                         child.StandardInput.BaseStream.Close();
                     }
-                    child.WaitForExit();
+                    // Bound the wait without killing an update or an active agent.
+                    if (!child.WaitForExit(command.StartsWith("agents update",StringComparison.Ordinal) ? 120000 : 60000))
+                        throw new Failure(Ui.T("等待超时。请刷新核对状态，勿重复操作。","Timed out. Refresh status before trying again."));
                     Task.WaitAll(stdout, stderr);
 #if OFFLINE
                     if (child.ExitCode != 0) throw new InvalidOperationException("UTF-8 pipe fixture exited " + child.ExitCode);
@@ -267,7 +287,7 @@ namespace GptImageHub
                     if (child.ExitCode != 0) throw Classify(command);
 #endif
                     if (!requireJson) return new Json();
-                    Json result = new JavaScriptSerializer { MaxJsonLength = 65536 }.Deserialize<Json>(stdout.Result);
+                    Json result = new JavaScriptSerializer { MaxJsonLength = 4194304 }.Deserialize<Json>(stdout.Result);
                     if (result == null) throw new Failure(Ui.T("没有收到有效回执，操作结果尚未确认。","No valid response. The result is unconfirmed."));
                     return result;
                 }
@@ -372,6 +392,25 @@ namespace GptImageHub
                         e.Graphics.DrawEllipse(pen,5,1,6,6);
                         e.Graphics.DrawArc(pen,2,10,12,10,180,180);
                     }
+                    else if (NavIcon == 3)
+                    {
+                        e.Graphics.DrawLines(pen, new [] {new Point(1,7),new Point(8,1),new Point(15,7),new Point(15,15),new Point(10,15),new Point(10,10),new Point(6,10),new Point(6,15),new Point(1,15),new Point(1,7)});
+                    }
+                    else if (NavIcon == 4)
+                    {
+                        e.Graphics.DrawRectangle(pen,1,2,14,12);
+                        e.Graphics.DrawEllipse(pen,9,4,3,3);
+                        e.Graphics.DrawLines(pen,new [] {new Point(2,12),new Point(6,8),new Point(12,14)});
+                    }
+                    else if (NavIcon == 5)
+                    {
+                        for (int j=0;j<3;j++) {
+                            int x = j == 1 ? 11 : 5, y=3+j*5;
+                            e.Graphics.DrawLine(pen,1,y,x-2,y);
+                            e.Graphics.DrawEllipse(pen,x-2,y-2,4,4);
+                            e.Graphics.DrawLine(pen,x+2,y,15,y);
+                        }
+                    }
                     else
                     {
                         pen.Width=2.6f;
@@ -426,11 +465,12 @@ namespace GptImageHub
     sealed class HubForm : Form
     {
         const int PageWidth = 482;
+        static readonly string AppVersion=typeof(HubForm).Assembly.GetName().Version.ToString(3);
         readonly float scale;
         readonly Panel side;
         Panel targets, track, bar;
-        readonly Panel[] pages = new Panel[3];
-        readonly ActionButton[] tabs = new ActionButton[3];
+        readonly Panel[] pages = new Panel[6];
+        readonly ActionButton[] tabs = new ActionButton[6];
         readonly Dictionary<int, Font> fonts = new Dictionary<int, Font>();
         readonly Dictionary<string, CheckBox> boxes = new Dictionary<string, CheckBox>();
         readonly ToolTip help = new ToolTip { AutoPopDelay=15000, InitialDelay=300 };
@@ -441,8 +481,21 @@ namespace GptImageHub
         Entry secret;
         ActionButton login, keyButton, install;
         Json[] agents = new Json[0];
-        bool signedIn, storedKey, fromEnv, statusKnown, busy, quotaRead, scanned, managed, readingStatus;
+        bool signedIn, storedKey, fromEnv, statusKnown, busy, quotaRead, scanned, managed, readingStatus, engineReady;
+        const int Home = 3, Defaults = 4, Settings = 5, Usage = 2;
+        readonly string[] modes = { "subscription", "auto", "api" };
+        readonly string[] languages = { "system", "en", "zh" };
+        readonly string[] models = { "gpt-image-2.6-sunburst","gpt-image-2.6-flare","gpt-image-2.5-sunburst","gpt-image-2.5-flare","gpt-image-2" };
+        readonly Dictionary<string,NumericUpDown> numbers = new Dictionary<string,NumericUpDown>();
+        ComboBox language, route, model;
+        Label accountLine, homeAgents, homeLeft, homeTime, homeMode, homeCount, homeAdvice, healthLine, versionLine;
+        Label extra, estimate, byAgent, queueStatus, capHint;
+        ActionButton fix, remove, applyUpdate, saveLanguage, saveDefaults;
+        Panel queue, taskRows;
+        Json preferences, lastQuota = new Json();
+        readonly Timer clock = new Timer {Interval=30000};
         int page;
+        bool showingTasks;
 
         int S(int n) { return (int)Math.Round(scale * n); }
         Font Face(int size, bool bold)
@@ -502,7 +555,7 @@ namespace GptImageHub
             }
         }
 
-        internal HubForm(float previewScale = 0)
+        internal HubForm(float previewScale = 0, Json initial = null)
         {
             AutoScaleMode = AutoScaleMode.None;
             using (Graphics g = CreateGraphics()) scale = previewScale > 0 ? previewScale : g.DpiX / 96f;
@@ -527,14 +580,17 @@ namespace GptImageHub
             side.Paint += delegate(object o, PaintEventArgs e) { Ink.Mark(e.Graphics,S(18),S(24),S(35)); };
             Copy(side, "GPT-Image", 57, 20, 96, 26, 15, Color.White, true);
             Copy(side, "H U B", 58, 43, 80, 18, 11, Ink.Pale, true);
-            string[] nav = { Ui.T("Agent 部署","Agents"), Ui.T("账号连接","Accounts"), Ui.T("额度与用量","Usage") };
-            for (int i=0; i<3; i++)
+            string[] nav = { Ui.T("Agent 管理","Agents"), Ui.T("账号连接","Accounts"), Ui.T("任务与用量","Activity"),
+                Ui.T("首页","Overview"), Ui.T("生图设置","Defaults"), Ui.T("设置","Settings") };
+            int[] order = { Home,0,1,Defaults,Usage,Settings };
+            for (int i=0; i<order.Length; i++)
             {
-                int n = i;
-                tabs[i] = ButtonFor(side, nav[i], 11, 98+i*49, 132, 41, false, delegate { Switch(n); });
-                tabs[i].NavIcon = i;
-                pages[i] = Place(this, new Panel { BackColor = Color.White, Visible = false }, 178, 18, PageWidth, 455);
+                int n = order[i];
+                tabs[n] = ButtonFor(side, nav[n], 11, 84+i*47, 132, 41, false, delegate { Switch(n); });
+                tabs[n].NavIcon = n;
+                pages[n] = Place(this, new Panel { BackColor = Color.White, Visible = false }, 178, 18, PageWidth, 455);
             }
+            Copy(side, "v"+AppVersion, 18, 382, 121, 19, 12, Ink.Pale, false);
             Place(side, new Panel { BackColor = Color.FromArgb(56, 72, 100) }, 18, 417, 118, 1);
             Copy(side, "ChatGPT", 16, 434, 116, 22, 13, Color.White, true);
             subInfo = Copy(side, Ui.T("正在检查","Checking…"), 16, 455, 126, 20, 12, Ink.Pale, false);
@@ -542,18 +598,23 @@ namespace GptImageHub
             apiInfo = Copy(side, Ui.T("正在检查","Checking…"), 16, 509, 126, 20, 12, Ink.Pale, false);
             BuildAgents(pages[0]);
             BuildAccounts(pages[1]);
-            BuildQuota(pages[2]);
+            BuildQuota(pages[Usage]);
+            BuildQueue(pages[Usage]);
+            BuildHome(pages[Home]);
+            BuildDefaults(pages[Defaults]);
+            BuildSettings(pages[Settings]);
+            DisplaySettings(initial);
+            clock.Tick += delegate { UpdateHome(); };
             Place(this, new Panel { BackColor = Ink.Line }, 178, 478, PageWidth, 1);
             notice = Copy(this, "", 178, 489, PageWidth, 54, 12, Ink.Muted, false);
             install = ButtonFor(this, Ui.T("安装所选","Install"), 512, 496, 148, 41, true, Deploy);
             install.Enabled = false;
-            Switch(0);
+            Switch(Home);
             ResumeLayout();
 #if !OFFLINE
             Shown += async delegate {
-                var account = RefreshStatus();
-                await RefreshScan();
-                await account;
+                clock.Start();
+                await RefreshHome();
             };
 #endif
             FormClosing += delegate(object o, FormClosingEventArgs e) {
@@ -570,10 +631,322 @@ namespace GptImageHub
             if (disposing)
             {
                 if (Icon != null) Icon.Dispose();
+                clock.Dispose();
                 help.Dispose();
                 foreach (var f in fonts.Values) f.Dispose();
             }
             base.Dispose(disposing);
+        }
+
+        void BuildHome(Panel p)
+        {
+            Copy(p,Ui.T("首页","Overview"),0,0,337,38,23,Ink.Body,true);
+            ButtonFor(p,Ui.T("刷新","Refresh"),375,1,107,35,false,async delegate { await RefreshHome(); });
+            accountLine = Copy(p,Ui.T("正在检查 ChatGPT 连接…","Checking ChatGPT…"),0,39,PageWidth,26,13,Ink.Muted,false);
+            var hero = Place(p,new Panel {BackColor=Color.FromArgb(232,240,255)},0,78,PageWidth,116);
+            homeLeft = Copy(hero,Absent,16,13,375,37,22,Ink.Body,true);
+            homeTime = Copy(hero,"",16,53,448,23,13,Ink.Body,false);
+            homeAdvice = Copy(hero,"",16,79,446,24,12,Ink.Muted,false);
+            ButtonFor(hero,Ui.T("详情","Usage"),390,14,76,34,false,delegate { Switch(Usage); });
+            Caption(p,Ui.T("已部署的 Agent","Installed agents"),0,212,246);
+            homeAgents = Copy(p,Absent,0,237,340,27,14,Ink.Muted,false);
+            ButtonFor(p,Ui.T("管理 Agent","Manage"),350,220,132,36,false,delegate { Switch(0); });
+            Rule(p,278);
+            Caption(p,Ui.T("生图偏好","Image defaults"),0,292,250);
+            homeMode = Copy(p,Absent,0,318,340,27,14,Ink.Muted,false);
+            ButtonFor(p,Ui.T("调整偏好","Edit defaults"),350,300,132,36,false,delegate { Switch(Defaults); });
+            Rule(p,361);
+            homeCount = Copy(p,Absent,0,376,340,29,15,Ink.Body,true);
+            Copy(p,Ui.T("在 Agent 里描述你想要的图片。关闭本窗口也能使用。","Ask your agent for an image. You can close this window."),0,411,PageWidth,32,13,Ink.Muted,false);
+            ButtonFor(p,Ui.T("任务队列","Tasks"),350,372,132,36,false,delegate { Switch(Usage,true); });
+        }
+
+        void UpdateHome()
+        {
+            accountLine.Text = "ChatGPT  ·  " + subInfo.Text + (plan.Text==Absent ? "" : "  ·  "+plan.Text);
+            homeAgents.Text = scanned ? Ui.Format("本机检测到 {0} 个，已安装 {1} 个","{1} installed · {0} detected on this PC",
+                agents.Count(a=>Hub.Flag(a,"detected")),agents.Count(a=>Hub.Flag(a,"detected") && Hub.Flag(a,"installed"))) : Absent;
+            homeMode.Text = preferences == null ? Absent : Ui.Format("{0}  ·  最多 {1} 路并发","{0}  ·  Up to {1} concurrent",
+                route.Items[Array.IndexOf(modes,Hub.Field(preferences,"mode"))],Hub.Field(preferences,"concurrency"));
+            homeCount.Text = Ui.Format("今天已保存 {0} 张图片","Saved today  ·  {0}", totals[0].Text);
+            Json image = Hub.Object(lastQuota,"image");
+            Json codex = Hub.Object(lastQuota,"codex");
+            var periods = new [] {Hub.Object(codex,"primary"),Hub.Object(codex,"secondary")};
+            bool dedicated = Hub.Flag(image,"available");
+            var active = dedicated ? image : Hub.Flag(lastQuota,"rateLimitsAvailable") ?
+                periods.Where(w=>Measure(w,"remainingPercent") <= 100).OrderBy(w=>Measure(w,"remainingPercent")).FirstOrDefault() : null;
+            homeLeft.Text = dedicated ? remainingTitle.Text + "   " + imageRemaining.Text :
+                active==null ? Ui.T("暂无可用额度数据","Usage unavailable") :
+                Ui.T("共享剩余   ","Shared quota left   ")+Percent(active);
+            homeTime.Text = active==null ? Ui.T("登录 ChatGPT 后刷新，可查看可用的额度。","Sign in to ChatGPT and refresh to see your allowance.") :
+                Ui.Format("重置时间  {0}","Reset  {0}",Reset(active));
+            if (active!=null && Reset(active)!=Absent)
+            {
+                long seconds = Int64.Parse(Hub.Field(active,"resetsAt"),CultureInfo.InvariantCulture);
+                var left = DateTimeOffset.FromUnixTimeSeconds(seconds)-DateTimeOffset.Now;
+                homeTime.Text += left.TotalSeconds <= 0 ? Ui.T("  ·  请刷新","  ·  Refresh now") :
+                    left.TotalDays>=1 ? Ui.Format("  ·  还剩 {0} 天 {1} 小时","  ·  In {0}d {1}h",left.Days,left.Hours) :
+                    Ui.Format("  ·  还剩 {0} 小时 {1} 分钟","  ·  In {0}h {1}m",(long)left.TotalHours,left.Minutes);
+            }
+            bool low = Hub.Flag(lastQuota,"low") || (active!=null && (Measure(active,"remainingPercent")<=10 || Measure(active,"remaining")<=1 ||
+                (Measure(active,"limit")>0 && Measure(active,"remaining")<=Measure(active,"limit")/10)));
+            homeAdvice.ForeColor = low ? Ink.Error : Ink.Muted;
+            homeAdvice.Text = low ? Ui.T("剩余额度较低。批量任务前建议先检查用量。","Low allowance. Check usage before starting a batch.") :
+                dedicated ? Ui.T("以上为官方客户端返回的生图额度。","Image allowance reported by your account.") :
+                active == null ? Ui.T("可用额度由官方客户端提供。","Availability depends on the official client.") :
+                Ui.T("显示剩余比例最低的窗口，无法换算为可生成的图片张数。","Lowest remaining window. Image counts cannot be inferred.");
+        }
+
+        Task RefreshHome()
+        {
+            return Guard(Ui.T("正在读取本机状态和账号额度…","Checking local tools and account usage…"),async delegate {
+                await RefreshStatus();
+                try { await Scan(new Json[0]); }
+                finally { UpdateHome(); }
+                // The CLI includes local counters even if a subscription window is unavailable.
+                await FetchUsage();
+                SetNote(statusKnown ? stamp.Text : Ui.T("无法确认连接状态，请在账号页刷新。","Check Accounts to refresh connection status."),statusKnown ? Ink.Muted : Ink.Error);
+            });
+        }
+
+        ComboBox Choice(Panel p, string caption, string[] options, int x, int y, int w)
+        {
+            Caption(p,caption,x,y,w);
+            var control = Place(p,new ComboBox { AccessibleName=caption, Font=Face(14,false),
+                DropDownStyle=ComboBoxStyle.DropDownList,FlatStyle=FlatStyle.Standard },x,y+27,w,32);
+            control.Items.AddRange(options);
+            control.SelectedIndex=0;
+            return control;
+        }
+
+        void CountField(Panel p, string key, string caption, int min, int max, int x, int y, int width)
+        {
+            Caption(p,caption,x,y,width);
+            var number = Place(p,new NumericUpDown {AccessibleName=caption,Font=Face(15,false),
+                Minimum=min,Maximum=max,ThousandsSeparator=false,TextAlign=HorizontalAlignment.Left},x,y+28,width,32);
+            numbers.Add(key,number);
+        }
+
+        void BuildDefaults(Panel p)
+        {
+            Copy(p,Ui.T("生图设置","Image defaults"),0,0,287,38,23,Ink.Body,true);
+            ButtonFor(p,Ui.T("订阅能力自检","Check capabilities"),310,1,172,35,false,CheckCapabilities);
+            Copy(p,Ui.T("默认使用订阅。使用付费 API 时，每次都需要明确授权。","Subscription first. Paid API calls always require explicit approval."),0,40,PageWidth,28,13,Ink.Muted,false);
+            route = Choice(p,Ui.T("默认通道","Preferred route"), new [] {Ui.T("仅订阅","Subscription"),Ui.T("智能选择","Auto"),Ui.T("仅 API","API only")},0,83,194);
+            model = Choice(p,Ui.T("付费 API 模型","Paid API model"), models,214,83,268);
+            CountField(p,"concurrency",Ui.T("并发上限","Concurrency"),1,32,0,158,136);
+            CountField(p,"maxRequests",Ui.T("请求上限","Max requests"),1,100000,157,158,147);
+            CountField(p,"maxPaid",Ui.T("付费请求上限","Max paid requests"),0,100000,324,158,158);
+            Rule(p,236);
+            CountField(p,"unitCents",Ui.T("单次付费估价（美分）","Estimate per call (US cents)"),0,100000000,0,252,231);
+            CountField(p,"budgetCents",Ui.T("每批预算（美分）","Batch budget (US cents)"),0,100000000,251,252,231);
+            Copy(p,Ui.T("付费次数为 0 时禁用付费。预算为 0 时仅检查次数。\n以上限额按预估值控制，实际费用以 OpenAI 账单为准。",
+                "Zero paid calls disables paid use. A zero budget uses request limits only.\nBudget checks use estimates. OpenAI reports the actual charge."),0,318,PageWidth,59,12,Ink.Muted,false);
+            capHint=Copy(p,"",0,402,320,50,12,Ink.Muted,false);
+            foreach (var field in numbers.Values) field.ValueChanged+=delegate { EstimateBudget(); };
+            saveDefaults = ButtonFor(p,Ui.T("保存偏好","Save defaults"),334,409,148,39,true,async delegate { await SaveSettings(false); });
+        }
+
+        void EstimateBudget()
+        {
+            decimal unit=numbers["unitCents"].Value,budget=numbers["budgetCents"].Value;
+            decimal paid=Math.Min(numbers["maxPaid"].Value,numbers["maxRequests"].Value);
+            if (budget>0 && unit>0) paid=Math.Min(paid,Decimal.Floor(budget/unit));
+            capHint.ForeColor=budget>0 && unit==0 ? Ink.Error : Ink.Muted;
+            capHint.Text=budget>0 && unit==0 ? Ui.T("预算检查需要单次付费估价。","Budget checks need a per-call estimate.") :
+                paid==0 ? Ui.T("当前限制下无法发起付费请求。","These limits allow no paid requests.") :
+                unit==0 ? Ui.T("填写单次估价后可查看预估上限。","Enter a unit price for a batch estimate.") :
+                Ui.Format("每批最多 {0} 次付费请求，预估 USD {1:0.00}。",
+                    "Up to {0} paid calls per batch\nEstimated USD {1:0.00}",paid,unit*paid/100);
+        }
+
+        string CapabilityText(Json info)
+        {
+            var subscription=Hub.Object(info,"subscription");
+            var source=Hub.Object(subscription,"provider");
+            var seen=Hub.Object(subscription,"observed");
+            string supported=source.ContainsKey("imageGeneration") && source["imageGeneration"] is bool ?
+                Hub.Flag(source,"imageGeneration") ? Ui.T("可用","Available") : Ui.T("不可用","Unavailable") : Absent;
+            var names=new [] {"png","gif","transparent","4k","model26"};
+            var labels=new [] {"PNG",Ui.T("原生 GIF","Native GIF"),Ui.T("透明通道","Transparency"),"3840 × 2160",Ui.T("明确返回 Image 2.6","Reported Image 2.6")};
+            var rows=names.Select((name,i)=>labels[i]+"    "+(Measure(seen,name)>0 ?
+                Ui.Format("已记录 {0} 次","{0} observed",Hub.Field(seen,name)) : Ui.T("暂无记录","No evidence yet")));
+            return Ui.Format("订阅生图    {0}\n\n本机保存的订阅原图\n","Subscription image tool    {0}\n\nLocal subscription receipts\n",supported)+
+                String.Join("\n",rows)+Ui.T("\n\n未请求生图。历史记录不保证下次的模型和尺寸。","\n\nNo image was requested. Past results do not guarantee a particular model or size.");
+        }
+
+        async void CheckCapabilities(object o,EventArgs e)
+        {
+            await Guard(Ui.T("正在读取订阅能力…","Checking subscription capabilities…"),async delegate {
+                string details=CapabilityText(await Hub.Call("capabilities",null,true));
+                MessageBox.Show(this,details,Ui.T("订阅能力","Subscription capabilities"),MessageBoxButtons.OK,MessageBoxIcon.Information);
+                SetNote(Ui.T("已读官方客户端状态和本机记录，未发起生图。","Checked the official client and local history. No image was requested."),Ink.Good);
+            });
+        }
+
+        void DisplaySettings(Json data)
+        {
+            string lang = data == null ? "system" : Hub.Field(data,"language");
+            int l=Array.IndexOf(languages,lang), r=data == null ? -1 : Array.IndexOf(modes,Hub.Field(data,"mode")),
+                m=data==null ? -1 : Array.IndexOf(models,Hub.Field(data,"model"));
+            bool valid = l>=0 && r>=0 && m>=0;
+            foreach (var pair in numbers)
+            {
+                decimal? n=data==null ? null : Measure(data,pair.Key);
+                if (!n.HasValue || n.Value < pair.Value.Minimum || n.Value > pair.Value.Maximum || Decimal.Truncate(n.Value) != n.Value)
+                    valid=false;
+                else pair.Value.Value=n.Value;
+            }
+            language.SelectedIndex=Math.Max(l,0);
+            route.SelectedIndex=Math.Max(r,0);
+            model.SelectedIndex=Math.Max(m,0);
+            preferences = valid ? data : null;
+            saveLanguage.Enabled=saveDefaults.Enabled=valid;
+            language.Enabled=route.Enabled=model.Enabled=valid;
+            foreach (var field in numbers.Values) field.Enabled=valid;
+            EstimateBudget();
+            UpdateHome();
+        }
+
+        string PreferenceInput(Json latest, bool languageOnly)
+        {
+            if (preferences==null || latest==null) throw new Hub.Failure(Ui.T("请先重新读取设置。","Reload your settings first."));
+            var fields = languageOnly ? new [] {"language"} : numbers.Keys.Concat(new [] {"mode","model"}).ToArray();
+            if (fields.Any(k=>Hub.Field(latest,k)!=Hub.Field(preferences,k)))
+                throw new Hub.Failure(Ui.T("设置已被其他窗口修改，请重新读取。","Settings changed in another window. Reload before saving."));
+            var next = new Json(latest);
+            if (languageOnly) next["language"]=languages[language.SelectedIndex];
+            else
+            {
+                foreach (var pair in numbers) next[pair.Key]=Decimal.ToInt32(pair.Value.Value);
+                if ((int)next["unitCents"]==0 && (int)next["budgetCents"]>0)
+                    throw new Hub.Failure(Ui.T("请提供单次预估费用，再设置预算。","Enter a per-call estimate to use a budget."));
+                next["mode"]=modes[route.SelectedIndex];
+                next["model"]=models[model.SelectedIndex];
+            }
+            return new JavaScriptSerializer().Serialize(next);
+        }
+
+        Task SaveSettings(bool languageOnly)
+        {
+            return Guard(Ui.T("正在保存…","Saving…"),async delegate {
+                string payload=PreferenceInput(await Hub.Call("settings",null,true),languageOnly);
+                Json saved=await Hub.Call("settings --stdin",payload,true);
+                var requested=new JavaScriptSerializer().Deserialize<Json>(payload);
+                if (requested.Keys.Any(k=>Hub.Field(saved,k)!=Hub.Field(requested,k)))
+                    throw new Hub.Failure(Ui.T("保存结果未确认，请重新读取。","Save unconfirmed. Reload settings."));
+                DisplaySettings(saved);
+                SetNote(Ui.T("已保存。新任务将使用更新后的偏好。","Saved. New jobs will use the updated settings."),Ink.Good);
+                if (languageOnly && Ui.Language != Hub.Field(saved,"language"))
+                {
+                    Program.Reopen=true;
+                }
+            });
+        }
+
+        void BuildSettings(Panel p)
+        {
+            Copy(p,Ui.T("设置","Settings"),0,0,PageWidth,38,23,Ink.Body,true);
+            language=Choice(p,Ui.T("界面语言","Display language"),new [] {Ui.T("跟随系统","System default"),"English",Ui.T("简体中文","Chinese (Simplified)")},0,54,300);
+            saveLanguage=ButtonFor(p,Ui.T("应用语言","Apply language"),330,75,152,36,false,async delegate { await SaveSettings(true); });
+            Rule(p,132);
+            Caption(p,Ui.T("发行版本","Release channel"),0,144,PageWidth);
+            versionLine=Copy(p,Ui.Format("管理器 v{0}。点击检查后才会查询 GitHub 最新稳定版。","Manager v{0}. Check GitHub for a stable release on demand.",AppVersion),0,172,PageWidth,36,13,Ink.Muted,false);
+            ButtonFor(p,Ui.T("检查更新","Check for updates"),0,214,166,37,false,delegate { CheckUpdate(false); });
+            applyUpdate=ButtonFor(p,Ui.T("安装更新","Install update"),178,214,150,37,true,delegate { CheckUpdate(true); });
+            applyUpdate.Enabled=false;
+            Rule(p,274);
+            Caption(p,Ui.T("本机维护","Local installation"),0,288,PageWidth);
+            healthLine=Copy(p,Ui.T("检查运行环境和已部署的技能。","Check runtime and installed skills."),0,312,PageWidth,51,13,Ink.Muted,false);
+            ButtonFor(p,Ui.T("重新诊断","Diagnostics"),0,380,137,37,false,async delegate {
+                await Guard(Ui.T("正在诊断…","Checking…"),async delegate {
+                    await Scan(new Json[0]);
+                    await ReadStatus();
+                    DisplaySettings(await Hub.Call("settings",null,true));
+                    SetNote(!engineReady ? Ui.T("配套引擎未通过检查，请检查安装包。","Companion engine check failed. Check the package files.") :
+                        Ui.T("配套引擎检查通过。已刷新部署清单和偏好。","Companion engine verified. Refreshed agents and defaults."), engineReady ? Ink.Good : Ink.Error);
+                });
+            });
+            fix=ButtonFor(p,Ui.T("修复安装","Repair"),149,380,125,37,false,Repair);
+            remove=ButtonFor(p,Ui.T("移除共享技能","Uninstall skill"),286,380,196,37,false,Uninstall);
+            remove.Enabled=fix.Enabled=false;
+        }
+
+        async void CheckUpdate(bool apply)
+        {
+            if (apply && !Ask(Ui.T("安装更新","Install update"),
+                Ui.T("将安装经校验的最新稳定版，切换共享 CLI。运行中的 Agent 保持不变。","Install the verified stable release and switch the shared CLI? Active agents will stay open."))) return;
+            await Guard(apply ? Ui.T("正在下载并校验更新…","Downloading and verifying…") : Ui.T("正在查询 GitHub…","Checking GitHub…"),async delegate {
+                applyUpdate.Enabled=false;
+                versionLine.Text=Ui.T("正在查询…","Checking…");
+                var info=await Hub.Call(apply ? "agents update --apply" : "agents update",null,true);
+                DisplayUpdate(info);
+                if (apply && Hub.Flag(info,"installed"))
+                {
+                    await Scan(new Json[0]);
+                    string manager=Hub.Field(info,"managerPath");
+                    if (!String.IsNullOrWhiteSpace(manager) && Hub.IsLocal(manager) && File.Exists(manager))
+                    {
+                        // Offer a selectable path only. Never execute a path from a receipt.
+                        using (var prompt=new Form {Text=Ui.T("新版管理器","Updated manager"),ShowInTaskbar=false,MaximizeBox=false,MinimizeBox=false,StartPosition=FormStartPosition.CenterParent,
+                            FormBorderStyle=FormBorderStyle.FixedDialog,ClientSize=new Size(S(486),S(164)),BackColor=Color.White,Font=Face(13,false)})
+                        {
+                            Copy(prompt,Ui.T("请从下面的路径打开新版管理器。","Open the new manager from this location."),14,10,455,30,13,Ink.Body,true);
+                            Place(prompt,new TextBox {ReadOnly=true,Multiline=true,Text=manager,ScrollBars=ScrollBars.Vertical,AccessibleName=Ui.T("管理器路径","Manager path")},14,49,458,50);
+                            prompt.AcceptButton=ButtonFor(prompt,Ui.T("完成","Done"),336,113,136,35,true,delegate {prompt.Close();});
+                            prompt.ShowDialog(this);
+                        }
+                    }
+                }
+                SetNote(versionLine.Text,Ink.Muted);
+            });
+        }
+
+        void DisplayUpdate(Json info)
+        {
+            string version=Hub.Field(info,"version");
+            if (String.IsNullOrWhiteSpace(version) || !info.ContainsKey("available") || !info.ContainsKey("installed"))
+                throw new Hub.Failure(Ui.T("无法确认发布版本。","Could not confirm release metadata."));
+            bool installed=Hub.Flag(info,"installed");
+            // Guard disables the parent during a call. Enabled reflects the parent too.
+            bool available=Hub.Flag(info,"available") && !installed;
+            applyUpdate.Enabled=available;
+            versionLine.Text=installed ? Ui.Format("已安装 {0}。运行中的 Agent 保持不变。","Installed {0}. Active agents stayed open.",version) :
+                available ? Ui.Format("发现稳定版 {0}。安装时会校验下载的文件。","Stable release {0} available. Downloads are verified before use.",version) :
+                Ui.Format("已是最新稳定版。GitHub 当前版本为 {0}。","Up to date. GitHub stable release {0}.",version);
+        }
+
+        IEnumerable<string> RepairIds()
+        {
+            return agents.Where(a=>Hub.Flag(a,"repairable") && Hub.Flag(a,"detected") &&
+                (!Hub.Flag(a,"installed") || !Hub.Flag(a,"runtimeOk"))).Select(a=>Hub.Field(a,"id"));
+        }
+
+        async void Repair(object o, EventArgs e)
+        {
+            if (!scanned || !RepairIds().Any() || !Ask(Ui.T("修复安装","Repair installation"),
+                Ui.Format("仅修复 Hub 管理的组件。受影响的目标为 {0}。","Repair only Hub-managed components for {0}?",String.Join(", ",RepairIds())))) return;
+            await Guard(Ui.T("正在修复…","Repairing…"),async delegate {
+                string[] ids=RepairIds().ToArray();
+                var reply=await Hub.Call("agents repair --stdin",new JavaScriptSerializer().Serialize(new Json {{"targets",ids}}),true);
+                var results=Hub.Rows(reply,"results");
+                await Scan(results);
+                bool ok=results.Length==ids.Length && results.All(r=>ids.Contains(Hub.Field(r,"id")) && Hub.Flag(r,"success"));
+                SetNote(ok ? Ui.T("修复完成。","Repair complete.") : Ui.T("部分组件未修复，请在 Agent 管理中查看详情。","Some items could not be repaired. Check Agents."),ok ? Ink.Good : Ink.Error);
+            });
+        }
+
+        async void Uninstall(object o, EventArgs e)
+        {
+            if (!scanned || !Ask(Ui.T("移除共享技能","Uninstall shared skill"),
+                Ui.T("将移除此电脑所有 Agent 共用的 Hub 技能和受管链接。保留账号、已生成的图片和运行组件。","Remove the shared Hub skill and managed links for all agents on this PC? Accounts, images and runtime files stay in place."))) return;
+            await Guard(Ui.T("正在移除…","Removing skill…"),async delegate {
+                var reply=await Hub.Call("agents uninstall --confirm",null,true);
+                bool ok=Hub.Flag(reply,"removed");
+                await Scan(new Json[0]);
+                SetNote(ok ? Ui.T("共享技能已移除，账号与运行组件已保留。","Skill removed. Credentials and runtimes kept.") :
+                    Ui.T("未移除共享技能，请核对已安装的组件。","No removal confirmed. Review installed components."),ok ? Ink.Good : Ink.Muted);
+            });
         }
 
         void BuildAccounts(Panel p)
@@ -643,7 +1016,22 @@ namespace GptImageHub
             string line = !String.IsNullOrEmpty(reason) && (!allowed || receipt != null) ? reason : path;
             if (String.IsNullOrWhiteSpace(line)) line = detected ? Ui.T("安装位置由 Hub 管理","Hub manages the install location") : Ui.T("未找到可用的客户端","No compatible app found");
             var detail = Copy(row,line,40,28,width-52,23,12,Ink.Muted,false);
-            string hint = String.Join("\n",new [] {path,reason}.Where(s => !String.IsNullOrWhiteSpace(s)).Distinct());
+            string executable=Hub.Field(target,"executable");
+            string version=Hub.Field(target,"version");
+            string channel=Hub.Field(target,"channel");
+            string client=channel=="editor" ? Ui.T("编辑器","Editor") : Hub.Flag(target,"callable") ? Ui.T("已发现 CLI","CLI found") : Ui.T("客户端","Client");
+            string detailText=client+(version=="" ? "" : "  "+version);
+            if (detected && installed && !update && receipt==null && Ui.ReasonCode(target)!="import" && channel!="")
+            {
+                decimal? count=Measure(target,"generations");
+                string auth=id=="codex" && statusKnown && signedIn ? "signedIn" : Hub.Field(target,"login");
+                string signIn=auth=="signedIn" ? Ui.T("已登录","Signed in") :
+                    auth=="signedOut" ? Ui.T("未登录","Signed out") : Ui.T("登录状态未知","Login unknown");
+                detail.Text=detailText+"  ·  "+signIn+"  ·  "+(count>0 ?
+                    Ui.Format("本机已生图 {0} 次","{0} saved on this PC",count) : Ui.T("未记录生图","No images recorded"));
+                if (!Hub.Flag(target,"runtimeOk")) { badge.Text=Ui.T("请检查运行组件","Check runtime"); badge.ForeColor=Ink.Error; }
+            }
+            string hint = String.Join("\n",new [] {detail.Text,executable,path,reason}.Where(s => !String.IsNullOrWhiteSpace(s)).Distinct());
             foreach (var item in new Control[] { row, title, badge, detail })
             {
                 if (hint.Length > 0) help.SetToolTip(item,hint);
@@ -689,6 +1077,14 @@ namespace GptImageHub
             int count = agents.Count(t => Hub.Flag(t,"detected"));
             summary.Text = Ui.Format("已检测到 {0}，其中 {1} 个可安装或更新。",
                 "Found {0} · {1} ready for installation or update",Ui.Agents(count),agents.Count(Hub.Eligible));
+            bool damaged=agents.Any(a=>Hub.Flag(a,"installed") && a.ContainsKey("runtimeOk") && !Hub.Flag(a,"runtimeOk"));
+            int repairCount=RepairIds().Count();
+            fix.Enabled=repairCount>0;
+            remove.Enabled=agents.Any(a=>Hub.Flag(a,"installed")) || repairCount>0;
+            healthLine.ForeColor=damaged || repairCount>0 ? Ink.Error : Ink.Muted;
+            healthLine.Text=Ui.Format("检测到 {0} 个 Agent，可修复 {1} 个。\n运行中的任务不受影响。移除共享技能会影响所有 Agent。",
+                "{0} agents detected  ·  {1} repairable\nRemoving the shared skill affects every compatible agent.",count,repairCount);
+            UpdateHome();
             guidance.Text = managed ? Ui.T("部署会在共享技能库登记本机，兼容的 Agent 可共同发现。","This PC will be added to the shared skill registry. Other compatible agents can discover the skill.") :
                 Ui.T("兼容的 Agent 可共同发现共享技能。\n部署时保留已有修改，不重启客户端。","Compatible agents can discover shared skills. Installation preserves local edits and leaves agents running.");
             UpdateSelection();
@@ -720,6 +1116,7 @@ namespace GptImageHub
         async Task Scan(Json[] results)
         {
             scanned = false;
+            fix.Enabled=remove.Enabled=false;
             targets.Enabled = false;
             summary.Text = Ui.T("正在检测本机上的 Agent…","Looking for agents on this PC…");
             try
@@ -771,7 +1168,7 @@ namespace GptImageHub
             });
         }
 
-        void Switch(int index)
+        void Switch(int index, bool showTasks=false)
         {
             if (busy) return;
             if (page == 1 && index != 1) { secret.Box.Clear(); secret.Box.ClearUndo(); }
@@ -785,13 +1182,18 @@ namespace GptImageHub
             notice.Width = S(index == 0 ? 324 : PageWidth);
             if (index == 0) UpdateSelection();
             else if (index == 1) SetNote(Ui.T("本机凭据由 Windows 管理，窗口不会显示已保存的密钥。","Windows manages local credentials. This app never displays saved keys."), Ink.Muted);
-            else
+            else if (index == Home)
             {
-                SetNote(Ui.T("时间均为本机时间。额度仅在首次查看和手动刷新时查询。","All times are local. Usage loads on first view and when you refresh."), Ink.Muted);
-#if !OFFLINE
-                if (!quotaRead) ReadQuota();
-#endif
+                UpdateHome();
+                SetNote(quotaRead ? stamp.Text : Ui.T("可手动刷新本机与订阅状态。","Refresh to check your installation and subscription."),Ink.Muted);
             }
+            else if (index == Defaults || index == Settings)
+            {
+                if (preferences==null) SetNote(Ui.T("设置不可用。请检查配套 CLI，再运行诊断。","Settings unavailable. Check the companion CLI and run Diagnostics."),Ink.Error);
+                else SetNote(index==Defaults ? Ui.T("新请求使用保存的偏好。仅订阅模式不会自动改用 API。","New requests use saved defaults. Subscription requests never fall back to paid calls.") :
+                    Ui.T("版本更新与修复仅影响后续任务，已有会话无需重启。","Updates and repairs apply to future jobs. Active sessions stay open."),Ink.Muted);
+            }
+            else if (index==Usage) ShowActivity(showTasks);
         }
 
         void SetNote(string message, Color color)
@@ -802,7 +1204,8 @@ namespace GptImageHub
 
         void BuildQuota(Panel p)
         {
-            Copy(p,Ui.T("额度与用量","Usage"),0,0,260,38,23,Ink.Body,true);
+            Copy(p,Ui.T("额度与用量","Usage"),0,0,220,38,23,Ink.Body,true);
+            ButtonFor(p,Ui.T("任务与统计","Tasks & stats"),236,1,129,35,false,delegate { ShowActivity(true); });
             ButtonFor(p,Ui.T("刷新额度","Refresh"),375,1,107,35,false,delegate { ReadQuota(); });
             stamp = Copy(p,Ui.T("首次查看时查询","Usage loads on first view"),0,39,PageWidth,26,12,Ink.Muted,false);
             var card = Place(p,new Panel { BackColor=Ink.Fog },0,77,PageWidth,83);
@@ -832,6 +1235,114 @@ namespace GptImageHub
                 totals[i] = Copy(p,Absent,x,370,115,39,15,Ink.Body,true);
             }
             Copy(p,Ui.T("仅统计这台电脑上通过 GPT-Image Hub 成功生图的次数。","Counts only successful image requests through GPT-Image Hub on this PC."),0,416,PageWidth,33,12,Ink.Muted,false);
+        }
+
+        void BuildQueue(Panel p)
+        {
+            queue=Place(p,new Panel { BackColor=Color.White,Visible=false },0,0,PageWidth,455);
+            queue.BringToFront();
+            Copy(queue,Ui.T("任务与统计","Tasks & stats"),0,0,235,38,23,Ink.Body,true);
+            ButtonFor(queue,Ui.T("额度与用量","Usage"),236,1,129,35,false,delegate { ShowActivity(false); });
+            ButtonFor(queue,Ui.T("刷新","Refresh"),375,1,107,35,false,delegate { ReadTasks(); });
+            extra=Copy(queue,Absent,0,52,PageWidth,25,14,Ink.Body,true);
+            estimate=Copy(queue,Absent,0,80,PageWidth,25,12,Ink.Muted,false);
+            byAgent=Copy(queue,Absent,0,107,PageWidth,40,12,Ink.Muted,false);
+            Rule(queue,157);
+            queueStatus=Copy(queue,Ui.T("本机批量任务","Local batches"),0,167,PageWidth,26,14,Ink.Body,true);
+            taskRows=Place(queue,new Panel {AutoScroll=true,AccessibleName=Ui.T("批量任务列表","Batch list")},0,200,PageWidth,251);
+        }
+
+        void ShowActivity(bool showTasks)
+        {
+            if (busy) return;
+            foreach (Control c in pages[Usage].Controls)
+                if (c!=queue) c.Visible=!showTasks;
+            showingTasks=showTasks;
+            queue.Visible=showTasks;
+            if (showTasks) queue.BringToFront();
+            else DisplayQuota(lastQuota);
+            SetNote(showTasks ? Ui.T("任务记录不保存提示词。要继续任务，请在 Agent 原项目中使用原始任务清单。",
+                "Journals omit prompts. Resume in the original agent project using the saved manifest.") :
+                Ui.T("时间均为本机时间。仅在首次查看和手动刷新时查询。","All times are local. Usage loads on first view and when you refresh."),Ink.Muted);
+#if !OFFLINE
+            if (showTasks) ReadTasks();
+            else if (!quotaRead) ReadQuota();
+#endif
+        }
+
+        static string TaskState(string state)
+        {
+            switch (state)
+            {
+                case "running": return Ui.T("运行中","Running");
+                case "paused": return Ui.T("已暂停","Paused");
+                case "cancelled": return Ui.T("已取消","Cancelled");
+                case "completed": return Ui.T("已完成","Complete");
+                case "queued": return Ui.T("排队中","Queued");
+                case "uncertain": return Ui.T("需核对","Verify");
+                case "review": return Ui.T("待审阅","Review");
+                case "limited": return Ui.T("达到上限","At limit");
+                default: return Ui.T("未知","Unknown");
+            }
+        }
+
+        void DisplayTasks(Json data)
+        {
+            var list=Hub.Rows(data,"tasks").OrderByDescending(t=>Measure(t,"updatedAt")).ToArray();
+            queueStatus.Text=Ui.Format("本机批量任务  ·  {0}","Local batches  ·  {0}",list.Length);
+            taskRows.SuspendLayout();
+            try
+            {
+                while (taskRows.Controls.Count!=0) taskRows.Controls[0].Dispose();
+                taskRows.AutoScrollPosition=Point.Empty;
+                int w=list.Length>4 ? PageWidth-(int)Math.Ceiling(SystemInformation.VerticalScrollBarWidth/scale)-4 : PageWidth;
+                int y=0;
+                foreach (var task in list.Take(100))
+                {
+                    string id=Hub.Field(task,"id"),state=Hub.Field(task,"state");
+                    var row=Place(taskRows,new Panel {BackColor=Ink.Fog},0,y,w,57);
+                    Copy(row,id,9,4,w-290,24,14,Ink.Body,true);
+                    var badge=RightLabel(row,TaskState(state),w-276,4,92,24,12,
+                        state=="completed" ? Ink.Good : state=="uncertain" || state=="limited" ? Ink.Error : Ink.Accent,true);
+                    string progress=Ui.Format("完成 {0}/{1}  ·  待审 {2}  ·  需核对 {3}",
+                        "{0}/{1} saved  ·  {2} review  ·  {3} uncertain",
+                        Hub.Field(task,"completed"),Hub.Field(task,"total"),Hub.Field(task,"review"),Hub.Field(task,"uncertain"));
+                    Copy(row,progress,9,27,w-183,24,12,Ink.Muted,false);
+                    badge.AccessibleName=id+" "+badge.Text;
+                    if (state=="running" || state=="queued")
+                        ButtonFor(row,Ui.T("暂停","Pause"),w-164,11,75,34,false,delegate { ControlTask(id,true); });
+                    if (new [] {"running","queued","paused","review","uncertain","limited"}.Contains(state))
+                        ButtonFor(row,Ui.T("取消","Cancel"),w-82,11,75,34,false,delegate { ControlTask(id,false); });
+                    y+=62;
+                }
+                if (list.Length>100) Copy(taskRows,Ui.T("显示最近 100 项。使用 CLI 查看完整列表。","Showing 100 recent batches. See the CLI for all batches."),0,y,w,38,12,Ink.Muted,false);
+                if (list.Length==0) Copy(taskRows,Ui.T("暂时没有批量任务。请在 Agent 中发起批量创作。","No batches yet. Start a batch in your agent."),0,15,PageWidth,40,13,Ink.Muted,false);
+            }
+            finally { taskRows.ResumeLayout(true); }
+        }
+
+        async void ControlTask(string id, bool pause)
+        {
+            if (!Ask(pause ? Ui.T("暂停任务","Pause batch") : Ui.T("取消任务","Cancel batch"),
+                Ui.Format("停止为 {0} 提交新请求？已提交的请求可能仍会完成并消耗额度。","Stop new submissions for {0}? In-flight requests can still finish and consume allowance.",id))) return;
+            await Guard(Ui.T("正在更改任务…","Updating batch…"),async delegate {
+                string payload=new JavaScriptSerializer().Serialize(new Json {{"id",id},{"action",pause ? "pause" : "cancel"}});
+                // Large batches can return a long receipt. Refresh with the summary command.
+                await Hub.Call("batch --stdin",payload,false);
+                DisplayTasks(await Hub.Call("tasks",null,true));
+                SetNote(pause ? Ui.T("已请求暂停。请在原项目中使用原任务清单继续。","Pause requested. Resume with the original project manifest.") :
+                    Ui.T("已请求取消。已发出的请求可能仍会完成。","Cancellation requested. In-flight requests can still finish."),Ink.Muted);
+            });
+        }
+
+        async void ReadTasks()
+        {
+            await Guard(Ui.T("正在读取任务…","Loading batches…"),async delegate {
+                DisplayTasks(await Hub.Call("tasks",null,true));
+                await FetchUsage();
+                SetNote(Ui.T("任务记录不保存提示词。要继续任务，请在 Agent 原项目中使用原始任务清单。",
+                    "Journals omit prompts. Resume in the original agent project using the saved manifest."),Ink.Muted);
+            });
         }
 
         static string Absent { get { return Ui.T("未提供","Not reported"); } }
@@ -868,6 +1379,7 @@ namespace GptImageHub
 
         void DisplayQuota(Json data)
         {
+            lastQuota=data;
             string tier = Hub.Field(data,"plan").Trim();
             bool pro = tier.Equals("pro",StringComparison.OrdinalIgnoreCase);
             plan.Text = tier == "" ? Absent : CultureInfo.InvariantCulture.TextInfo.ToTitleCase(tier.ToLowerInvariant());
@@ -917,7 +1429,7 @@ namespace GptImageHub
                 }
             }
             decimal? amount = active.Length == 1 ? Measure(active[0],"remainingPercent") : null;
-            track.Visible = amount.HasValue && amount <= 100;
+            track.Visible = !showingTasks && amount.HasValue && amount <= 100;
             bar.Width = amount.HasValue && amount <= 100 ? (int)Math.Round(track.Width * amount.Value / 100) : 0;
             usageHint.Text = weekly ? Ui.T("共享周额度包括生图等任务，无法换算成张数。","This weekly quota covers images and other tasks. Image counts vary.") :
                 active.Length == 0 ? Ui.T("暂时没有可用的账户用量窗口。","No account usage window is available.") : Ui.T("账户用量窗口按上游返回的时长展示，无法换算成生图张数。","Account usage windows cannot be converted into image counts.");
@@ -931,27 +1443,44 @@ namespace GptImageHub
                 totals[i].Font = Face(totals[i].Text==Absent ? 15 : 22,true);
                 totals[i].ForeColor = totals[i].Text==Absent ? Ink.Muted : Ink.Body;
             }
+            extra.Text=Hub.Flag(local,"available") && Measure(local,"week").HasValue ?
+                Ui.Format("本周 {0} 张  ·  本月 {1} 张  ·  失败 {2} 次  ·  重试 {3} 次",
+                    "Week {0}   ·   Month {1}   ·   Failed {2}   ·   Retried {3}",
+                    Hub.Field(local,"week"),Hub.Field(local,"month"),Hub.Field(local,"failures"),Hub.Field(local,"retries")) : Absent;
+            decimal? cost=Measure(local,"estimatedCents");
+            estimate.Text=cost.HasValue ? Ui.Format("累计预估费用  USD {0:0.00}  ·  以官方账单为准","Estimated total USD {0:0.00}  ·  See OpenAI for billed usage",cost/100) : Absent;
+            if (Measure(local,"unpriced")>0)
+                estimate.Text=Ui.Format("预估 USD {0:0.00}，另有 {1} 次未估价。实际金额以账单为准。","Estimated USD {0:0.00}  ·  {1} calls excluded without a price",cost/100,Hub.Field(local,"unpriced"));
+            var counts=Hub.Object(local,"agents");
+            byAgent.Text=counts.Count==0 ? Ui.T("暂无按 Agent 统计的数据。","No per-agent counts yet.") :
+                String.Join("     ",counts.OrderByDescending(kv=>Measure(counts,kv.Key)).Select(kv=>kv.Key+"  "+Hub.Field(counts,kv.Key)));
+            UpdateHome();
+        }
+
+        async Task FetchUsage()
+        {
+            stamp.Text=Ui.T("正在读取…","Loading…");
+            try
+            {
+                DisplayQuota(await Hub.Call("quota",null,true));
+                stamp.Text=Ui.Stamp(DateTime.Now);
+                quotaRead=true;
+            }
+            catch
+            {
+                quotaRead=false;
+                DisplayQuota(new Json());
+                stamp.Text=Ui.T("查询失败，请手动刷新。","Could not load usage. Refresh to try again.");
+                throw;
+            }
         }
 
         async void ReadQuota()
         {
             if (busy) return;
-            quotaRead = true;
             await Guard(Ui.T("正在查询账号额度和本机记录…","Checking account limits and local usage…"),async delegate {
-                DateTime now = DateTime.Now;
-                stamp.Text = Ui.T("正在读取…","Loading…");
-                bool success = false;
-                try
-                {
-                    DisplayQuota(await Hub.Call("quota",null,true));
-                    success = true;
-                    stamp.Text = Ui.Stamp(now);
-                    SetNote(Ui.T("仅在首次查看和点击刷新时查询额度。","Usage loads on first view and when you refresh."),Ink.Muted);
-                }
-                finally
-                {
-                    if (!success) { DisplayQuota(new Json()); stamp.Text = Ui.T("查询失败，请手动刷新。","Could not load usage. Refresh to try again."); }
-                }
+                await FetchUsage();
+                SetNote(Ui.T("仅在首次查看和点击刷新时查询额度。","Usage loads on first view and when you refresh."),Ink.Muted);
             });
         }
 
@@ -979,11 +1508,13 @@ namespace GptImageHub
                 busy = false;
                 pages[page].Enabled = side.Enabled = true;
                 install.Enabled = Selected().Length > 0;
+                if (Program.Reopen) Close();
             }
         }
 
         void DisplayStatus(Json data)
         {
+            engineReady=statusKnown && Hub.Flag(data,"engine");
             bool subError = Hub.Flag(data,"statusError");
             bool hasKey = Hub.Flag(data,"apiKey");
             var codex = Hub.Flag(data,"codexInstalled") ||
@@ -1002,6 +1533,7 @@ namespace GptImageHub
                 !codex ? Ui.T("未检测到 Codex，请安装官方客户端后刷新。","Codex not detected. Install the official app and refresh.") :
                 subError ? Ui.T("未能确认 Codex 登录状态，请检查客户端后刷新。","Could not verify sign-in. Check Codex and refresh.") :
                 Ui.T("使用官方 Codex 设备码登录。\n请在浏览器中完成授权。","Sign in using the official Codex device code.\nFinish authorization in your browser.");
+            UpdateHome();
             keyButton.Enabled = secret.Enabled = statusKnown && !fromEnv;
             keyButton.Text = storedKey ? Ui.T("替换密钥","Replace key") : Ui.T("保存密钥","Save key");
             storageInfo.Text = !statusKnown ? Ui.T("请先检查 CLI 状态。","Check the companion CLI first.") : fromEnv ?
@@ -1031,7 +1563,19 @@ namespace GptImageHub
                 if (!IsDisposed)
                 {
                     DisplayStatus(data);
-                    if (previous != signedIn && page != 2) quotaRead = false;
+                    if (previous != signedIn || !statusKnown)
+                    {
+                        quotaRead=false;
+                        stamp.Text=Ui.T("账号状态已变更，请刷新。","Account changed. Refresh to check usage.");
+                        DisplayQuota(new Json());
+                        if (scanned && page!=Home)
+                        {
+                            // Preserve checked targets while refreshing sign-in evidence.
+                            string[] chosen=Selected();
+                            DisplayTargets(new Json {{"targets",agents},{"managed",managed}},new Json[0]);
+                            foreach (var checkbox in boxes) checkbox.Value.Checked=chosen.Contains(checkbox.Key);
+                        }
+                    }
                 }
             }
         }
@@ -1131,6 +1675,10 @@ namespace GptImageHub
                 {"codexInstalled",true},{"storedKey",false},{"keySource","none"},{"skill",false}
             };
             DisplayStatus(status);
+            var defaults=new Json {{"language","system"},{"mode","subscription"},{"model",models[0]},{"concurrency",3},{"maxRequests",1000},{"maxPaid",1},{"unitCents",0},{"budgetCents",0}};
+            DisplaySettings(defaults);
+            if (page!=Home || !saveDefaults.Enabled || route.SelectedIndex!=0) throw new Exception("Home or preferences");
+            Switch(0);
             var list = new [] {
                 SampleAgent("codex","Codex",true,false,false),
                 SampleAgent("opencode","OpenCode",true,false,false),
@@ -1169,6 +1717,10 @@ namespace GptImageHub
                 new Json {{"id","opencode"},{"success",false},{"reasonCode","protected"},{"reason","ignored"}}
             };
             list[0]["canInstall"] = list[0]["update"] = false;
+            list[0]["runtimeOk"]=list[0]["callable"]=true;
+            list[0]["generations"]=39;
+            list[0]["version"]="0.125.0";
+            list[0]["channel"]="cli";
             list[1]["canInstall"] = false;
             DisplayTargets(new Json {{"targets",list},{"managed",false}},receipts);
             if (install.Enabled || boxes["opencode"].Enabled || boxes["codex"].Enabled)
@@ -1191,9 +1743,11 @@ namespace GptImageHub
             DisplayStatus(status);
             Snap(dir,"login");
             if (!login.Enabled || keyButton.Text != Ui.T("替换密钥","Replace key")) throw new Exception("Account status");
+            status["engine"]=false;
             status["codexInstalled"] = false;
             DisplayStatus(status);
-            if (login.Enabled) throw new Exception("Login availability");
+            if (login.Enabled || engineReady) throw new Exception("Login and engine availability");
+            status["engine"]=true;
             Snap(dir,"missing");
             secret.Box.Text="fixture";
             Switch(2);
@@ -1206,13 +1760,71 @@ namespace GptImageHub
             var quota = new Json {
                 {"plan","pro"},{"image",new Json {{"available",false}}},
                 {"rateLimitsAvailable",true},{"codex",new Json {{"secondary",period}}},
-                {"local",new Json {{"available",true},{"today",0},{"total",214},{"subscription",202},{"api",12}}}
+                {"local",new Json {{"available",true},{"today",0},{"total",214},{"subscription",202},{"api",12},
+                    {"week",19},{"month",47},{"failures",3},{"retries",2},{"estimatedCents",109},
+                    {"agents",new Json {{"codex",81},{"opencode",74},{"grok",59}}}}}
             };
             DisplayQuota(json.Deserialize<Json>(json.Serialize(quota)));
             if (!track.Visible || bar.Width != (int)Math.Round(track.Width*.89m) || plan.Text != "Pro" || imageRemaining.Text != "89%" || imageReset.Text == Absent ||
                 !windows[0].Text.Contains(Ui.T("共享周额度","weekly quota")) || remainingTitle.Text != Ui.T("共享剩余","Shared quota left") || resetTitle.Text != Ui.T("下次重置","Next reset") || totals[0].Text != "0")
                 throw new Exception("Shared quota labels");
             Snap(dir,"quota");
+            Switch(Home);
+            foreach (var agent in list.Take(4)) {
+                agent["installed"]=agent["runtimeOk"]=true;
+                agent["canInstall"]=agent["update"]=false;
+                agent["channel"]=Hub.Field(agent,"id")=="cursor" ? "editor" : "cli";
+                agent["callable"]=Hub.Field(agent,"id")!="cursor";
+            }
+            list[0]["generations"]=81; list[1]["generations"]=74; list[3]["generations"]=59;
+            DisplayTargets(new Json {{"targets",list}},new Json[0]);
+            if (!homeLeft.Text.Contains("89%") || !homeAgents.Text.Contains("5") || !engineReady) throw new Exception("Overview metrics");
+            Snap(dir,"home");
+            Switch(0);
+            Snap(dir,"installed");
+            Switch(Defaults);
+            Snap(dir,"defaults");
+            route.SelectedIndex=1;
+            numbers["unitCents"].Value=7;
+            numbers["budgetCents"].Value=70;
+            if (!capHint.Text.Contains("0.07")) throw new Exception("Estimated cap");
+            string outcomes=CapabilityText(new Json {{"subscription",new Json {{"provider",new Json {{"imageGeneration",true}}},{"observed",new Json {{"png",12},{"gif",5}}}}}});
+            if (!outcomes.Contains("12") || !outcomes.Contains(Ui.T("暂无记录","No evidence yet"))) throw new Exception("Observation summary");
+            var updated=json.Deserialize<Json>(PreferenceInput(defaults,false));
+            if (Hub.Field(updated,"mode")!="auto" || Hub.Field(updated,"unitCents")!="7") throw new Exception("Preferences payload");
+            numbers["unitCents"].Value=0;
+            bool rejected=false;
+            try { PreferenceInput(defaults,false); } catch(Hub.Failure) { rejected=true; }
+            if (!rejected) throw new Exception("Missing cost guard");
+            DisplaySettings(defaults);
+            Switch(Settings);
+            DisplayUpdate(new Json {{"available",false},{"version","1.0.0"},{"installed",false}});
+            if (applyUpdate.Enabled || !remove.Enabled) throw new Exception("Maintenance guard");
+            Snap(dir,"settings");
+            // Exercise the same disabled-parent interval as a real update check and scan.
+            var broken=SampleAgent("codex","Codex",true,false,false);
+            broken["repairable"]=true;
+            Guard("fixture",delegate {
+                DisplayUpdate(new Json {{"available",true},{"version","1.0.1"},{"installed",false}});
+                DisplayTargets(new Json {{"targets",new [] {broken}}},new Json[0]);
+                return Task.FromResult(true);
+            }).GetAwaiter().GetResult();
+            if (!applyUpdate.Enabled || !versionLine.Text.Contains(Ui.T("发现稳定版","1.0.1 available")) ||
+                !fix.Enabled || !remove.Enabled || healthLine.ForeColor!=Ink.Error) throw new Exception("Disabled parent state");
+            DisplayTargets(new Json {{"targets",list}},new Json[0]);
+            language.SelectedIndex=2;
+            if (Hub.Field(json.Deserialize<Json>(PreferenceInput(defaults,true)),"language")!="zh") throw new Exception("Language override");
+            language.SelectedIndex=0;
+            Switch(Usage,true);
+            var tasks=new [] {"running","paused","review","completed","cancelled"}.Select((s,i)=>new Json {
+                {"state",s},{"id",new [] {"lanterns","postcards","picture-book","icons","clouds"}[i]},
+                {"total",12},{"completed",i==3 ? 12 : 8},{"review",i==2 ? 2 : 0},{"uncertain",0},{"updatedAt",100-i}
+            }).ToArray();
+            DisplayTasks(new Json {{"tasks",tasks}});
+            DisplayQuota(quota);
+            if (track.Visible || taskRows.Controls.Count!=5 || !extra.Text.Contains("19") || !byAgent.Text.Contains("81")) throw new Exception("Activity details");
+            Snap(dir,"tasks");
+            ShowActivity(false);
             quota["plan"]="plus";
             quota["codex"] = new Json {{"primary",new Json {{"remainingPercent",0},{"windowDurationMins",300}}},{"secondary",period}};
             quota["image"] = new Json {{"available",true},{"remaining",5},{"limit",10},{"resetsAt",1798761600}};
@@ -1295,6 +1907,11 @@ namespace GptImageHub
             Json result = Hub.Call("--pipe-test", Fixture, true).GetAwaiter().GetResult();
             if (Hub.Field(result,"marker") != "通过") throw new Exception("UTF-8 pipe verification");
             // Locale choice follows Windows display language, independent of regional date settings.
+            Ui.Language="zh";
+            if (!Ui.Chinese) throw new Exception("Forced Chinese");
+            Ui.Language="en";
+            if (Ui.Chinese) throw new Exception("Forced English");
+            Ui.Language="system";
             foreach (var locale in new [] {"zh-CN","zh-TW","en-US","fr-FR"})
             {
                 System.Threading.Thread.CurrentThread.CurrentUICulture = CultureInfo.GetCultureInfo(locale);
