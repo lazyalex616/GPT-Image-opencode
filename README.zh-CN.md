@@ -8,11 +8,15 @@
 
 **开发分支。** npm 包名沿用 `gpt-image-opencode`。当前发布版请看 [0.6.0 使用说明](https://github.com/lazyalex616/GPT-Image-opencode/blob/v0.6.0/README.zh-CN.md)。本分支精简了订阅参数。
 
-## 独立预览版
+## Agent 管理器预览版
 
-[Hub 命令行和通用 Skill](hub/README.md) 可以独立于 OpenCode 使用。[Windows 小窗口](desktop/README.md) 包含图像创作、账号连接和 Agent 接入。运行 `npm run build:hub` 构建便携包，双击 `GPT-Image-Hub-Desktop.exe` 打开。已发布的 npm 包暂不包含这套程序。
+[Windows 管理器](desktop/README.md) 负责登录、配置、部署和查看用量。运行 `npm run build:hub` 构建便携包，打开 `GPT-Image-Hub-Desktop.exe`，在「账号连接」复用 Codex 的 ChatGPT 登录或填写可选的 API Key。「Agent 部署」会预选支持安装的客户端。确认后点一次「安装所选」，即可部署[共享 Skill 和命令行](hub/README.md)。已发布的 npm 包暂不含此管理器。
 
-普通 PNG 和原生 GIF 默认使用 Codex 的 ChatGPT 登录。自动模式下，指定模型、准确像素、画质或 WebP 等要求会转到 API 预检。提交前会单独确认付费，订阅失败不会自动改走 API。原有五个工具和登录方式保持不变。
+部署后关闭窗口，在 Agent 的新会话中说「用 GPT-Image Hub 画一张透明背景的橙色纸灯笼，保存为 lantern.png」。账号和密钥留在当前电脑。读取同一共享目录的客户端也能发现技能。使用自有技能市场的客户端可尝试「导出技能包」，按客户端要求导入 ZIP。
+
+「额度与用量」按账号实际返回显示剩余百分比和重置时间。Pro 生图会消耗共享周额度，百分比不能换算成剩余张数，详见 [OpenAI 生图说明](https://help.openai.com/en/articles/11084440-images-in-chatgpt)。本机计数仅含本版本 Hub 成功保存的图片。
+
+普通 PNG 和原生 GIF 默认使用 Codex 的 ChatGPT 登录。自动模式下，指定模型、准确像素、画质或 WebP 等要求会转到 API 预检。付费任务需要单次明确授权，订阅失败不会自动改走 API。原有五个工具和登录方式保持不变。
 
 ## 安装
 

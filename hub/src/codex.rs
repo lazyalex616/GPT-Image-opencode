@@ -20,17 +20,33 @@ const MAX_MESSAGE: usize = 46 * MIB;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(12);
 const TURN_TIMEOUT: Duration = Duration::from_secs(240);
 
-fn executable() -> Option<PathBuf> {
+#[cfg(windows)]
+mod installed;
+
+pub fn executable() -> Option<PathBuf> {
     if let Some(bin) = env::var_os("CODEX_BIN") {
+        // An explicit override is authoritative, including during isolated tests.
         let path = PathBuf::from(bin);
         return (path.is_absolute() && path.is_file()).then_some(path);
     }
     let name = if cfg!(windows) { "codex.exe" } else { "codex" };
     // Never resolve a relative executable against the caller's project.
-    env::split_paths(&env::var_os("PATH")?)
+    let path = env::var_os("PATH").unwrap_or_default();
+    if let Some(native) = env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|file| file.is_file())
+    {
+        return Some(native);
+    }
+    #[cfg(windows)]
+    {
+        installed::find(&path)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 fn command(exe: &Path, dir: &Path) -> Command {
@@ -187,7 +203,7 @@ impl<R: BufRead, W: Write> Channel<R, W> {
         }
     }
 
-    fn account(&mut self) -> Result<Account> {
+    fn account_info(&mut self) -> Result<(Account, Option<&'static str>)> {
         self.rpc(
             1,
             "initialize",
@@ -198,11 +214,33 @@ impl<R: BufRead, W: Write> Channel<R, W> {
         self.send(&json!({"method":"initialized"}))?;
         let result = self.rpc(2, "account/read", json!({"refreshToken":false}))?;
         match result.get("account") {
-            Some(Value::Null) => Ok(Account::None),
-            Some(account) if account["type"] == "chatgpt" => Ok(Account::ChatGpt),
-            Some(account) if account["type"].is_string() => Ok(Account::Other),
+            Some(Value::Null) => Ok((Account::None, None)),
+            Some(account) if account["type"] == "chatgpt" => {
+                Ok((Account::ChatGpt, plan_type(&account["planType"])))
+            }
+            Some(account) if account["type"].is_string() => Ok((Account::Other, None)),
             _ => bail!("Unknown Codex account response"),
         }
+    }
+
+    fn account(&mut self) -> Result<Account> {
+        Ok(self.account_info()?.0)
+    }
+
+    fn read_quota(&mut self, on_plan: impl FnOnce(Option<&'static str>)) -> Result<Value> {
+        let (kind, plan) = self.account_info()?;
+        if kind != Account::ChatGpt {
+            return Ok(quota_summary(None, &Value::Null));
+        }
+        on_plan(plan);
+        let limits = self
+            .rpc(
+                3,
+                "account/rateLimits/read",
+                json!({"excludeResetCreditDetails":true}),
+            )
+            .unwrap_or(Value::Null);
+        Ok(quota_summary(plan, &limits))
     }
 
     fn turn(&mut self, dir: &Path, input: Vec<Value>, gif: bool, home: &Path) -> Result<Vec<u8>> {
@@ -337,6 +375,108 @@ pub fn status() -> Result<bool> {
         Some(exe) => Ok(account(&exe)? == Account::ChatGpt),
         None => Ok(false),
     }
+}
+
+// The public PlanType values common to account/read and account/rateLimits/read.
+// Unknown or future strings are private until reviewed.
+fn plan_type(value: &Value) -> Option<&'static str> {
+    const PLANS: &[&str] = &[
+        "free",
+        "go",
+        "plus",
+        "pro",
+        "prolite",
+        "promax",
+        "team",
+        "self_serve_business_prolite",
+        "self_serve_business_usage_based",
+        "business",
+        "ent26",
+        "hc_consumption",
+        "law",
+        "finserv",
+        "enterprise_cbp_automation",
+        "enterprise_cbp_usage_based",
+        "enterprise",
+        "edu",
+        "edu_plus",
+        "edu_pro",
+        "sci",
+        "sci_plus",
+    ];
+    let name = value.as_str()?;
+    PLANS.iter().copied().find(|&known| known == name)
+}
+
+fn quota_window(window: &Value) -> Option<Value> {
+    let used = window["usedPercent"].as_u64().filter(|n| *n <= 100)?;
+    let mut safe = json!({"remainingPercent":100 - used});
+    // App-server reports Unix seconds. Do not pass through millisecond timestamps.
+    if let Some(time) = window["resetsAt"]
+        .as_u64()
+        .filter(|n| (1..10_000_000_000).contains(n))
+    {
+        safe["resetsAt"] = json!(time);
+    }
+    if let Some(minutes) = window["windowDurationMins"]
+        .as_u64()
+        .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+    {
+        safe["windowDurationMins"] = json!(minutes);
+    }
+    Some(safe)
+}
+
+fn quota_summary(plan: Option<&'static str>, limits: &Value) -> Value {
+    // ChatGPT images can count against shared usage. No image-only meter is
+    // documented in the current protocol. Never infer one from labels, credits,
+    // percentages, reset credits or other model-specific buckets.
+    let mut result = json!({
+        "plan":plan, "image":{"available":false}, "rateLimitsAvailable":false
+    });
+    let buckets = &limits["rateLimitsByLimitId"];
+    let legacy = &limits["rateLimits"];
+    let bucket = match buckets.get("codex") {
+        Some(current) => current,
+        None if legacy["limitId"] == "codex" || buckets.is_null() => legacy,
+        None => return result,
+    };
+    if !bucket["limitId"].is_null() && bucket["limitId"] != "codex" {
+        return result;
+    }
+    if plan.is_none() {
+        result["plan"] = json!(plan_type(&bucket["planType"]));
+        if result["plan"].is_null() && legacy["limitId"] == "codex" {
+            result["plan"] = json!(plan_type(&legacy["planType"]));
+        }
+    }
+    for key in ["primary", "secondary"] {
+        if let Some(window) = quota_window(&bucket[key]) {
+            result["codex"][key] = window;
+            result["rateLimitsAvailable"] = json!(true);
+        }
+    }
+    result
+}
+
+/// Query existing official CLI credentials without opening a model turn.
+pub fn quota() -> Result<Value> {
+    let Some(exe) = executable() else {
+        return Ok(quota_summary(None, &Value::Null));
+    };
+    let dir = tempfile::tempdir()?;
+    let cmd = server_command(&exe, dir.path(), false, false);
+    // Keep the local plan even if the subsequent network-backed RPC times out.
+    let (tx, rx) = mpsc::sync_channel(1);
+    run(cmd, STATUS_TIMEOUT, move |wire| {
+        wire.read_quota(|plan| {
+            let _ = tx.send(plan);
+        })
+    })
+    .or_else(|error| match rx.try_recv() {
+        Ok(plan) => Ok(quota_summary(plan, &Value::Null)),
+        Err(_) => Err(error),
+    })
 }
 
 pub fn login() -> Result<()> {
@@ -712,6 +852,110 @@ mod tests {
         assert!(inputs(brief, None, false, &vec![path.clone(); 6]).is_err());
         fs::write(&path, b"not an image").unwrap();
         assert!(inputs(brief, None, false, &[path]).is_err());
+    }
+
+    #[test]
+    fn quota_is_read_only_whitelisted_and_never_counts_shared_usage_as_images() {
+        let mut data = replies(json!({
+            "type":"chatgpt","planType":"pro","email":"private","workspaceName":"private"
+        }));
+        data[2] = json!({"id":3,"result":{
+            "accountId":"private",
+            "rateLimitResetCredits":{"availableCount":2},
+            "rateLimits":{"limitId":"codex","primary":{"usedPercent":91}},
+            "rateLimitsByLimitId":{
+                "codex":{
+                    "limitId":"codex","limitName":"private","credits":{"balance":"12"},
+                    "primary":{"usedPercent":24,"windowDurationMins":300,"resetsAt":1800000000},
+                    "secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":null}
+                },
+                "imagegen":{"limitName":"Image generation","primary":{"usedPercent":8}}
+            }
+        }});
+        let mut wire = channel(data);
+        let q = wire
+            .read_quota(|plan| assert_eq!(plan, Some("pro")))
+            .unwrap();
+        assert_eq!(
+            q,
+            json!({
+                "plan":"pro","image":{"available":false},"rateLimitsAvailable":true,
+                "codex":{
+                    "primary":{"remainingPercent":76,"windowDurationMins":300,"resetsAt":1800000000},
+                    "secondary":{"remainingPercent":0,"windowDurationMins":10080}
+                }
+            })
+        );
+        assert_eq!(
+            sent_methods(&wire.output),
+            [
+                "initialize",
+                "initialized",
+                "account/read",
+                "account/rateLimits/read"
+            ]
+        );
+        let sent = String::from_utf8(wire.output).unwrap();
+        assert!(sent.contains(r#""refreshToken":false"#));
+        assert!(sent.contains(r#""excludeResetCreditDetails":true"#));
+    }
+
+    #[test]
+    fn quota_preserves_the_plan_on_unsupported_or_disconnected_rate_reads() {
+        for reply in [None, Some(json!({"id":3,"error":{"message":"private"}}))] {
+            let mut data = replies(json!({"type":"chatgpt","planType":"plus"}));
+            data.truncate(2);
+            data.extend(reply);
+            let mut partial = None;
+            let summary = channel(data).read_quota(|p| partial = p).unwrap();
+            assert_eq!(partial, Some("plus"));
+            assert_eq!(
+                summary,
+                json!({
+                    "plan":"plus","image":{"available":false},"rateLimitsAvailable":false
+                })
+            );
+        }
+        for other in [Value::Null, json!({"type":"apiKey","planType":"plus"})] {
+            let mut wire = channel(replies(other));
+            let summary = wire
+                .read_quota(|_| panic!("unexpected limit read"))
+                .unwrap();
+            assert_eq!(summary["plan"], Value::Null);
+            assert_eq!(sent_methods(&wire.output).last().unwrap(), "account/read");
+        }
+    }
+
+    #[test]
+    fn quota_accepts_legacy_windows_and_rejects_malformed_or_unrelated_values() {
+        let mut data = replies(json!({"type":"chatgpt","planType":"private"}));
+        data[2] = json!({"id":3,"result":{"rateLimits":{
+            "planType":"business","primary":{"usedPercent":0,"resetsAt":1_800_000_000_000_i64,"windowDurationMins":-1},
+            "secondary":{"usedPercent":101}
+        }}});
+        let q = channel(data)
+            .read_quota(|plan| assert!(plan.is_none()))
+            .unwrap();
+        assert_eq!(
+            q,
+            json!({
+                "plan":"business","image":{"available":false},"rateLimitsAvailable":true,
+                "codex":{"primary":{"remainingPercent":100}}
+            })
+        );
+        for sample in [
+            json!({"rateLimits":{"limitId":"other","primary":{"usedPercent":10}}}),
+            json!({"rateLimitsByLimitId":{"codex":{"limitId":"other","primary":{"usedPercent":10}}}}),
+            json!({"rateLimits":{"planType":"private","primary":{"usedPercent":-1},"secondary":{"usedPercent":"13"}}}),
+            json!({"rateLimits":{"planType":"unknown","credits":{"unlimited":true}}}),
+        ] {
+            assert_eq!(
+                quota_summary(None, &sample),
+                json!({
+                    "plan":null,"image":{"available":false},"rateLimitsAvailable":false
+                })
+            );
+        }
     }
 
     #[test]

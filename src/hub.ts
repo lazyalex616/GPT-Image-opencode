@@ -182,7 +182,7 @@ export function createHubTool(queue: ImageQueue, run = invoke, getenv = (name: s
         const args = [command, "--stdin"]
         if (paid) {
           args.push("--allow-api")
-          names.push("GPT_IMAGE_HUB_API_KEY")
+          names.push("GPT_IMAGE_HUB_API_KEY", "USERPROFILE", "HOME")
         }
         for (const name of names) {
           const value = getenv(name)

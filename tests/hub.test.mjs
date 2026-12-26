@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -145,9 +146,16 @@ test("malformed outputs have no public destination", () => {
     writeFileSync(file, events(gif))
   }
 })
-test("production Windows UI uses the same paid plan and subscription pipes", { skip: !win }, () => {
+test("Windows manager scans and exports a portable ZIP without generating images", { skip: !win }, () => {
   const csc = path.join(process.env.WINDIR, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
-  for (const f of ["GPT-Image-Hub-Desktop.exe", "gpt-image-hub.exe", "gpt-image.exe"])
+  for (const f of [
+    "GPT-Image-Hub-Desktop.exe",
+    "gpt-image-hub.exe",
+    "gpt-image.exe",
+    "LICENSE",
+    "NOTICE.md",
+    "THIRD-PARTY.txt",
+  ])
     copyFileSync(path.join(stage, f), path.join(root, f))
   const harness = path.join(root, "DesktopInterop.exe")
   execFileSync(
@@ -157,19 +165,107 @@ test("production Windows UI uses the same paid plan and subscription pipes", { s
       "/langversion:5",
       "/codepage:65001",
       "/r:System.Web.Extensions.dll",
+      "/r:System.IO.Compression.dll",
       `/out:${harness}`,
       path.resolve("tests/fixtures/hub-desktop.cs"),
     ],
     { windowsHide: true },
   )
   execFileSync(harness, [], { env, cwd: root, windowsHide: true, timeout: 20000 })
-  assert.deepEqual(readFileSync(path.join(root, "窗口.gif")), Buffer.from(gif, "base64"))
+  assert.equal(existsSync(path.join(root, "窗口.gif")), false)
+})
+test("manager deploys one shared runtime, preserves existing user files and counts only saved images", () => {
+  const profile = path.join(root, "deployment")
+  const bindir = path.join(profile, "command")
+  mkdirSync(bindir, { recursive: true })
+  for (const cmd of ["opencode", "claude", "cursor", "qwen", "workbuddy", "grok"])
+    copyFileSync(mock, path.join(bindir, cmd + suffix))
+  const subenv = { ...env, HOME: profile, USERPROFILE: profile, PATH: bindir, COMPUTERNAME: "desk" }
+  const run = (args, input, options = {}) => {
+    const r = spawnSync(exe, args, {
+      env: subenv,
+      encoding: "utf8",
+      cwd: root,
+      input: JSON.stringify(input),
+      windowsHide: true,
+      timeout: 15000,
+      ...options,
+    })
+    assert.equal(r.status, 0, r.stderr)
+    return JSON.parse(r.stdout)
+  }
+  const scan = () => run(["agents", "scan"]).targets
+  const deploy = (...targets) => run(["agents", "deploy", "--stdin"], { targets }).results
+  const store = path.join(profile, ".local/share/gpt-image-hub")
+  const shared = path.join(profile, ".agents/skills/gpt-image-hub")
+  const blocked = path.join(profile, ".qwen/skills/gpt-image-hub")
+  const reg = path.join(profile, ".agents/skills/skill-registry/registry.json")
+  mkdirSync(path.dirname(reg), { recursive: true })
+  mkdirSync(blocked, { recursive: true })
+  writeFileSync(path.join(blocked, "SKILL.md"), "owned by user")
+  writeFileSync(
+    reg,
+    JSON.stringify({
+      version: 1,
+      fleets: { opencode: ["desk", "other"], codex: ["desk"] },
+      skills: [{ name: "existing" }],
+    }),
+  )
+  const before = scan()
+  assert.equal(before.find((x) => x.id === "qwen").canInstall, false)
+  assert.equal(before.find((x) => x.id === "workbuddy").canInstall, false)
+  assert.equal(before.find((x) => x.id === "codex").canInstall, true)
+  assert.equal(existsSync(store), false)
+  assert.equal(call(["agents", "deploy", "--stdin"], { targets: ["../../bad"] }).status, 1)
+  assert.equal(call(["agents", "deploy", "--stdin"], { targets: ["codex"], directory: "other" }).status, 1)
+  const request = ["codex", "opencode", "claude", "cursor", "grok"]
+  assert.deepEqual(
+    deploy(...request, "qwen").map((r) => r.success),
+    [true, true, true, true, true, false],
+  )
+  assert.ok(deploy(...request).every((r) => r.success))
+  assert.equal(readFileSync(path.join(blocked, "SKILL.md"), "utf8"), "owned by user")
+  assert.equal(realpathSync.native(shared), realpathSync.native(path.join(profile, ".claude/skills/gpt-image-hub")))
+  assert.equal(existsSync(path.join(shared, "bin")), false)
+  assert.equal(existsSync(path.join(profile, ".codex/skills/gpt-image-hub")), false)
+  const registry = JSON.parse(readFileSync(reg, "utf8"))
+  assert.equal(registry.skills.length, 2)
+  assert.deepEqual(registry.skills[0].machines, ["desk"])
+  assert.deepEqual(registry.skills[1], { name: "existing" })
+  const after = scan()
+  assert.ok(request.every((id) => after.find((r) => r.id === id).installed))
+  const active = readFileSync(path.join(store, "active.txt"), "utf8")
+  assert.match(active, /^[a-f0-9]{64}$/)
+  assert.deepEqual(readdirSync(path.join(store, "runtime")), [active])
+  const bin = path.join(store, "runtime", active, `gpt-image-hub${suffix}`)
+  const result = spawnSync(bin, ["generate", "--stdin"], {
+    env: subenv,
+    encoding: "utf8",
+    cwd: root,
+    input: JSON.stringify({ ...base, out: "managed.gif" }),
+    windowsHide: true,
+    timeout: 15000,
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(JSON.parse(result.stdout).usageRecorded, true)
+  const q = run(["quota"], undefined, { env: { ...subenv, CODEX_BIN: path.join(profile, "missing") } })
+  assert.equal(q.image.available, false)
+  assert.deepEqual(q.local, { available: true, total: 1, subscription: 1, today: 1, api: 0 })
+  assert.doesNotMatch(
+    readFileSync(path.join(store, "usage.json"), "utf8"),
+    /纸灯笼|managed.gif|profile|prompt|api_key/i,
+  )
+  writeFileSync(path.join(shared, "SKILL.md"), "user edit")
+  assert.equal(deploy("codex")[0].success, false)
+  assert.equal(readFileSync(path.join(shared, "SKILL.md"), "utf8"), "user edit")
 })
 test("packaged OpenCode V2 to Rust Hub and back through real pipes", async () => {
   const plugin = (await import(pathToFileURL(path.resolve("dist/index.js")).href)).default
   process.env.GPT_IMAGE_HUB_BIN = exe
   process.env.CODEX_BIN = mock
   process.env.CODEX_HOME = root
+  process.env.USERPROFILE = root
+  process.env.HOME = root
   delete process.env.GPT_IMAGE_HUB_ALLOW_API
   const tools = new Map()
   await plugin.setup({

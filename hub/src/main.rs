@@ -1,8 +1,10 @@
+mod agents;
 mod api;
 mod codex;
 mod credentials;
 mod media;
 mod skill;
+mod usage;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -27,6 +29,13 @@ struct Cli {
 enum Action {
     /// Check local Codex sign-in and presence of Hub credentials and shared skill.
     Status,
+    /// Read account usage, reset windows and local image counts. Never generates.
+    Quota,
+    /// Discover compatible agents or deploy one shared skill and user-local runtime.
+    Agents {
+        #[command(subcommand)]
+        command: Agents,
+    },
     /// Start interactive ChatGPT device sign-in through Codex.
     Login,
     /// Query the OpenAI API image model catalog with the dedicated key.
@@ -50,6 +59,16 @@ enum Action {
         /// Authorize a paid API request for this invocation only.
         #[arg(long)]
         allow_api: bool,
+    },
+}
+#[derive(Subcommand)]
+enum Agents {
+    /// Read-only detection of local clients and existing installations.
+    Scan,
+    /// Install selected agent IDs from one JSON object on stdin.
+    Deploy {
+        #[arg(long, required = true)]
+        stdin: bool,
     },
 }
 #[derive(Subcommand)]
@@ -140,8 +159,12 @@ fn generate(job: Job, allow_api: bool) -> Result<Value> {
         )?;
         (bytes, json!({}))
     };
-    dest.finish(&engine, &bytes, &plan, meta)
-        .context("Image received but validation or saving failed. Do not retry automatically.")
+    let mut receipt = dest
+        .finish(&engine, &bytes, &plan, meta)
+        .context("Image received but validation or saving failed. Do not retry automatically.")?;
+    // A local statistics failure must never cause a duplicate image request.
+    receipt["usageRecorded"] = json!(usage::record(plan.paid).is_ok());
+    Ok(receipt)
 }
 fn run(cmd: Action) -> Result<Value> {
     Ok(match cmd {
@@ -152,11 +175,23 @@ fn run(cmd: Action) -> Result<Value> {
             let engine =
                 media::require_engine(&bin).is_ok() && media::require_gif_support(&bin).is_ok();
             json!({
+                "codexInstalled":codex::executable().is_some(),
                 "subscription":subscription.as_ref().copied().unwrap_or(false),
                 "statusError":subscription.is_err(),"apiKey":api,"storedKey":stored,
                 "keySource":key_source,"skill":skill::present(),"engine":engine
             })
         }
+        Action::Quota => {
+            let mut info = codex::quota().unwrap_or_else(
+                |_| json!({"plan":null,"image":{"available":false},"rateLimitsAvailable":false}),
+            );
+            info["local"] = usage::summary();
+            info
+        }
+        Action::Agents { command } => match command {
+            Agents::Scan => agents::scan()?,
+            Agents::Deploy { .. } => agents::deploy(&bounded(io::stdin().lock(), 4096)?)?,
+        },
         Action::Login => {
             codex::login()?;
             json!({"subscription":true})

@@ -32,6 +32,7 @@ if (windows) {
     "/codepage:65001",
     "/optimize+",
     "/r:System.Drawing.dll",
+    "/r:System.IO.Compression.dll",
     "/r:System.Windows.Forms.dll",
     "/r:System.Web.Extensions.dll",
   ]

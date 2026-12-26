@@ -1,43 +1,58 @@
-// Exercise the production desktop executable's pipe and preflight checks without
-// showing a form, reading credentials or calling a real provider.
+// Exercise local scanning and allow-listed archive export through the production GUI's pipe.
+// The caller copies this harness, the manager and both CLIs into a temporary directory.
 using System;
 using System.IO;
+using System.Linq;
+using System.IO.Compression;
 using System.Reflection;
 using System.Threading.Tasks;
-using System.Web.Script.Serialization;
 using Json = System.Collections.Generic.Dictionary<string,object>;
 
-class DesktopInterop {
+class DesktopInterop
+{
     const BindingFlags Methods = BindingFlags.Static | BindingFlags.NonPublic;
-    static readonly Type Hub = Assembly.LoadFrom(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-        "GPT-Image-Hub-Desktop.exe")).GetType("GptImageHub.Hub", true);
-    static Json Call(string command, string input) {
-        var task = (Task<Json>)Hub.GetMethod("Call", Methods).Invoke(null, new object[]{command,input,true});
-        return task.GetAwaiter().GetResult();
-    }
-    static bool Matches(Json plan, Json job, string format) {
-        return (bool)Hub.GetMethod("PlanMatches", Methods).Invoke(null,new object[]{plan,job,format,1});
-    }
-    static int Main() {
-        var json = new JavaScriptSerializer();
-        var job = new Json {
-            {"prompt","纸灯笼 🎐"},{"mode","auto"},{"images",new []{"reference-path.png"}},
-            {"out","预检.webp"},{"size","3840x2160"},{"model","gpt-image-2.6-flare"}
-        };
-        Json plan = Call("plan --stdin",json.Serialize(job));
-        if (!Matches(plan,job,"webp") || !(bool)plan["paid"] || (string)plan["route"]!="api") return 1;
-        plan["paid"]=false;
-        if (Matches(plan,job,"webp")) return 2;
-        job.Remove("model");
-        job.Remove("size");
-        job["out"]="窗口.gif";
-        job["frame_count"]=2;
-        job["frame_duration_ms"]=100;
-        var input=json.Serialize(job);
-        plan = Call("plan --stdin",input);
-        if (!Matches(plan,job,"gif") || (bool)plan["paid"]) return 3;
-        var result = Call("generate --stdin",input);
-        if (!(bool)result["satisfied"] || (bool)result["paid"] || !File.Exists((string)result["path"])) return 4;
+    static int Main()
+    {
+        string root = AppDomain.CurrentDomain.BaseDirectory;
+        foreach (string key in new[] { "USERPROFILE", "HOME", "CODEX_HOME", "APPDATA", "LOCALAPPDATA",
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PROGRAMDATA", "ProgramFiles", "ProgramFiles(x86)" })
+            Environment.SetEnvironmentVariable(key, root);
+        Environment.SetEnvironmentVariable("PATH", root);
+        Environment.SetEnvironmentVariable("CODEX_BIN", Path.Combine(root,"mock.exe"));
+        string[] protectedDirs = {".agents", ".local", ".claude", ".config"};
+        bool[] present = protectedDirs.Select(dir => Directory.Exists(Path.Combine(root,dir))).ToArray();
+        string[] before = Directory.GetFiles(root, "*", SearchOption.AllDirectories).OrderBy(p => p).ToArray();
+
+        Type hub = Assembly.LoadFrom(Path.Combine(root,"GPT-Image-Hub-Desktop.exe")).GetType("GptImageHub.Hub",true);
+        var task = (Task<Json>)hub.GetMethod("Call",Methods).Invoke(null,new object[]{"agents scan",null,true});
+        Json scan = task.GetAwaiter().GetResult();
+        if (!(scan["managed"] is bool)) return 1;
+        var targets = (Json[])hub.GetMethod("Rows",Methods).Invoke(null,new object[]{scan,"targets"});
+        if (!targets.Any(t => (string)t["id"] == "codex") || !targets.Any(t => (string)t["id"] == "opencode"))
+            return 2;
+        foreach (var t in targets)
+        {
+            if (String.IsNullOrWhiteSpace((string)t["name"])) return 3;
+            if (!new [] {"detected","installed","canInstall","update"}.All(k => t[k] is bool)) return 4;
+            var eligible = (bool)hub.GetMethod("Eligible",Methods).Invoke(null,new object[]{t});
+            if (eligible && (!(bool)t["detected"] || !(bool)t["canInstall"])) return 5;
+        }
+        if (!before.SequenceEqual(Directory.GetFiles(root, "*", SearchOption.AllDirectories).OrderBy(p => p))) return 6;
+        if (!present.SequenceEqual(protectedDirs.Select(dir => Directory.Exists(Path.Combine(root,dir))))) return 7;
+        var folder=Directory.CreateDirectory(Path.Combine(root,"skill-export")).FullName;
+        string cmd="skill export --dir " + (string)hub.GetMethod("QuoteDirectory",Methods).Invoke(null,new object[]{folder});
+        ((Task<Json>)hub.GetMethod("Call",Methods).Invoke(null,new object[]{cmd,null,true})).GetAwaiter().GetResult();
+        File.WriteAllText(Path.Combine(folder,"gpt-image-hub","unrelated.txt"),"unrelated");
+        hub.GetMethod("Archive",Methods).Invoke(null,new object[]{folder});
+        using (var file=File.OpenRead(Path.Combine(folder,"gpt-image-hub.zip")))
+        using (var zip=new ZipArchive(file,ZipArchiveMode.Read))
+        {
+            if (zip.Entries.Count!=6 || zip.GetEntry("gpt-image-hub/SKILL.md")==null ||
+                zip.GetEntry("gpt-image-hub/bin/gpt-image-hub.exe")==null ||
+                zip.Entries.Any(e=>e.FullName.Contains("unrelated"))) return 8;
+        }
+        try { hub.GetMethod("Archive",Methods).Invoke(null,new object[]{folder});return 9; }
+        catch (TargetInvocationException err) { if (!(err.InnerException is IOException)) throw; }
         return 0;
     }
 }

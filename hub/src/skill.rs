@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const GUIDE: &str = include_str!("../../skills/gpt-image-hub/SKILL.md");
+pub(crate) const GUIDE: &str = include_str!("../../skills/gpt-image-hub/SKILL.md");
 const NAME: &str = "gpt-image-hub";
 pub fn shared() -> Result<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -14,6 +14,9 @@ pub fn shared() -> Result<PathBuf> {
     Ok(home.join(".agents").join("skills"))
 }
 pub fn present() -> bool {
+    if super::agents::installed() {
+        return true;
+    }
     shared().is_ok_and(|root| {
         let dir = root.join(NAME);
         dir.join("SKILL.md").is_file()

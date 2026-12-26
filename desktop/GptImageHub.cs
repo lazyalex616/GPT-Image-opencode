@@ -1,4 +1,4 @@
-// Windows management prototype. Commands and billing decisions belong to the Rust CLI.
+// Windows manager for account status, agent deployment and usage.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -42,10 +43,7 @@ namespace GptImageHub
     {
         // Never launch the Hub by searching a project directory or PATH.
         internal static readonly string Exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gpt-image-hub.exe");
-        internal static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        internal static readonly string Shared = Path.Combine(Home, ".agents", "skills");
         internal static bool Installed { get { return File.Exists(Exe); } }
-        internal static bool Managed { get { return File.Exists(Path.Combine(Shared, "skill-registry", "registry.json")); } }
 
         internal static bool Flag(Json data, string key)
         {
@@ -60,26 +58,28 @@ namespace GptImageHub
                 Convert.ToString(value, CultureInfo.InvariantCulture) : "";
         }
 
-        // Only conventional local PATH entries qualify. Never resolve a network share here.
-        internal static bool Found(string name)
+        internal static Json Object(Json data, string key)
         {
-            bool codex = name == "codex";
-            string explicitBin = codex ? Environment.GetEnvironmentVariable("CODEX_BIN") : null;
-            if (explicitBin != null)
-            {
-                return IsLocal(explicitBin) && File.Exists(explicitBin);
-            }
-            foreach (var entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
-            {
-                string dir = entry.Trim().Trim('"');
-                if (!IsLocal(dir)) continue;
-                try {
-                    foreach (string ext in codex ? new [] { ".exe" } : new [] { ".exe", ".cmd", ".ps1", ".bat" })
-                        if (File.Exists(Path.Combine(dir, name + ext))) return true;
-                }
-                catch (ArgumentException) { }
-            }
-            return false;
+            object value;
+            return data.TryGetValue(key, out value) && value is Json ? (Json)value : new Json();
+        }
+
+        internal static Json[] Rows(Json data, string key)
+        {
+            object value;
+            if (!data.TryGetValue(key, out value) || !(value is System.Collections.IList))
+                throw new Failure("没有收到完整的清单，请检查配套 CLI。");
+            var rows = ((System.Collections.IList)value).Cast<object>().ToArray();
+            if (rows.Any(row => !(row is Json) || String.IsNullOrWhiteSpace(Field((Json)row,"id"))) ||
+                rows.Select(row => Field((Json)row,"id")).Distinct().Count() != rows.Length)
+                throw new Failure("检测到无效或重复的目标，未能核实状态。请重新扫描。");
+            return rows.Cast<Json>().ToArray();
+        }
+
+        internal static bool Eligible(Json target)
+        {
+            return Flag(target,"detected") && Flag(target,"canInstall") &&
+                (!Flag(target,"installed") || Flag(target,"update"));
         }
 
         internal static bool IsLocal(string path)
@@ -101,52 +101,43 @@ namespace GptImageHub
             return "\"" + path.TrimEnd('\\') + new string('\\', (path.Length - path.TrimEnd('\\').Length) * 2) + "\"";
         }
 
-        internal static bool PlanAgrees(Json plan, string mode, string format)
-        {
-            object paid;
-            string route = Field(plan, "route");
-            if (!plan.TryGetValue("paid", out paid) || !(paid is bool)) return false;
-            if (route != "api" && route != "subscription") return false;
-            if ((mode != "auto" && mode != route) || (route == "api") != (bool)paid) return false;
-            return Field(plan, "format") == format;
-        }
-
-        internal static bool PlanMatches(Json plan, Json job, string format, int count)
-        {
-            return PlanAgrees(plan, Field(job,"mode"), format) &&
-                new [] { "size", "quality", "background", "aspectRatio" }.All(k => Field(job,k) == Field(plan,k)) &&
-                Field(job,"frame_count") == Field(plan,"frameCount") &&
-                Field(job,"frame_duration_ms") == Field(plan,"frameDurationMs") &&
-                Field(plan,"references") == count.ToString(CultureInfo.InvariantCulture);
-        }
-
         internal sealed class Failure : Exception
         {
             internal Failure(string text) : base(text) {}
         }
 
         // Never echo raw stdout, stderr, command lines or exception data into the UI.
-        static Failure Classify(string command, string error)
+        static Failure Classify(string command)
         {
             if (command.StartsWith("key ", StringComparison.Ordinal))
-                return new Failure("保存失败。请检查密钥或凭据管理器，确认是否允许替换已有密钥。");
-            if (command.StartsWith("generate ", StringComparison.Ordinal))
-                return new Failure("未确认生成结果。请先检查输出目录和用量，避免重复提交。");
+                return new Failure("保存失败，请检查密钥和凭据管理器。");
             if (command.StartsWith("skill ", StringComparison.Ordinal))
-                return new Failure("操作未完成。请检查目录权限、同名文件及本机技能登记规则。");
-            string lower = error.ToLowerInvariant();
-            if (lower.Contains("login") || lower.Contains("sign in"))
-                return new Failure("请先在账号页登录 ChatGPT，并刷新状态。");
-            if (lower.Contains("api key") || lower.Contains("api_key"))
-                return new Failure("此任务需要 OpenAI API Key。请先在账号页配置。");
-            if (lower.Contains("32000") || lower.Contains("input too large"))
-                return new Failure("画面描述和构图要求合计过长，请缩短描述。");
-            if (lower.Contains("local path")) return new Failure("请选择本机目录和图片文件。");
-            if (lower.Contains("size") || lower.Contains("dimension"))
-                return new Failure("尺寸不可用。请更换尺寸或改为自动选择。");
-            if (lower.Contains("codex"))
-                return new Failure("请检查 Codex CLI 是否已安装并登录。");
-            return new Failure("无法完成操作。请核对通道、参数和本机 CLI 版本。");
+                return new Failure("导出失败，请检查目录权限和同名文件。");
+            if (command == "agents scan") return new Failure("扫描失败，请重新扫描或导出技能包。");
+            if (command == "agents deploy --stdin") return new Failure("部署结果未知，请重新扫描，确认当前安装状态。");
+            if (command == "quota") return new Failure("暂时无法读取额度。请检查登录状态后手动刷新。");
+            return new Failure("无法读取账号状态，请检查配套 CLI。");
+        }
+
+        // Only export the known payload. Never archive user files or runtime state.
+        internal static void Archive(string parent)
+        {
+            string source = Path.Combine(parent,"gpt-image-hub");
+            string output = Path.Combine(parent,"gpt-image-hub.zip");
+            using (var result = new MemoryStream()) {
+                using (var archive = new ZipArchive(result,ZipArchiveMode.Create,true)) {
+                    foreach (string file in new [] { "SKILL.md", "bin/gpt-image-hub.exe", "bin/gpt-image.exe",
+                        "bin/LICENSE", "bin/NOTICE.md", "bin/THIRD-PARTY.txt" }) {
+                        string path = Path.Combine(source,file);
+                        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new IOException();
+                        using (var input = File.OpenRead(path))
+                        using (var entry = archive.CreateEntry("gpt-image-hub/"+file).Open())
+                            input.CopyTo(entry);
+                    }
+                }
+                using (var target = new FileStream(output,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                    result.WriteTo(target);
+            }
         }
 
         internal static Task<Json> Call(string command, string input, bool requireJson)
@@ -185,9 +176,9 @@ namespace GptImageHub
                         Array.Clear(raw, 0, raw.Length);
                         child.StandardInput.BaseStream.Close();
                     }
-                    // The CLI owns transport timeouts. Never kill a submitted generation or replay it.
                     child.WaitForExit();
-                    if (child.ExitCode != 0) throw Classify(command, stderr.Result);
+                    Task.WaitAll(stdout, stderr);
+                    if (child.ExitCode != 0) throw Classify(command);
                     if (!requireJson) return new Json();
                     Json result = new JavaScriptSerializer { MaxJsonLength = 65536 }.Deserialize<Json>(stdout.Result);
                     if (result == null) throw new Failure("没有收到有效回执，操作结果尚未确认。");
@@ -242,7 +233,8 @@ namespace GptImageHub
     {
         internal bool Primary;
         internal bool SelectedNav;
-        internal bool Nav;
+        internal int NavIcon = -1;
+        bool Nav { get { return NavIcon >= 0; } }
         internal int Radius;
         private bool hover;
 
@@ -275,7 +267,35 @@ namespace GptImageHub
                 e.Graphics.DrawPath(pen, path);
             }
             var area = ClientRectangle;
-            if (Nav) area.Inflate(-Radius * 2, 0);
+            if (Nav)
+            {
+                GraphicsState state = e.Graphics.Save();
+                float unit = Height / 41f;
+                e.Graphics.TranslateTransform(13 * unit,12.5f * unit);
+                e.Graphics.ScaleTransform(unit,unit);
+                using (var pen = new Pen(text,1.45f) { LineJoin=LineJoin.Round, StartCap=LineCap.Round, EndCap=LineCap.Round })
+                {
+                    if (NavIcon == 0)
+                    {
+                        for (int i=0;i<4;i++) e.Graphics.DrawRectangle(pen,1+(i%2)*8,1+(i/2)*8,5,5);
+                    }
+                    else if (NavIcon == 1)
+                    {
+                        e.Graphics.DrawEllipse(pen,5,1,6,6);
+                        e.Graphics.DrawArc(pen,2,10,12,10,180,180);
+                    }
+                    else
+                    {
+                        pen.Width=2.6f;
+                        e.Graphics.DrawLine(pen,3,14,3,9);
+                        e.Graphics.DrawLine(pen,8,14,8,2);
+                        e.Graphics.DrawLine(pen,13,14,13,6);
+                    }
+                }
+                e.Graphics.Restore(state);
+                area.X = (int)(35*unit);
+                area.Width -= area.X;
+            }
             TextRenderer.DrawText(e.Graphics, Text, Font, area, text,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
                 (Nav ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter));
@@ -318,35 +338,31 @@ namespace GptImageHub
     sealed class HubForm : Form
     {
         const int PageWidth = 482;
-        const int PageHeight = 510;
         readonly float scale;
         readonly Panel side;
+        Panel targets, track, bar;
         readonly Panel[] pages = new Panel[3];
         readonly ActionButton[] tabs = new ActionButton[3];
-        readonly List<Font> fonts = new List<Font>();
-        Label subInfo, apiInfo, accountHint, storageInfo, skillInfo, notice, count, shapeLabel, shapeNote, durationLabel, delayLabel;
-        Label[] appStates;
-        Entry brief, secret, output;
-        ComboBox mode, model, format, size, quality, background, ratio, frames, delay;
-        ActionButton login, keyButton, install, openFolder, submit, selectImages;
-        string[] references = new string[0];
-        string lastOutput;
-        bool signedIn, hasKey, storedKey, fromEnv, registered, statusKnown, engine, busy, changing;
+        readonly Dictionary<int, Font> fonts = new Dictionary<int, Font>();
+        readonly Dictionary<string, CheckBox> boxes = new Dictionary<string, CheckBox>();
+        readonly ToolTip help = new ToolTip { AutoPopDelay=15000, InitialDelay=300 };
+        readonly Label[] windows = new Label[2], percents = new Label[2], resets = new Label[2];
+        readonly Label[] totals = new Label[4];
+        Label subInfo, apiInfo, accountHint, storageInfo, notice, summary, guidance;
+        Label plan, remainingTitle, resetTitle, imageRemaining, imageReset, usageHint, stamp;
+        Entry secret;
+        ActionButton login, keyButton, install;
+        Json[] agents = new Json[0];
+        bool signedIn, storedKey, fromEnv, statusKnown, busy, quotaRead, scanned, managed, readingStatus;
         int page;
-        readonly string[] names = { "OpenCode", "Codex", "Qwen Code", "Claude Code" };
-        readonly string[] commands = { "opencode", "codex", "qwen", "claude" };
-        readonly string[] routes = { "subscription", "auto", "api" };
-        readonly string[] variants = { "", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst" };
-        readonly string[] formats = { "png", "gif", "webp", "jpeg" };
-        readonly string[] qualities = { "", "low", "medium", "high", "xhigh", "max" };
-        readonly string[] backgrounds = { "", "transparent", "opaque" };
 
         int S(int n) { return (int)Math.Round(scale * n); }
         Font Face(int size, bool bold)
         {
-            var font = new Font("Microsoft YaHei UI", size * scale, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
-            fonts.Add(font);
-            return font;
+            int key = size * 2 + (bold ? 1 : 0);
+            if (!fonts.ContainsKey(key))
+                fonts[key] = new Font("Microsoft YaHei UI", size * scale, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+            return fonts[key];
         }
 
         T Place<T>(Control parent, T item, int x, int y, int width, int height) where T : Control
@@ -379,34 +395,11 @@ namespace GptImageHub
             return Place(host, b, x, y, w, h);
         }
 
-        Entry Input(Control host, string name, int x, int y, int w, int h, bool multi)
+        Label RightLabel(Control host, string text, int x, int y, int w, int h, int pt, Color color, bool bold)
         {
-            var field = new Entry(S(9));
-            field.Box.AccessibleName = name;
-            field.Box.Font = Face(14, false);
-            field.Box.Multiline = multi;
-            field.Box.AcceptsReturn = multi;
-            field.Box.ScrollBars = multi ? ScrollBars.Vertical : ScrollBars.None;
-            return Place(host, field, x, y, w, h);
-        }
-
-        ComboBox SelectBox(Control host, string name, int x, int y, int w, params string[] values)
-        {
-            var item = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Face(13, false),
-                FlatStyle = FlatStyle.Flat, BackColor = Ink.Fog, ForeColor = Ink.Body, AccessibleName = name,
-                DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = S(28), IntegralHeight = true };
-            item.DrawItem += delegate(object sender, DrawItemEventArgs e) {
-                if (e.Index < 0) return;
-                bool selected = item.Enabled && item.DroppedDown && (e.State & DrawItemState.Selected) != 0;
-                Color bg = selected ? Ink.Accent : Ink.Fog;
-                using (var brush = new SolidBrush(bg)) e.Graphics.FillRectangle(brush, e.Bounds);
-                TextRenderer.DrawText(e.Graphics, item.Items[e.Index].ToString(), item.Font, Rectangle.Inflate(e.Bounds, -S(6), 0),
-                    selected ? Color.White : item.Enabled ? Ink.Body : Ink.Muted,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-            };
-            item.Items.AddRange(values);
-            item.SelectedIndex = 0;
-            return Place(host, item, x, y, w, 34);
+            var label = Copy(host,text,x,y,w,h,pt,color,bold);
+            label.TextAlign = ContentAlignment.MiddleRight;
+            return label;
         }
 
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr value);
@@ -446,34 +439,34 @@ namespace GptImageHub
             side.Paint += delegate(object o, PaintEventArgs e) { Ink.Mark(e.Graphics,S(18),S(24),S(35)); };
             Copy(side, "GPT-Image", 57, 20, 96, 26, 15, Color.White, true);
             Copy(side, "H U B", 58, 43, 80, 18, 11, Ink.Pale, true);
-            string[] nav = { "图像创作", "账号连接", "Agent 接入" };
+            string[] nav = { "Agent 部署", "账号连接", "额度与用量" };
             for (int i=0; i<3; i++)
             {
                 int n = i;
                 tabs[i] = ButtonFor(side, nav[i], 11, 98+i*49, 132, 41, false, delegate { Switch(n); });
-                tabs[i].Nav = true;
-                pages[i] = Place(this, new Panel { BackColor = Color.White }, 0, 0, PageWidth, PageHeight);
-                pages[i].Visible = false;
+                tabs[i].NavIcon = i;
+                pages[i] = Place(this, new Panel { BackColor = Color.White, Visible = false }, 178, 18, PageWidth, 455);
             }
             Place(side, new Panel { BackColor = Color.FromArgb(56, 72, 100) }, 18, 417, 118, 1);
             Copy(side, "ChatGPT", 16, 434, 116, 22, 13, Color.White, true);
             subInfo = Copy(side, "正在检查", 16, 455, 126, 20, 12, Ink.Pale, false);
             Copy(side, "OpenAI API", 16, 488, 116, 22, 13, Color.White, true);
             apiInfo = Copy(side, "正在检查", 16, 509, 126, 20, 12, Ink.Pale, false);
-            for (int i=0; i<3; i++) pages[i].SetBounds(S(178),S(18),S(PageWidth),S(455));
-            BuildComposer(pages[0]);
+            BuildAgents(pages[0]);
             BuildAccounts(pages[1]);
-            BuildAgents(pages[2]);
+            BuildQuota(pages[2]);
             Place(this, new Panel { BackColor = Ink.Line }, 178, 478, PageWidth, 1);
-            notice = Copy(this, "", 178, 490, 336, 54, 12, Ink.Muted, false);
-            submit = ButtonFor(this, "预检并生成", 527, 496, 133, 41, true, Generate);
-            openFolder = ButtonFor(this, "查看文件", 421, 496, 92, 41, false, ShowFolder);
-            openFolder.Visible = false;
+            notice = Copy(this, "", 178, 489, PageWidth, 54, 12, Ink.Muted, false);
+            install = ButtonFor(this, "安装所选", 512, 496, 148, 41, true, Deploy);
+            install.Enabled = false;
             Switch(0);
-            UpdateFields();
             ResumeLayout();
 #if !OFFLINE
-            Shown += async delegate { await RefreshAll(); };
+            Shown += async delegate {
+                var account = RefreshStatus();
+                await RefreshScan();
+                await account;
+            };
 #endif
             FormClosing += delegate(object o, FormClosingEventArgs e) {
                 if (busy && e.CloseReason == CloseReason.UserClosing)
@@ -489,69 +482,25 @@ namespace GptImageHub
             if (disposing)
             {
                 if (Icon != null) Icon.Dispose();
-                foreach (var f in fonts) f.Dispose();
+                help.Dispose();
+                foreach (var f in fonts.Values) f.Dispose();
             }
             base.Dispose(disposing);
-        }
-
-        void BuildComposer(Panel p)
-        {
-            Copy(p, "图像创作", 0, 0, 260, 38, 23, Ink.Body, true);
-            selectImages = ButtonFor(p, "＋ 参考图", 359, 2, 123, 34, false, PickImages);
-            Caption(p, "描述画面", 0, 49, 155);
-            count = Copy(p, "0 / 32000", 293, 49, 189, 22, 12, Ink.Muted, false);
-            count.TextAlign = ContentAlignment.MiddleRight;
-            brief = Input(p, "画面描述", 0, 76, PageWidth, 92, true);
-            brief.Box.MaxLength = 64000;
-            brief.Box.TextChanged += delegate {
-                string text = brief.Box.Text;
-                int length = text.Length - text.Count(c => Char.IsLowSurrogate(c));
-                count.Text = length + " / 32000";
-                count.ForeColor = length > 32000 ? Ink.Error : Ink.Muted;
-            };
-            Caption(p, "生成通道", 0, 182, 155);
-            Caption(p, "图像模型", 170, 182, 165);
-            Caption(p, "文件格式", 362, 182, 120);
-            mode = SelectBox(p, "生成通道", 0, 208, 156, "ChatGPT 订阅", "自动分流", "OpenAI API");
-            model = SelectBox(p, "图像模型", 170, 208, 178, "自动", "2.6 Flare", "2.6 Sunburst");
-            format = SelectBox(p, "文件格式", 362, 208, 120, "PNG", "GIF");
-            Caption(p, "原始尺寸", 0, 251, 156);
-            Caption(p, "生成画质", 170, 251, 170);
-            Caption(p, "背景", 362, 251, 120);
-            size = SelectBox(p, "原始尺寸", 0, 277, 156, "自动");
-            quality = SelectBox(p, "生成画质", 170, 277, 178, "自动", "低", "中", "高", "超高", "最高");
-            background = SelectBox(p, "背景", 362, 277, 120, "自动", "透明", "不透明");
-            shapeLabel = Caption(p, "画面比例", 0, 320, 155);
-            ratio = SelectBox(p, "画面比例", 0, 346, 156, "自动", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9");
-            shapeNote = Copy(p, "", 170, 337, 312, 46, 12, Ink.Muted, false);
-            frames = SelectBox(p, "GIF 帧数", 0, 346, 156, Enumerable.Range(2, 15).Select(n => n.ToString()).ToArray());
-            frames.SelectedIndex = 7;
-            delayLabel = Caption(p, "每帧时长（毫秒）", 170, 320, 180);
-            delay = SelectBox(p, "每帧时长（毫秒）", 170, 346, 178, "20", "40", "60", "80", "100", "120", "150", "200", "250", "300", "350", "500", "1000", "2000");
-            delay.SelectedIndex = 7;
-            durationLabel = Copy(p, "", 362, 345, 120, 34, 12, Ink.Muted, false);
-            Caption(p, "保存位置", 0, 390, 148);
-            output = Input(p, "输出文件", 0, 416, 392, 37, false);
-            output.Box.ReadOnly = true;
-            output.Box.BackColor = Color.White;
-            output.Box.Font = Face(12, false);
-            output.Box.Text = NewName("png");
-            ButtonFor(p, "另存为", 401, 416, 81, 37, false, Browse);
-            foreach (var box in new [] { mode, format, model, quality, size, frames, delay })
-                box.SelectedIndexChanged += delegate { UpdateFields(); };
         }
 
         void BuildAccounts(Panel p)
         {
             Copy(p, "账号连接", 0, 0, PageWidth, 38, 23, Ink.Body, true);
-            Copy(p, "两种方式可以同时配置。每次生成前都会显示实际通道。", 0, 42, PageWidth, 28, 13, Ink.Muted, false);
+            Copy(p, "可同时连接 ChatGPT 订阅和 OpenAI API，两者分别计费。", 0, 42, PageWidth, 28, 13, Ink.Muted, false);
             Caption(p, "ChatGPT 订阅", 0, 93, 290);
             accountHint = Copy(p, "", 0, 116, 332, 49, 13, Ink.Muted, false);
             login = ButtonFor(p, "登录 Codex", 350, 111, 132, 38, false, Login);
             Rule(p, 192);
             Caption(p, "OpenAI API Key", 0, 217, 310);
             storageInfo = Copy(p, "", 0, 242, PageWidth, 42, 13, Ink.Muted, false);
-            secret = Input(p, "OpenAI API Key", 0, 293, 332, 39, false);
+            secret = Place(p,new Entry(S(9)),0,293,332,39);
+            secret.Box.AccessibleName = "OpenAI API Key";
+            secret.Box.Font = Face(14,false);
             secret.Box.UseSystemPasswordChar = true;
             secret.Box.MaxLength = 2048;
             secret.Box.ContextMenu = new ContextMenu();
@@ -559,41 +508,175 @@ namespace GptImageHub
             secret.Box.ContextMenu.MenuItems.Add("清空", delegate { secret.Box.Clear(); secret.Box.ClearUndo(); });
             secret.Box.ImeMode = ImeMode.Disable;
             keyButton = ButtonFor(p, "保存密钥", 350, 293, 132, 39, true, SaveKey);
-            Copy(p, "密钥由命令行写入本机凭据管理器。请勿把密钥填入画面描述。", 0, 338, PageWidth, 46, 12, Ink.Muted, false);
-            ButtonFor(p, "刷新连接状态", 0, 410, 135, 38, false, async delegate { await RefreshAll(); });
+            Copy(p, "密钥仅通过标准输入交给 Hub，保存至本机 Windows 凭据管理器。", 0, 338, PageWidth, 46, 12, Ink.Muted, false);
+            ButtonFor(p, "刷新连接状态", 0, 410, 135, 38, false, async delegate { await RefreshStatus(); });
+            login.Enabled = secret.Enabled = keyButton.Enabled = false;
         }
 
         void BuildAgents(Panel p)
         {
-            Copy(p, "Agent 接入", 0, 0, PageWidth, 38, 23, Ink.Body, true);
-            Copy(p, "根据本机 PATH 检查命令。检测到客户端不代表已加载技能。", 0, 42, PageWidth, 28, 13, Ink.Muted, false);
-            for (int i = 0; i < 4; i++)
-            {
-                int y = 85 + 44*i;
-                Caption(p, names[i], 0, y+6, 142);
-                if (appStates == null) appStates = new Label[names.Length];
-                appStates[i] = Copy(p, "", 149, y+4, 137, 27, 13, Ink.Muted, false);
-                Copy(p, i==3 ? "可导出后手动接入" : "支持共享 Skill", 288, y+4, 194, 27, 13, Ink.Muted, false);
-                Rule(p,y+41);
-            }
-            Caption(p, "共享 Skill", 0, 277, 225);
-            skillInfo = Copy(p, "", 0, 301, PageWidth, 56, 13, Ink.Muted, false);
-            install = ButtonFor(p, "安装共享 Skill", 0, 371, 149, 39, true, Install);
-            ButtonFor(p, "导出技能包", 160, 371, 134, 39, false, Export);
-            ButtonFor(p, "重新检测", 305, 371, 111, 39, false, async delegate { await RefreshAll(); });
-            Copy(p, "其他支持本地导入的客户端可使用导出的技能包。", 0, 421, PageWidth, 27, 12, Ink.Muted, false);
+            Copy(p, "Agent 部署", 0, 0, 258, 38, 23, Ink.Body, true);
+            ButtonFor(p, "重新扫描", 375, 1, 107, 35, false, async delegate { await RefreshScan(); });
+            summary = Copy(p, "正在检测本机上的 Agent…", 0, 43, PageWidth, 26, 13, Ink.Muted, false);
+            Rule(p, 78);
+            targets = Place(p, new Panel { AutoScroll=true, AccessibleName="部署目标" }, 0, 82, PageWidth, 300);
+            Rule(p, 386);
+            guidance = Copy(p, "共享目录中的技能也可被其他兼容客户端发现。", 0, 392, 346, 60, 12, Ink.Muted, false);
+            ButtonFor(p, "导出技能包", 359, 403, 123, 36, false, Export);
         }
 
-        static string NewName(string fmt)
+        void AddTarget(Json target, int y, int width, Json receipt)
         {
-#if OFFLINE
-            string folder = @"D:\Artwork";
-#else
-            string folder = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures,
-                Environment.SpecialFolderOption.DoNotVerify);
-            if (!Hub.IsLocal(folder) || !Directory.Exists(folder)) folder = Hub.Home;
-#endif
-            return Path.Combine(folder, "GPT-Image-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "." + fmt);
+            string id = Hub.Field(target,"id"), name = Hub.Field(target,"name");
+            bool detected = Hub.Flag(target,"detected"), installed = Hub.Flag(target,"installed");
+            bool allowed = Hub.Eligible(target), update = Hub.Flag(target,"update");
+            var row = Place(targets,new Panel(),0,y,width,59);
+            var check = Place(row,new CheckBox { AccessibleName=name, Enabled=allowed, Text="",
+                CheckAlign=ContentAlignment.MiddleCenter, UseVisualStyleBackColor=false }, 2, 9, 33, 42);
+            boxes.Add(id,check);
+            var title = Copy(row,name,40,4,width-169,25,14, detected ? Ink.Body : Ink.Muted,true);
+            var badge = RightLabel(row,"",width-132,4,120,25,12,Ink.Muted,true);
+            badge.Text = !detected ? "未检测到" : allowed ? update ? "可更新" : "可安装" :
+                installed && !update ? "已安装" : "暂不可安装";
+            badge.ForeColor = allowed ? Ink.Accent : installed && detected && !update ? Ink.Good : Ink.Muted;
+            string path = Hub.Field(target,"path");
+            string reason = Hub.Field(target,"reason");
+            if (detected && !allowed && String.IsNullOrWhiteSpace(path) && reason.Contains("导入"))
+                badge.Text = "手动导入";
+            if (receipt != null)
+            {
+                bool success = Hub.Flag(receipt,"success");
+                badge.Text = success ? "部署成功" : "未完成";
+                badge.ForeColor = success ? Ink.Good : Ink.Error;
+                if (!success) reason = Hub.Field(receipt,"reason");
+            }
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
+            if (home.Length > 0 && path.StartsWith(home+"\\", StringComparison.OrdinalIgnoreCase)) path = "~"+path.Substring(home.Length);
+            string line = !String.IsNullOrEmpty(reason) && (!allowed || receipt != null) ? reason : path;
+            if (String.IsNullOrWhiteSpace(line)) line = detected ? "安装位置由 Hub 管理" : "未找到可用的客户端";
+            var detail = Copy(row,line,40,28,width-52,23,12,Ink.Muted,false);
+            string hint = String.Join("\n",new [] {path,reason}.Where(s => !String.IsNullOrWhiteSpace(s)).Distinct());
+            foreach (var item in new Control[] { row, title, badge, detail })
+            {
+                if (hint.Length > 0) help.SetToolTip(item,hint);
+                if (!allowed) continue;
+                item.Cursor = Cursors.Hand;
+                item.Click += delegate { check.Checked = !check.Checked; };
+            }
+            check.CheckedChanged += delegate {
+                row.BackColor = check.Checked ? Color.FromArgb(234,241,255) : Color.White;
+                UpdateSelection();
+            };
+            Place(row,new Panel {BackColor=Ink.Line},0,58,width,1);
+        }
+
+        void DisplayTargets(Json data, Json[] receipts)
+        {
+            Json[] items = Hub.Rows(data,"targets");
+            if (items.Any(t => String.IsNullOrWhiteSpace(Hub.Field(t,"name")) ||
+                !new [] {"detected","installed","canInstall","update"}.All(k => t.ContainsKey(k) && t[k] is bool)))
+                throw new Hub.Failure("客户端清单不完整，请重新扫描。");
+            agents = items.OrderByDescending(t => Hub.Flag(t,"detected")).ToArray();
+            managed = Hub.Flag(data,"managed");
+            scanned = true;
+            targets.SuspendLayout();
+            try
+            {
+                help.RemoveAll();
+                boxes.Clear();
+                while (targets.Controls.Count != 0) targets.Controls[0].Dispose();
+                targets.AutoScrollPosition = Point.Empty;
+                int w = agents.Length > 5 ? PageWidth - (int)Math.Ceiling(SystemInformation.VerticalScrollBarWidth / scale) - 4 : PageWidth;
+                for (int i = 0; i < agents.Length; i++)
+                {
+                    string id = Hub.Field(agents[i],"id");
+                    AddTarget(agents[i],i*60,w,receipts.FirstOrDefault(r => Hub.Field(r,"id") == id));
+                }
+                if (agents.Length == 0)
+                    Copy(targets,"没有发现部署目标。你仍可导出技能包。",0,94,PageWidth,46,14,Ink.Muted,false);
+            }
+            finally { targets.ResumeLayout(true); }
+            if (receipts.Length == 0)
+                foreach (var item in agents.Where(Hub.Eligible)) boxes[Hub.Field(item,"id")].Checked = true;
+            int count = agents.Count(t => Hub.Flag(t,"detected"));
+            summary.Text = "已检测到 " + count + " 个 Agent，其中 " + agents.Count(Hub.Eligible) + " 个可安装或更新。";
+            guidance.Text = managed ? "部署会在共享技能库登记本机，兼容的 Agent 可共同发现。" :
+                "兼容的 Agent 可共同发现共享技能。\n部署时保留已有修改，不重启客户端。";
+            UpdateSelection();
+        }
+
+        string[] Selected()
+        {
+            if (!scanned) return new string[0];
+            return agents.Where(Hub.Eligible).Select(t => Hub.Field(t,"id")).Where(id => boxes[id].Checked).ToArray();
+        }
+
+        void UpdateSelection()
+        {
+            string[] selected = Selected();
+            int count = selected.Length;
+            int updates = agents.Count(t => Hub.Flag(t,"update") && selected.Contains(Hub.Field(t,"id")));
+            string verb = updates == 0 ? "安装所选" : updates == count ? "更新所选" : "安装或更新";
+            install.Text = verb + (count == 0 ? "" : " (" + count + ")");
+            install.AccessibleName = install.Text;
+            install.Enabled = !busy && count > 0;
+            if (page == 0 && !busy)
+                SetNote(count > 0 ? "已选 " + count + " 个 Agent。将部署 Skill 和命令行工具。" :
+                    !scanned ? "扫描本机后，选择要部署的 Agent。" :
+                    agents.Any(Hub.Eligible) ? "勾选目标后，一键部署 Skill 和命令行工具。" :
+                    "没有可部署的目标。可重新扫描或导出技能包。", Ink.Muted);
+        }
+
+        async Task Scan(Json[] results)
+        {
+            scanned = false;
+            targets.Enabled = false;
+            summary.Text = "正在检测本机上的 Agent…";
+            try
+            {
+                DisplayTargets(await Hub.Call("agents scan", null, true), results);
+                targets.Enabled = true;
+            }
+            finally
+            {
+                if (!scanned) summary.Text = "未完成扫描。可重新扫描或导出技能包。";
+            }
+        }
+
+        Task RefreshScan()
+        {
+            return Guard("正在检测本机上的 Agent…", async delegate {
+                await Scan(new Json[0]);
+                SetNote(agents.Any(Hub.Eligible) ? "已选中可用目标，点击安装即可部署。" :
+                    "没有可部署的目标。可重新扫描或导出技能包。",Ink.Muted);
+            });
+        }
+
+        string DeploymentInput()
+        {
+            var ids = Selected();
+            if (ids.Length == 0) throw new Hub.Failure("请选择检测到的可安装或更新目标。");
+            return new JavaScriptSerializer().Serialize(new Json {{"targets",ids}});
+        }
+
+        async void Deploy(object o, EventArgs e)
+        {
+            await Guard("正在部署所选 Agent 的 Skill 和命令行工具…", async delegate {
+                var ids = Selected();
+                string input = DeploymentInput();
+                scanned = false;
+                targets.Enabled = false;
+                Json reply = await Hub.Call("agents deploy --stdin",input,true);
+                Json[] results = Hub.Rows(reply,"results");
+                bool confirmed = results.Length == ids.Length && results.All(r =>
+                    ids.Contains(Hub.Field(r,"id")) && r.ContainsKey("success") && r["success"] is bool);
+                await Scan(confirmed ? results : new Json[0]);
+                if (!confirmed) throw new Hub.Failure("部署回执不完整。请核对上方的最新扫描结果。");
+                int ok = results.Count(r => Hub.Flag(r,"success"));
+                SetNote(ok == ids.Length ? "已部署到 " + ok + " 个 Agent。请在新会话中使用。" :
+                    "成功 " + ok + " 个，未完成 " + (ids.Length - ok) + " 个。请查看列表中的原因。",
+                    ok == ids.Length ? Ink.Good : Ink.Error);
+            });
         }
 
         void Switch(int index)
@@ -606,12 +689,17 @@ namespace GptImageHub
                 tabs[i].SelectedNav = i == index;
                 tabs[i].Invalidate();
             }
-            submit.Visible = index == 0;
-            openFolder.Visible = index == 0 && lastOutput != null;
-            notice.Width = S(index == 0 ? lastOutput == null ? 336 : 238 : PageWidth);
-            if (!statusKnown) SetNote("请在账号页刷新状态，并检查配套 CLI。", Ink.Error);
-            else if (index == 0) DescribeRoute();
-            else SetNote(index == 1 ? "凭据由本机管理，应用不会显示已保存的密钥。" : "安装后可在对应客户端检查加载状态。", Ink.Muted);
+            install.Visible = index == 0;
+            notice.Width = S(index == 0 ? 324 : PageWidth);
+            if (index == 0) UpdateSelection();
+            else if (index == 1) SetNote("本机凭据由 Windows 管理，窗口不会显示已保存的密钥。", Ink.Muted);
+            else
+            {
+                SetNote("时间均为本机时间。额度仅在首次查看和手动刷新时查询。", Ink.Muted);
+#if !OFFLINE
+                if (!quotaRead) ReadQuota();
+#endif
+            }
         }
 
         void SetNote(string message, Color color)
@@ -620,62 +708,163 @@ namespace GptImageHub
             notice.ForeColor = color;
         }
 
-        void DescribeRoute()
+        void BuildQuota(Panel p)
         {
-            if (!engine) { SetNote("缺少配套的 gpt-image.exe，请检查安装目录。", Ink.Error); return; }
-            bool paid = mode.SelectedIndex == 2 || format.SelectedIndex > 1 || size.SelectedIndex > 0 ||
-                quality.SelectedIndex > 0 || model.SelectedIndex > 0;
-            SetNote(paid ? "预计使用 API，提交前需单独确认费用。" : "使用订阅额度，预检不消耗生图额度。", paid ? Ink.Error : Ink.Muted);
+            Copy(p,"额度与用量",0,0,260,38,23,Ink.Body,true);
+            ButtonFor(p,"刷新额度",375,1,107,35,false,delegate { ReadQuota(); });
+            stamp = Copy(p,"首次查看时查询",0,39,PageWidth,26,12,Ink.Muted,false);
+            var card = Place(p,new Panel { BackColor=Ink.Fog },0,77,PageWidth,83);
+            Copy(card,"ChatGPT 套餐",13,9,121,22,12,Ink.Muted,false);
+            remainingTitle = Copy(card,"生图剩余",145,9,132,22,12,Ink.Muted,false);
+            resetTitle = Copy(card,"生图重置时间",292,9,181,22,12,Ink.Muted,false);
+            plan = Copy(card,"未提供",13,33,121,35,18,Ink.Body,true);
+            imageRemaining = Copy(card,"未提供",145,33,142,35,16,Ink.Body,true);
+            imageReset = Copy(card,"未提供",292,33,181,35,15,Ink.Body,true);
+            for (int i=0;i<2;i++)
+            {
+                int y = 170 + 37*i;
+                windows[i] = Copy(p,"",0,y,210,30,13,Ink.Body,true);
+                percents[i] = RightLabel(p,"",205,y,90,30,14,Ink.Accent,true);
+                resets[i] = RightLabel(p,"",295,y,187,30,12,Ink.Muted,false);
+            }
+            track = Place(p,new Panel {BackColor=Ink.Fog, Visible=false},3,216,476,7);
+            bar = Place(track,new Panel {BackColor=Ink.Accent},0,0,0,7);
+            usageHint = Copy(p,"",0,248,PageWidth,42,12,Ink.Muted,false);
+            Rule(p,297);
+            Copy(p,"本机成功生图",0,312,PageWidth,28,15,Ink.Body,true);
+            string[] fields = {"今日","累计","通过订阅","通过 API"};
+            for (int i=0;i<4;i++)
+            {
+                int x = i*122;
+                Copy(p,fields[i],x,348,115,23,12,Ink.Muted,false);
+                totals[i] = Copy(p,"未提供",x,370,115,39,22,Ink.Body,true);
+            }
+            Copy(p,"仅统计这台电脑上通过 GPT-Image Hub 成功生图的次数。",0,416,PageWidth,33,12,Ink.Muted,false);
         }
 
-        static void Options(ComboBox box, string[] values)
+        const string Absent = "未提供";
+
+        static decimal? Measure(Json obj, string key)
         {
-            string selected = box.Text;
-            if (box.Items.Cast<string>().SequenceEqual(values)) return;
-            box.BeginUpdate();
-            try
-            {
-                box.Items.Clear();
-                box.Items.AddRange(values);
-                box.SelectedIndex = Math.Max(0, Array.IndexOf(values, selected));
-            }
-            finally { box.EndUpdate(); }
+            decimal n;
+            if (!Decimal.TryParse(Hub.Field(obj,key),NumberStyles.Float,CultureInfo.InvariantCulture,out n) || n < 0)
+                return null;
+            return n;
         }
 
-        void UpdateFields()
+        static string Percent(Json obj)
         {
-            if (changing) return;
-            changing = true;
-            try
+            decimal? value = Measure(obj,"remainingPercent");
+            return value.HasValue && value <= 100 ? value.Value.ToString("0.##",CultureInfo.InvariantCulture)+"%" : Absent;
+        }
+
+        static string Reset(Json obj, bool shortDate = false)
+        {
+            long seconds;
+            if (!Int64.TryParse(Hub.Field(obj,"resetsAt"),out seconds) || seconds <= 0 || seconds > 253402300799L)
+                return Absent;
+            return DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime()
+                .ToString(shortDate ? "M月d日 HH:mm" : "yyyy-MM-dd HH:mm",CultureInfo.InvariantCulture);
+        }
+
+        static string Duration(int minutes)
+        {
+            if (minutes <= 0) return "";
+            if (minutes % 1440 == 0) return (minutes/1440)+" 天";
+            if (minutes % 60 == 0) return (minutes/60)+" 小时";
+            return minutes+" 分钟";
+        }
+
+        void DisplayQuota(Json data)
+        {
+            string tier = Hub.Field(data,"plan").Trim();
+            bool pro = tier.Equals("pro",StringComparison.OrdinalIgnoreCase);
+            plan.Text = tier == "" ? Absent : CultureInfo.InvariantCulture.TextInfo.ToTitleCase(tier.ToLowerInvariant());
+            Json image = Hub.Object(data,"image");
+            bool provided = Hub.Flag(image,"available");
+            decimal? left = Measure(image,"remaining"), limit = Measure(image,"limit");
+            remainingTitle.Text = "生图剩余";
+            resetTitle.Text = "生图重置时间";
+            imageRemaining.Text = !provided ? Absent : left.HasValue ?
+                left.Value.ToString("0") + (limit.HasValue ? " / "+limit.Value.ToString("0") : "") :
+                Percent(image);
+            imageReset.Text = provided ? Reset(image) : Absent;
+
+            Json codex = Hub.Object(data,"codex");
+            var active = new [] {Hub.Object(codex,"primary"),Hub.Object(codex,"secondary")}.Where(o =>
+                Hub.Flag(data,"rateLimitsAvailable") && o.Count > 0).ToArray();
+            bool weekly = false;
+            for (int i=0;i<windows.Length;i++)
             {
-                bool exact = mode.SelectedIndex != 0;
-                Options(format, exact ? new [] { "PNG", "GIF", "WebP", "JPEG" } : new [] { "PNG", "GIF" });
-                bool gif = format.SelectedIndex == 1;
-                if (!exact) { model.SelectedIndex = 0; quality.SelectedIndex = 0; }
-                model.Enabled = size.Enabled = quality.Enabled = exact;
-                Options(size, !exact ? new [] { "自动" } : gif ?
-                    new [] { "自动", "512×512", "768×432", "432×768" } :
-                    new [] { "自动", "1024×1024", "1536×1024", "1024×1536", "2048×1152", "2560×1440", "3840×2160", "2160×3840" });
-                Options(background, format.SelectedIndex == 3 ? new [] { "自动" } : new [] { "自动", "透明", "不透明" });
-                background.Enabled = format.SelectedIndex != 3;
-                shapeLabel.Text = gif ? "动画帧数" : "画面比例";
-                frames.Visible = delay.Visible = durationLabel.Visible = delayLabel.Visible = gif;
-                ratio.Visible = shapeNote.Visible = !gif;
-                ratio.Enabled = size.SelectedIndex == 0;
-                if (!ratio.Enabled) ratio.SelectedIndex = 0;
-                if (gif) durationLabel.Text = "循环 " + (Int32.Parse(frames.Text) * Int32.Parse(delay.Text) / 1000.0).ToString("0.##") + " 秒";
-                else shapeNote.Text = !ratio.Enabled ? "已指定原始尺寸，画幅由像素比例决定。" :
-                    exact ? "构图比例会写入提示词，实际尺寸以成图为准。" : "订阅自动选择模型、尺寸和画质。要手动设置，请切换到「自动分流」或 API。";
-                output.Box.Text = Path.ChangeExtension(output.Box.Text, formats[format.SelectedIndex]);
-                if (page == 0 && !busy && statusKnown) DescribeRoute();
+                bool present = i < active.Length;
+                var period = present ? active[i] : new Json();
+                int minutes;
+                Int32.TryParse(Hub.Field(period,"windowDurationMins"),out minutes);
+                bool shared = pro && minutes == 10080;
+                if (shared && !provided)
+                {
+                    remainingTitle.Text = "共享剩余";
+                    imageRemaining.Text = Percent(period);
+                    resetTitle.Text = "下次重置";
+                    imageReset.Text = Reset(period,true);
+                }
+                weekly |= shared;
+                string label = shared ? "ChatGPT 与 Codex 共享周额度" :
+                    "账户用量窗口" + (minutes > 0 ? " · "+Duration(minutes) : "");
+                windows[i].Text = present || i==0 ? label : "";
+                string percent = Percent(period);
+                percents[i].Text = present ? (percent == Absent ? Absent : "剩余 "+percent) : i == 0 ? Absent : "";
+                string reset = Reset(period);
+                resets[i].Text = present ? reset == Absent ? "重置时间未提供" : reset+" 重置" : "";
+                if (shared && !provided && active.Length == 1)
+                {
+                    percents[i].Text = "";
+                    resets[i].Text = "每 7 天重置";
+                }
             }
-            finally { changing = false; }
+            decimal? amount = active.Length == 1 ? Measure(active[0],"remainingPercent") : null;
+            track.Visible = amount.HasValue && amount <= 100;
+            bar.Width = amount.HasValue && amount <= 100 ? (int)Math.Round(track.Width * amount.Value / 100) : 0;
+            usageHint.Text = weekly ? "共享周额度包括生图等任务，无法换算成张数。" :
+                active.Length == 0 ? "暂时没有可用的账户用量窗口。" : "账户用量窗口按上游返回的时长展示，无法换算成生图张数。";
+            if (!provided) usageHint.Text += "\n上游未提供独立的生图张数和重置时间。";
+            Json local = Hub.Object(data,"local");
+            string[] names = {"today","total","subscription","api"};
+            for (int i=0;i<totals.Length;i++)
+            {
+                decimal? value = Measure(local,names[i]);
+                totals[i].Text = Hub.Flag(local,"available") && value.HasValue ? value.Value.ToString("#,0") : Absent;
+                totals[i].Font = Face(totals[i].Text==Absent ? 15 : 22,true);
+                totals[i].ForeColor = totals[i].Text==Absent ? Ink.Muted : Ink.Body;
+            }
+        }
+
+        async void ReadQuota()
+        {
+            if (busy) return;
+            quotaRead = true;
+            await Guard("正在查询账号额度和本机记录…",async delegate {
+                string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm",CultureInfo.InvariantCulture);
+                stamp.Text = "正在读取…";
+                bool success = false;
+                try
+                {
+                    DisplayQuota(await Hub.Call("quota",null,true));
+                    success = true;
+                    stamp.Text = "最近查询  " + now + "  ·  本机时间";
+                    SetNote("仅在首次查看和点击刷新时查询额度。",Ink.Muted);
+                }
+                finally
+                {
+                    if (!success) { DisplayQuota(new Json()); stamp.Text = "查询失败，请手动刷新。"; }
+                }
+            });
         }
 
         bool Ask(string title, string body)
         {
 #if OFFLINE
-            throw new InvalidOperationException("No prompts in preview mode");
+            throw new InvalidOperationException("No dialogs in preview mode");
 #else
             return MessageBox.Show(this, body, title, MessageBoxButtons.OKCancel,
                 MessageBoxIcon.Information, MessageBoxDefaultButton.Button2) == DialogResult.OK;
@@ -686,219 +875,84 @@ namespace GptImageHub
         {
             if (busy) return;
             busy = true;
-            pages[page].Enabled = side.Enabled = submit.Enabled = openFolder.Enabled = false;
+            pages[page].Enabled = side.Enabled = install.Enabled = false;
             SetNote(progress, Ink.Muted);
             try { await run(); }
-            catch (Hub.Failure err) { SetNote(err.Message, Ink.Error); }
-            catch (Exception) { SetNote("操作无法确认，请检查 CLI 和输出目录，避免重复提交。", Ink.Error); }
+            catch (Hub.Failure err) { SetNote(err.Message,Ink.Error); }
+            catch (Exception) { SetNote("操作结果未知，请检查 CLI 后重新扫描或刷新。",Ink.Error); }
             finally
             {
                 busy = false;
-                pages[page].Enabled = side.Enabled = submit.Enabled = openFolder.Enabled = true;
+                pages[page].Enabled = side.Enabled = true;
+                install.Enabled = Selected().Length > 0;
             }
         }
 
-        void DisplayStatus(Json data, bool[] found, bool managed)
+        void DisplayStatus(Json data)
         {
-            engine = Hub.Flag(data,"engine");
             bool subError = Hub.Flag(data,"statusError");
+            bool hasKey = Hub.Flag(data,"apiKey");
+            var codex = Hub.Flag(data,"codexInstalled") ||
+                agents.Any(t => Hub.Field(t,"id") == "codex" && Hub.Flag(t,"detected"));
             signedIn = Hub.Flag(data,"subscription");
-            hasKey = Hub.Flag(data,"apiKey");
             storedKey = Hub.Flag(data,"storedKey");
             fromEnv = Hub.Field(data,"keySource") == "environment";
-            registered = Hub.Flag(data,"skill");
             subInfo.Text = !statusKnown || subError ? "状态未知" : signedIn ? "已登录" : "未连接";
             apiInfo.Text = !statusKnown ? "状态未知" : fromEnv ? hasKey ? "环境密钥" : "密钥不可用" : hasKey ? "已配置" : "未配置";
-            subInfo.ForeColor = signedIn ? Color.FromArgb(130, 232, 202) : Ink.Pale;
-            apiInfo.ForeColor = hasKey ? Color.FromArgb(130, 232, 202) : Ink.Pale;
-            login.Enabled = statusKnown && found[1] && !signedIn && !subError;
-            login.Text = signedIn ? "已登录" : "登录 Codex";
+            subInfo.ForeColor = signedIn ? Color.FromArgb(130,232,202) : Ink.Pale;
+            apiInfo.ForeColor = hasKey ? Color.FromArgb(130,232,202) : Ink.Pale;
+            login.Enabled = statusKnown && codex && !signedIn && !subError;
+            login.Text = signedIn ? "已登录" : "登录 ChatGPT";
             accountHint.Text = !statusKnown ? "暂时无法读取连接状态。" : signedIn ?
-                "已检测到 Codex 的 ChatGPT 登录。\n能否生图取决于当前账号权限。" :
-                !found[1] ? "请安装 Codex CLI，确保 PATH 中存在 codex.exe 或通过 CODEX_BIN 指定完整路径。" :
+                "已通过 Codex 连接 ChatGPT。\n可在额度与用量页查看套餐信息。" :
+                !codex ? "未检测到 Codex，请安装官方客户端后刷新。" :
                 subError ? "未能确认 Codex 登录状态，请检查客户端后刷新。" :
-                "通过官方 Codex 的设备码登录。\n请在浏览器完成授权。";
+                "使用官方 Codex 设备码登录。\n请在浏览器中完成授权。";
             keyButton.Enabled = secret.Enabled = statusKnown && !fromEnv;
             keyButton.Text = storedKey ? "替换密钥" : "保存密钥";
             storageInfo.Text = !statusKnown ? "请先检查 CLI 状态。" : fromEnv ?
-                "GPT_IMAGE_HUB_API_KEY 优先于本机保存的密钥。\n当前进程无法替换已保存的密钥。" :
-                storedKey ? "已保存项目密钥。只有替换时才需要输入新密钥。" : "输入 OpenAI 项目密钥。API 按实际用量单独计费。";
-            for (int i=0;i<found.Length;i++)
-            {
-                appStates[i].Text = found[i] ? "已检测到" : "未发现命令";
-                appStates[i].ForeColor = found[i] ? Ink.Good : Ink.Muted;
-            }
-            install.Enabled = statusKnown && engine && !managed && !registered;
-            install.Text = registered ? "已安装" : managed ? "由技能库管理" : "安装共享 Skill";
-            skillInfo.Text = registered ? "已找到 ~/.agents/skills/gpt-image-hub 中的技能包。\n具体可用性以每个客户端的加载结果为准。" :
-                managed ? "本机技能库受统一管理。请先导出技能包，再按登记流程接入。\n此处不会改动现有技能目录。" :
-                "安装到 ~/.agents/skills/gpt-image-hub，供兼容客户端共享。\n不会覆盖现有技能或自动重启客户端。";
+                "当前使用 GPT_IMAGE_HUB_API_KEY 环境变量。\n启用期间无法替换本机保存的密钥。" :
+                storedKey ? "已保存项目密钥。只有替换时才需要输入新密钥。" : "请输入 OpenAI 项目密钥。API 按实际用量单独计费。";
         }
 
         async Task ReadStatus()
         {
-            bool[] found = await Task.Run(() => commands.Select(Hub.Found).ToArray());
+            if (readingStatus) return;
+            readingStatus = true;
+            login.Enabled = keyButton.Enabled = secret.Enabled = false;
             Json data = new Json();
+            bool previous = signedIn;
             statusKnown = false;
             try {
-                data = await Hub.Call("status", null, true);
+                data = await Hub.Call("status",null,true);
                 string source = Hub.Field(data,"keySource");
-                statusKnown = new [] { "subscription", "apiKey", "skill", "engine", "storedKey", "statusError" }
+                statusKnown = new [] { "subscription","apiKey","skill","engine","storedKey","statusError" }
                     .All(field => data.ContainsKey(field) && data[field] is bool) &&
                     (source == "credential" || source == "environment" || source == "none");
                 if (!statusKnown) throw new Hub.Failure("此 CLI 版本未提供完整的状态信息。");
             }
-            finally { DisplayStatus(data,found,Hub.Managed); }
-        }
-
-        Task RefreshAll()
-        {
-            return Guard("正在检查本机 CLI 和账号…", async delegate {
-                await ReadStatus();
-                if (!engine) SetNote("缺少配套的 gpt-image.exe，请检查安装目录。", Ink.Error);
-                else if (page == 0) DescribeRoute();
-                else SetNote("已更新本机状态，没有发送生图请求。", Ink.Good);
-            });
-        }
-
-        void PickImages(object o, EventArgs e)
-        {
-            if (references.Length > 0) {
-                references = new string[0];
-                selectImages.Text = "＋ 参考图";
-                SetNote("已取消本次引用，原文件未改动。", Ink.Muted);
-                return;
-            }
-            using (var dlg = new OpenFileDialog { Filter="图片|*.png;*.jpg;*.jpeg;*.webp", CheckFileExists=true, Multiselect=true, RestoreDirectory=true, Title="选择最多 5 张参考图" })
+            finally
             {
-                if (dlg.ShowDialog(this) != DialogResult.OK) return;
-                if (!dlg.FileNames.All(Hub.IsLocal)) { SetNote("请选择本机参考图。", Ink.Error); return; }
-                if (dlg.FileNames.Length > 5) { SetNote("最多选择 5 张参考图。", Ink.Error); return; }
-                references = dlg.FileNames;
-                selectImages.Text = "移除参考图 (" + references.Length + ")";
-                SetNote("已选参考图。确认生成后将一并发送给 OpenAI。", Ink.Muted);
-            }
-        }
-
-        void Browse(object o, EventArgs e)
-        {
-            string ext = formats[format.SelectedIndex];
-            using (var dlg = new SaveFileDialog { FileName = Path.GetFileName(output.Box.Text),
-                InitialDirectory = Path.GetDirectoryName(output.Box.Text), DefaultExt = ext, AddExtension = true,
-                OverwritePrompt = false, CheckPathExists = true, RestoreDirectory=true, Filter = format.Text + "|*." + ext })
-            {
-                if (dlg.ShowDialog(this) != DialogResult.OK) return;
-                if (!Hub.IsLocal(dlg.FileName)) { SetNote("请选择本机输出目录。", Ink.Error); return; }
-                if (!Path.GetExtension(dlg.FileName).Equals("." + ext, StringComparison.OrdinalIgnoreCase)) {
-                    SetNote("输出文件扩展名应为 ." + ext, Ink.Error); return;
-                }
-                if (File.Exists(dlg.FileName)) { SetNote("同名文件已存在，请选择新文件名。", Ink.Error); return; }
-                output.Box.Text = dlg.FileName;
-                output.Box.Select(output.Box.TextLength, 0);
-                output.Box.ScrollToCaret();
-            }
-        }
-
-        Json BuildJob()
-        {
-            var job = new Json { { "mode", routes[mode.SelectedIndex] }, { "prompt", brief.Box.Text }, { "out", output.Box.Text } };
-            if (references.Length > 0) job.Add("images", references);
-            if (model.SelectedIndex > 0) job.Add("model", variants[model.SelectedIndex]);
-            if (quality.SelectedIndex > 0) job.Add("quality", qualities[quality.SelectedIndex]);
-            if (background.SelectedIndex > 0) job.Add("background", backgrounds[background.SelectedIndex]);
-            if (size.SelectedIndex > 0) job.Add("size", size.Text.Replace('×','x'));
-            else if (format.SelectedIndex != 1 && ratio.SelectedIndex > 0) job.Add("aspectRatio", ratio.Text);
-            if (format.SelectedIndex == 1) {
-                job.Add("frame_count", Int32.Parse(frames.Text));
-                job.Add("frame_duration_ms", Int32.Parse(delay.Text));
-            }
-            return job;
-        }
-
-        async void Generate(object o, EventArgs e)
-        {
-            if (!statusKnown || !engine) { SetNote("请检查配套 CLI 和图像组件，在账号页刷新状态。", Ink.Error); return; }
-            if (String.IsNullOrWhiteSpace(brief.Box.Text)) {
-                SetNote("请先描述想生成的画面。", Ink.Error); brief.Box.Focus(); return;
-            }
-            if (!Hub.IsLocal(output.Box.Text)) { SetNote("请选择本机输出目录。", Ink.Error); return; }
-            if (File.Exists(output.Box.Text)) { SetNote("同名文件已存在，请先另存为新文件。", Ink.Error); return; }
-            await Guard("正在预检，尚未提交…", async delegate {
-                long total = 0;
-                foreach (string name in references)
+                readingStatus = false;
+                if (!IsDisposed)
                 {
-                    var image = new FileInfo(name);
-                    if (!image.Exists) throw new Hub.Failure("找不到参考图，请重新选择。");
-                    long bytes = image.Length;
-                    total += bytes;
-                    if (bytes == 0 || bytes > 12 * 1024 * 1024 || total > 24 * 1024 * 1024)
-                        throw new Hub.Failure("参考图不能为空。单张上限 12 MiB，总计上限 24 MiB。");
+                    DisplayStatus(data);
+                    if (previous != signedIn && page != 2) quotaRead = false;
                 }
-                Json job = BuildJob();
-                string input = new JavaScriptSerializer().Serialize(job);
-                Json plan = await Hub.Call("plan --stdin", input, true);
-                if (!Hub.PlanMatches(plan, job, formats[format.SelectedIndex], references.Length))
-                    throw new Hub.Failure("预检结果和请求不一致，未提交。");
-                bool paid = Hub.Flag(plan,"paid");
-                string modelName = Hub.Field(plan,"model");
-                if (paid && (!variants.Skip(1).Contains(modelName) || (job.ContainsKey("model") && (string)job["model"] != modelName)))
-                    throw new Hub.Failure("预检返回的付费模型与预期不符，未提交。");
-                if (paid && !hasKey) throw new Hub.Failure("此请求需要 API Key。请先在账号页配置密钥。");
-                if (!paid && !signedIn) throw new Hub.Failure("请在账号页登录 Codex 或刷新连接状态。");
-                string info = paid ? "OpenAI API 将单独计费，金额按实际用量计算。\n模型  " + modelName :
-                    "本次使用 ChatGPT 订阅额度，不会切换到付费 API。";
-                info += "\n输出  " + format.Text + (size.SelectedIndex > 0 ? "   " + size.Text : "") + "\n" + output.Box.Text;
-                if (quality.SelectedIndex > 0) info += "\n画质  " + quality.Text;
-                if (format.SelectedIndex == 1) info += "\n动画  " + frames.Text + " 帧，每帧 " + delay.Text + " 毫秒";
-                if (references.Length > 0) info += "\n将上传以下参考图\n" + String.Join("\n", references.Select(f => Path.GetFileName(f)));
-                info += "\n\n只提交一次。生成中请勿重复提交，关闭窗口将最小化。";
-                if (!Ask(paid ? "确认使用付费 API" : "确认使用订阅生成", info)) {
-                    SetNote("已取消，未提交。", Ink.Muted); return;
-                }
-                lastOutput = null;
-                openFolder.Visible = false;
-                notice.Width = S(336);
-                SetNote("正在生成，请勿重复提交。", Ink.Muted);
-                Json result = await Hub.Call(paid ? "generate --stdin --allow-api" : "generate --stdin", input, true);
-                string file = Hub.Field(result,"path");
-                if (!Hub.PlanAgrees(result, Hub.Field(plan,"route"), Hub.Field(plan,"format")) ||
-                    !Path.IsPathRooted(file) || !File.Exists(file))
-                    throw new Hub.Failure("未能核实输出文件。请先检查保存目录，切勿重复提交。");
-                lastOutput = file;
-                output.Box.Text = Path.Combine(Path.GetDirectoryName(file), Path.GetFileName(NewName(formats[format.SelectedIndex])));
-                notice.Width = S(238);
-                openFolder.Visible = true;
-                string dimensions = Hub.Field(result,"width") + " × " + Hub.Field(result,"height");
-                if (Hub.Flag(result, "satisfied")) SetNote("已保存  " + dimensions + "\n" + Path.GetFileName(file), Ink.Good);
-                else SetNote("已保存  " + dimensions + "\n未确认  " + Unconfirmed(result), Ink.Error);
-            });
-        }
-
-        static string Unconfirmed(Json result)
-        {
-            var labels = new Dictionary<string,string> {
-                {"size","尺寸"},{"aspectRatio","比例"},{"background","背景"},{"timing","帧数或时长"},
-                {"model","模型"},{"quality","画质"},{"complexity","复杂度"}
-            };
-            object issues;
-            if (result.TryGetValue("unconfirmed",out issues) && issues is System.Collections.IEnumerable) {
-                var known = ((System.Collections.IEnumerable)issues).OfType<string>().Where(labels.ContainsKey).Select(k => labels[k]);
-                string text = String.Join("、", known);
-                if (text.Length > 0) return text;
             }
-            return "部分参数";
         }
 
-        void ShowFolder(object o, EventArgs e)
+        async Task RefreshStatus()
         {
-#if !OFFLINE
+            if (readingStatus) return;
+            if (page == 1) SetNote("正在检查本机登录和凭据状态…",Ink.Muted);
             try {
-                if (File.Exists(lastOutput)) Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
-                    "/select,\"" + lastOutput + "\"");
-                else SetNote("找不到已生成的文件。", Ink.Error);
+                await ReadStatus();
+                if (!IsDisposed && page == 1) SetNote("已更新本机状态。",Ink.Good);
             }
-            catch (Exception) { SetNote("无法打开目录，请核对输出路径。", Ink.Error); }
-#endif
+            catch (Exception) {
+                if (!IsDisposed && page == 1) SetNote("暂时无法读取账号信息，请检查配套 CLI。", Ink.Error);
+            }
         }
 
         async void Login(object o, EventArgs e)
@@ -931,39 +985,41 @@ namespace GptImageHub
                 try { await Hub.Call(replace ? "key set --stdin --replace" : "key set --stdin", value, false); }
                 finally { value = null; }
                 await ReadStatus();
-                SetNote(storedKey ? "已保存密钥。实际生图权限以 OpenAI 响应为准。" : "未确认本机密钥，未发起生图。", storedKey ? Ink.Good : Ink.Error);
-            });
-        }
-
-        async void Install(object o, EventArgs e)
-        {
-            if (Hub.Managed || registered) return;
-            string message = "将为当前 Windows 用户安装 GPT-Image Hub 技能包和两个命令行组件。\n\n" +
-                Path.Combine(Hub.Shared,"gpt-image-hub") + "\n\nOpenCode、Codex、Qwen Code 和其他支持共享目录的客户端都可以发现它。已有同名目录不会被覆盖。";
-            if (!Ask("安装到共享技能目录", message)) return;
-            await Guard("正在安装共享技能…", async delegate {
-                await Hub.Call("skill install --target shared", null, false);
-                await ReadStatus();
-                SetNote(registered ? "已在磁盘找到技能，客户端加载状态需单独确认。" : "尚未找到完整的技能包。", registered ? Ink.Good : Ink.Error);
+                SetNote(storedKey ? "本机密钥已保存，未验证 API 权限。" : "未能确认本机密钥状态，请刷新。", storedKey ? Ink.Good : Ink.Error);
             });
         }
 
         async void Export(object o, EventArgs e)
         {
-            using (var dlg = new FolderBrowserDialog { Description = "选择导出目录，将在其中创建 gpt-image-hub 文件夹。" })
+            using (var dlg = new FolderBrowserDialog { Description = "选择导出目录，将创建技能文件夹和 ZIP，含本机 CLI，不含账号和密钥。" })
             {
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 string folder = dlg.SelectedPath;
                 if (!Hub.IsLocal(folder)) { SetNote("请选择本机导出目录。", Ink.Error); return; }
                 await Guard("正在导出技能包…", async delegate {
                     await Hub.Call("skill export --dir " + Hub.QuoteDirectory(folder), null, false);
-                    SetNote("已导出到 " + Path.Combine(folder, "gpt-image-hub"), Ink.Good);
+                    try
+                    {
+                        await Task.Run(() => Hub.Archive(folder));
+                        SetNote("已导出文件夹和 gpt-image-hub.zip，不含账号。", Ink.Good);
+                    }
+                    catch (IOException) { SetNote("文件夹已导出。ZIP 同名或不可写，未覆盖。",Ink.Error); }
                 });
             }
         }
 
 #if OFFLINE
         protected override bool ShowWithoutActivation { get { return true; } }
+
+        static Json SampleAgent(string id, string name, bool found, bool installed, bool update)
+        {
+            return new Json {
+                {"id",id},{"name",name},{"detected",found},{"installed",installed},
+                {"update",update},{"canInstall",found && (!installed || update)},
+                {"reason",found ? "" : "未找到客户端或用户目录"},
+                {"path",id == "claude" ? @"~\.claude\skills\gpt-image-hub" : @"~\.agents\skills\gpt-image-hub"}
+            };
+        }
 
         internal void RunChecks(string dir)
         {
@@ -974,78 +1030,100 @@ namespace GptImageHub
             Show();
             if (!Hub.IsLocal(Environment.SystemDirectory) || Hub.IsLocal(@"\\example\share") || Hub.IsLocal("folder"))
                 throw new Exception("Path detection");
-            if (!Hub.PlanAgrees(new Json {{"route","subscription"},{"paid",false},{"format","gif"}},"auto","gif") ||
-                Hub.PlanAgrees(new Json {{"route","api"},{"paid",false},{"format","png"}},"auto","png") ||
-                Hub.PlanAgrees(new Json {{"route","api"},{"paid",true},{"format","png"}},"subscription","png") ||
-                Hub.PlanAgrees(new Json {{"route","subscription"},{"paid",false},{"format","gif"}},"auto","png") ||
-                Hub.PlanAgrees(new Json {{"route","subscription"},{"format","gif"}},"subscription","gif"))
-                throw new Exception("Plan guard failed");
-            if (Hub.QuoteDirectory("D:\\") != "\"D:\\\\\"") throw new Exception("Export quoting failed");
-            var partial = new JavaScriptSerializer().Deserialize<Json>("{\"unconfirmed\":[\"size\",\"timing\",\"model\"]}");
-            if (Unconfirmed(partial) != "尺寸、帧数或时长、模型") throw new Exception("Result issue labels");
+            if (Hub.QuoteDirectory("D:\\") != "\"D:\\\\\"") throw new Exception("Export quoting");
             statusKnown = true;
-            Json status = new Json {{"subscription",true},{"statusError",false},{"engine",true},{"apiKey",false},{"storedKey",false},{"keySource","none"},{"skill",false}};
-            DisplayStatus(status, new [] {true,true,false,true},false);
-            output.Box.Text = @"D:\Artwork\paper-boat.png";
-            brief.Box.Text = "一只橙色折纸帆船，船头有一面小小的蓝旗，漂在薄荷绿的湖面上。午后阳光，留出干净的天空。";
-            ratio.SelectedIndex = 2;
-            Switch(0);
-            Snap(dir, "create");
-            if (BuildJob().ContainsKey("model") || Hub.Field(BuildJob(),"aspectRatio") != "16:9") throw new Exception("Invalid default");
-            mode.SelectedIndex = 1;
-            format.SelectedIndex = 1;
-            frames.SelectedIndex = 3;
-            delay.SelectedIndex = 5;
-            size.SelectedIndex = 1;
-            model.SelectedIndex = 1;
-            background.SelectedIndex = 1;
-            Json gif = BuildJob();
-            if (Hub.Field(gif,"frame_count")!="5" || Hub.Field(gif,"frame_duration_ms")!="120" ||
-                Hub.Field(gif,"size")!="512x512" || !output.Box.Text.EndsWith(".gif") || gif.ContainsKey("aspectRatio"))
-                throw new Exception("GIF request mismatch");
-            Json expectedPlan = new Json {
-                {"route","api"},{"paid",true},{"format","gif"},{"model","gpt-image-2.6-flare"},
-                {"size","512x512"},{"aspectRatio",null},{"frameCount",5},{"frameDurationMs",120},
-                {"quality",null},{"background","transparent"},{"references",0}
+            var status = new Json {
+                {"subscription",true},{"statusError",false},{"engine",true},{"apiKey",false},
+                {"codexInstalled",true},{"storedKey",false},{"keySource","none"},{"skill",false}
             };
-            if (!Hub.PlanMatches(expectedPlan,gif,"gif",0) || Hub.PlanMatches(expectedPlan,gif,"gif",1))
-                throw new Exception("Plan options mismatch");
-            expectedPlan["frameDurationMs"] = 200;
-            if (Hub.PlanMatches(expectedPlan,gif,"gif",0)) throw new Exception("Unverified GIF timing");
-            Snap(dir,"gif");
-            mode.SelectedIndex = 2;
-            format.SelectedIndex = 3;
-            size.SelectedIndex = 6;
-            model.SelectedIndex = 2;
-            quality.SelectedIndex = 3;
-            Json jpg = BuildJob();
-            if (Hub.Field(jpg,"size")!="3840x2160" || Hub.Field(jpg,"quality")!="high" || jpg.ContainsKey("background") ||
-                jpg.ContainsKey("frame_count") || jpg.ContainsKey("aspectRatio")) throw new Exception("Still request mismatch");
-            Snap(dir,"api");
-            mode.SelectedIndex = 0;
-            Json plain = BuildJob();
-            if (plain.ContainsKey("quality") || plain.ContainsKey("size") || plain.ContainsKey("model") ||
-                !output.Box.Text.EndsWith(".png")) throw new Exception("Stale controls");
+            DisplayStatus(status);
+            var list = new [] {
+                SampleAgent("codex","Codex",true,false,false),
+                SampleAgent("opencode","OpenCode",true,false,false),
+                SampleAgent("cursor","Cursor",true,false,false),
+                SampleAgent("grok","Grok Build",true,false,false),
+                SampleAgent("workbuddy","WorkBuddy",true,false,false),
+                SampleAgent("doubao","豆包工作",true,false,false),
+                SampleAgent("claude","Claude Code",true,true,false),
+                SampleAgent("qwen","Qwen Code",false,false,false)
+            };
+            foreach (var item in list.Skip(4).Take(2))
+            {
+                item["canInstall"] = false;
+                item["reason"] = "需导出后按客户端要求导入";
+                item["path"] = "";
+            }
+            var json = new JavaScriptSerializer();
+            var data = json.Deserialize<Json>(json.Serialize(new Json {{"targets",list},{"managed",true}}));
+            DisplayTargets(data,new Json[0]);
+            if (!install.Enabled || Selected().Length != 4 || boxes["claude"].Enabled || boxes["qwen"].Enabled || boxes["workbuddy"].Enabled || boxes["doubao"].Enabled)
+                throw new Exception("Availability guard");
+            Snap(dir,"agents");
+            boxes["cursor"].Checked = boxes["grok"].Checked = false;
+            if (DeploymentInput() != "{\"targets\":[\"codex\",\"opencode\"]}") throw new Exception("Deployment payload");
+            list[0]["installed"] = list[0]["update"] = true;
+            DisplayTargets(new Json {{"targets",list},{"managed",false}},new Json[0]);
+            boxes["opencode"].Checked = boxes["cursor"].Checked = boxes["grok"].Checked = false;
+            if (!install.Text.StartsWith("更新所选")) throw new Exception("Update action");
+            var receipts = new [] {
+                new Json {{"id","codex"},{"success",true},{"reason",""}},
+                new Json {{"id","opencode"},{"success",false},{"reason","已有修改，已保留原文件。"}}
+            };
+            list[0]["canInstall"] = list[0]["update"] = false;
+            list[1]["canInstall"] = false;
+            DisplayTargets(new Json {{"targets",list},{"managed",false}},receipts);
+            if (install.Enabled || boxes["opencode"].Enabled || boxes["codex"].Enabled)
+                throw new Exception("Scan did not clear invalid selections");
+            SetNote("成功 1 个，未完成 1 个。请查看列表中的原因。",Ink.Error);
+            Snap(dir,"results");
+            DisplayTargets(new Json {{"targets",new Json[0]},{"managed",false}},new Json[0]);
+            if (install.Enabled || Selected().Length > 0) throw new Exception("Empty list");
+            Snap(dir,"empty");
+
             Switch(1);
             Snap(dir,"account");
-            Switch(2);
-            Snap(dir,"agents");
-            DisplayStatus(status,new [] {true,true,false,true},true);
-            if (install.Enabled) throw new Exception("Managed skill guard");
-            status["keySource"]="environment";
-            DisplayStatus(status,new [] {true,true,false,true},true);
-            if (keyButton.Enabled || secret.Enabled) throw new Exception("Environment guard");
-            status["subscription"]=false;
-            status["keySource"]="none";
-            DisplayStatus(status,new [] {true,false,false,true},true);
-            if (login.Enabled) throw new Exception("Unexpected login availability");
-            Switch(1);
-            secret.Box.Text="fake fixture";
-            Switch(2);
-            if (secret.Box.CanUndo || secret.Box.TextLength>0) throw new Exception("Key retained");
-            Snap(dir,"managed");
-            Switch(1);
+            status["keySource"] = "environment";
+            DisplayStatus(status);
+            if (keyButton.Enabled || secret.Enabled) throw new Exception("Environment key guard");
+            status["subscription"] = false;
+            status["keySource"] = "credential";
+            status["storedKey"] = status["apiKey"] = true;
+            DisplayStatus(status);
+            if (!login.Enabled || keyButton.Text != "替换密钥") throw new Exception("Account status");
+            status["codexInstalled"] = false;
+            DisplayStatus(status);
+            if (login.Enabled) throw new Exception("Login availability");
             Snap(dir,"missing");
+            secret.Box.Text="fixture";
+            Switch(2);
+            if (quotaRead) throw new Exception("Unexpected network lookup during preview");
+            if (secret.Box.CanUndo || secret.Box.TextLength>0) throw new Exception("Key retained");
+            stamp.Text = "最近查询  2026-12-26 10:30  ·  本机时间";
+            status["subscription"] = status["codexInstalled"] = true;
+            DisplayStatus(status);
+            Json period = new Json {{"remainingPercent",89},{"windowDurationMins",10080},{"resetsAt",1798761600}};
+            var quota = new Json {
+                {"plan","pro"},{"image",new Json {{"available",false}}},
+                {"rateLimitsAvailable",true},{"codex",new Json {{"secondary",period}}},
+                {"local",new Json {{"available",true},{"today",0},{"total",214},{"subscription",202},{"api",12}}}
+            };
+            DisplayQuota(json.Deserialize<Json>(json.Serialize(quota)));
+            if (!track.Visible || bar.Width != (int)Math.Round(track.Width*.89m) || plan.Text != "Pro" || imageRemaining.Text != "89%" || imageReset.Text == Absent ||
+                !windows[0].Text.Contains("共享周额度") || remainingTitle.Text != "共享剩余" || resetTitle.Text != "下次重置" || totals[0].Text != "0")
+                throw new Exception("Shared quota labels");
+            Snap(dir,"quota");
+            quota["plan"]="plus";
+            quota["codex"] = new Json {{"primary",new Json {{"remainingPercent",0},{"windowDurationMins",300}}},{"secondary",period}};
+            quota["image"] = new Json {{"available",true},{"remaining",5},{"limit",10},{"resetsAt",1798761600}};
+            DisplayQuota(quota);
+            if (remainingTitle.Text != "生图剩余" || windows[1].Text.Contains("共享") || !windows[0].Text.Contains("5 小时") ||
+                !windows[1].Text.Contains("7 天") || percents[0].Text != "剩余 0%" ||
+                imageRemaining.Text != "5 / 10" || imageReset.Text == Absent) throw new Exception("Separate quotas");
+            Snap(dir,"limits");
+            DisplayQuota(new Json());
+            if (track.Visible || imageRemaining.Text != Absent || totals[1].Text != Absent || plan.Text != Absent ||
+                percents[1].Text != "") throw new Exception("No stale quota");
+            Snap(dir,"unavailable");
         }
 
         static void CreateHandles(Control root)
@@ -1074,7 +1152,7 @@ namespace GptImageHub
 #if OFFLINE
     static class Preview
     {
-        const string Fixture = "𠮷 颜色\n" + "D:\\Images\\样张.png";
+        const string Fixture = "𠮷 中文\nAgent 部署";
         internal static int PipeTest()
         {
             using (var bytes = new MemoryStream())
