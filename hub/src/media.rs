@@ -52,7 +52,7 @@ fn local_path(path: &Path) -> Result<()> {
 }
 pub fn validate_paths(job: &Job) -> Result<()> {
     local_path(&job.out)?;
-    for f in &job.images {
+    for f in job.images.iter().chain(&job.mask) {
         local_path(f)?;
     }
     Ok(())
@@ -127,12 +127,14 @@ pub fn inspect(engine: &Path, bytes: &[u8], gif: bool) -> Result<Value> {
 pub struct Inputs {
     pub files: Vec<PathBuf>,
     pub images: Vec<Value>,
+    pub mask: Option<Value>,
     _dir: tempfile::TempDir,
 }
 pub fn prepare(job: &Job, engine: &Path, paid: bool) -> Result<Inputs> {
     let dir = tempfile::tempdir()?;
     let mut files = vec![];
     let mut images = vec![];
+    let mut first_size = None;
     let mut remaining = 24 * 1024 * 1024;
     for (index, f) in job.images.iter().enumerate() {
         let limit = (12 * 1024 * 1024).min(remaining);
@@ -146,6 +148,9 @@ pub fn prepare(job: &Job, engine: &Path, paid: bool) -> Result<Inputs> {
         remaining -= bytes.len() as u64;
         let r = inspect(engine, &bytes, false)?;
         let fmt = r["format"].as_str().unwrap();
+        if index == 0 {
+            first_size = Some((r["width"].clone(), r["height"].clone()));
+        }
         ensure!(
             matches!(fmt, "png" | "jpeg" | "webp"),
             "References must be PNG, JPEG or WebP."
@@ -161,7 +166,37 @@ pub fn prepare(job: &Job, engine: &Path, paid: bool) -> Result<Inputs> {
             files.push(path);
         }
     }
+    let mask = if let Some(f) = &job.mask {
+        ensure!(
+            paid && f.is_file(),
+            "Mask requires a local PNG and an authorized edit."
+        );
+        let limit = remaining.min(4 * 1024 * 1024);
+        let mut bytes = Vec::new();
+        File::open(f)?.take(limit + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= limit,
+            "Mask exceeds image input limits."
+        );
+        let r = inspect(engine, &bytes, false)?;
+        ensure!(
+            r["format"] == "png"
+                && r["transparent"] == true
+                && r["diagnostics"]["clearRatio"]
+                    .as_f64()
+                    .is_some_and(|v| v > 0.0 && v < 1.0),
+            "Mask must contain both fully clear and retained pixels."
+        );
+        ensure!(
+            first_size == Some((r["width"].clone(), r["height"].clone())),
+            "Mask size must match first image."
+        );
+        Some(json!({"image_url":format!("data:image/png;base64,{}",STANDARD.encode(bytes))}))
+    } else {
+        None
+    };
     Ok(Inputs {
+        mask,
         files,
         images,
         _dir: dir,
@@ -314,7 +349,7 @@ impl Destination {
             "Actual file format differs from the request."
         );
         let mut issues = vec![];
-        if let Some(size) = &p.size
+        if let Some(size) = p.size.as_ref().or(p.verify_size.as_ref())
             && &format!("{}x{}", data["width"], data["height"]) != size
         {
             issues.push("size");
@@ -339,7 +374,7 @@ impl Destination {
             issues.push("timing");
         }
         for (field, value) in [
-            ("model", &p.model),
+            ("model", &p.model.clone().or_else(|| p.verify_model.clone())),
             ("quality", &p.quality),
             ("complexity", &p.complexity),
         ] {
@@ -355,11 +390,22 @@ impl Destination {
         {
             issues.push("output_compression");
         }
+        if p.format == "gif" && data["once"] == true {
+            issues.push("loop");
+        }
+        if p.background.as_deref() == Some("transparent")
+            && data["diagnostics"]["clearRatio"]
+                .as_f64()
+                .is_some_and(|r| r == 1.)
+        {
+            issues.push("emptyCanvas");
+        }
         let path = self.publish(bytes)?;
         Ok(
             json!({"path":path,"route":p.route,"paid":p.paid,"format":p.format,"bytes":bytes.len(),
             "width":data["width"],"height":data["height"],"transparent":data["transparent"],"frames":data["frames"],
-            "durationMs":data["durationMs"],"frameDelaysMs":data["frameDelaysMs"],"reported":meta,"satisfied":issues.is_empty(),"unconfirmed":issues}),
+            "native":true,"alpha":data["alpha"],"diagnostics":data["diagnostics"],
+            "loopPlays":data["loopPlays"],"motion":data["motion"],"durationMs":data["durationMs"],"frameDelaysMs":data["frameDelaysMs"],"reported":meta,"satisfied":issues.is_empty(),"unconfirmed":issues}),
         )
     }
 }

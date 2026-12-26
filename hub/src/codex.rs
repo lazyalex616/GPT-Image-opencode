@@ -243,7 +243,14 @@ impl<R: BufRead, W: Write> Channel<R, W> {
         Ok(quota_summary(plan, &limits))
     }
 
-    fn turn(&mut self, dir: &Path, input: Vec<Value>, gif: bool, home: &Path) -> Result<Vec<u8>> {
+    fn turn(
+        &mut self,
+        dir: &Path,
+        input: Vec<Value>,
+        gif: bool,
+        home: &Path,
+        before: impl FnOnce() -> Result<()>,
+    ) -> Result<(Vec<u8>, Value)> {
         ensure!(
             self.account()? == Account::ChatGpt,
             "Sign in to Codex with ChatGPT first"
@@ -269,6 +276,7 @@ impl<R: BufRead, W: Write> Channel<R, W> {
             .context("No Codex thread")?;
         let mut params = json!({"threadId":thread});
         params["input"] = Value::Array(input);
+        before()?;
         let turn = self.rpc(4, "turn/start", params)?;
         let id = turn["turn"]["id"].as_str().context("No Codex turn")?;
         let result = self.events(thread, id, gif, home);
@@ -280,7 +288,13 @@ impl<R: BufRead, W: Write> Channel<R, W> {
         result
     }
 
-    fn events(&mut self, thread: &str, id: &str, gif: bool, home: &Path) -> Result<Vec<u8>> {
+    fn events(
+        &mut self,
+        thread: &str,
+        id: &str,
+        gif: bool,
+        home: &Path,
+    ) -> Result<(Vec<u8>, Value)> {
         let mut started = false;
         let mut image = None;
         loop {
@@ -313,7 +327,18 @@ impl<R: BufRead, W: Write> Channel<R, W> {
                                 started && image.is_none(),
                                 "Unexpected Codex image completion"
                             );
-                            image = Some(original(item, gif, home)?);
+                            // Only the image item may attest an image model. A turn's text model is unrelated.
+                            let mut meta = json!({});
+                            if let Some(m) = item["model"].as_str().filter(|v| {
+                                v.starts_with("gpt-image-")
+                                    && v.len() <= 80
+                                    && v.bytes().all(|c| {
+                                        c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')
+                                    })
+                            }) {
+                                meta["model"] = json!(m);
+                            }
+                            image = Some((original(item, gif, home)?, meta));
                         }
                         _ => bail!("Unexpected tool in Codex image turn"),
                     }
@@ -336,9 +361,21 @@ type Wire = Channel<BufReader<std::process::ChildStdout>, BufWriter<std::process
 // Supervise both reads and writes. A child that never reads a large image input
 // must not be able to leave a caller waiting indefinitely on a full pipe.
 fn run<T: Send + 'static>(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
     task: impl FnOnce(&mut Wire) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    run_guarded(cmd, timeout, || Ok(()), move |wire, _| task(wire))
+}
+enum Event<T> {
+    Ready(mpsc::SyncSender<()>),
+    Done(Result<T>),
+}
+fn run_guarded<T: Send + 'static>(
+    mut cmd: Command,
+    timeout: Duration,
+    before: impl FnOnce() -> Result<()>,
+    task: impl FnOnce(&mut Wire, mpsc::SyncSender<Event<T>>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let mut child = Process(cmd.spawn().context("Cannot start Codex")?);
     let mut channel = Channel {
@@ -350,13 +387,26 @@ fn run<T: Send + 'static>(
     thread::Builder::new()
         .name("codex-images".into())
         .spawn(move || {
-            let output = task(&mut channel);
+            let output = task(&mut channel, tx.clone());
             drop(channel);
-            let _ = tx.send(output);
+            let _ = tx.send(Event::Done(output));
         })?;
-    let reply = rx
-        .recv_timeout(timeout)
-        .context("Codex stopped responding. Do not resubmit automatically")?;
+    let deadline = Instant::now() + timeout;
+    let read = || {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .context("Codex stopped responding. Do not resubmit automatically")
+    };
+    let reply = match read()? {
+        Event::Done(result) => result,
+        Event::Ready(gate) => {
+            before()?;
+            gate.send(()).context("Could not start the turn")?;
+            match read()? {
+                Event::Done(result) => result,
+                Event::Ready(_) => bail!("Duplicate dispatch"),
+            }
+        }
+    };
     let grace = Instant::now() + Duration::from_millis(500);
     while reply.is_ok() && Instant::now() < grace && child.0.try_wait()?.is_none() {
         thread::sleep(Duration::from_millis(15));
@@ -477,6 +527,24 @@ pub fn quota() -> Result<Value> {
         Ok(plan) => Ok(quota_summary(plan, &Value::Null)),
         Err(_) => Err(error),
     })
+}
+
+pub fn capabilities() -> Result<Value> {
+    let exe = executable().context("Install Codex for subscription access")?;
+    let dir = tempfile::tempdir()?;
+    run(
+        server_command(&exe, dir.path(), false, false),
+        STATUS_TIMEOUT,
+        |wire| {
+            let (account, plan) = wire.account_info()?;
+            let caps = wire
+                .rpc(3, "modelProvider/capabilities/read", json!({}))
+                .unwrap_or(Value::Null);
+            Ok(
+                json!({"signedIn":account==Account::ChatGpt,"plan":plan,"imageGeneration":caps["imageGeneration"].as_bool()}),
+            )
+        },
+    )
 }
 
 pub fn login() -> Result<()> {
@@ -626,7 +694,8 @@ pub fn generate(
     gif: Option<(u32, u32)>,
     transparent: bool,
     references: &[PathBuf],
-) -> Result<Vec<u8>> {
+    before: impl FnOnce() -> Result<()>,
+) -> Result<(Vec<u8>, Value)> {
     let input = inputs(prompt, gif, transparent, references)?;
     let exe = executable().context("Install Codex or set CODEX_BIN to its absolute path")?;
     let home = env::var_os("CODEX_HOME")
@@ -637,8 +706,13 @@ pub fn generate(
     let dir = tempfile::tempdir()?;
     let cmd = server_command(&exe, dir.path(), true, gif.is_some());
     let cwd = dir.path().to_owned();
-    run(cmd, TURN_TIMEOUT, move |channel| {
-        channel.turn(&cwd, input, gif.is_some(), &home)
+    run_guarded(cmd, TURN_TIMEOUT, before, move |channel, tx| {
+        channel.turn(&cwd, input, gif.is_some(), &home, || {
+            let (gate, ok) = mpsc::sync_channel(0);
+            tx.send(Event::Ready(gate))
+                .map_err(|_| anyhow::anyhow!("Request cancelled"))?;
+            ok.recv().context("Dispatch cancelled")
+        })
     })
 }
 
@@ -703,7 +777,14 @@ mod tests {
 
     fn request(wire: &mut Channel<Cursor<Vec<u8>>, Vec<u8>>) -> Result<Vec<u8>> {
         let path = Path::new(".");
-        wire.turn(path, inputs("木船", None, true, &[])?, false, path)
+        wire.turn(
+            path,
+            inputs("木船", None, true, &[])?,
+            false,
+            path,
+            || Ok(()),
+        )
+        .map(|v| v.0)
     }
 
     fn sent_methods(bytes: &[u8]) -> Vec<String> {

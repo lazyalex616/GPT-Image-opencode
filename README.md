@@ -8,7 +8,7 @@ Generate and edit images in OpenCode using your ChatGPT subscription. Keep the o
 
 This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). The OpenCode adapters are TypeScript. A bundled Rust executable handles decoding, validation, saving and export. No local AI model or GPU is required.
 
-**0.7.0** adds the Windows manager, shared Skill and standalone CLI. Download the Hub archive to deploy to several agents. The npm package `gpt-image-opencode` installs the OpenCode plugin only.
+**1.0.0** brings [resumable batches](docs/hub-batches.md) to the shared CLI. The six-page Windows manager handles setup, usage, repairs and verified updates. [See the native image demo](docs/showcase.md). Download the Hub archive to deploy to several agents. The npm package `gpt-image-opencode` installs the OpenCode plugin only.
 
 ## Agent manager
 

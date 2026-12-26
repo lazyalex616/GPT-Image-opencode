@@ -257,7 +257,11 @@ fn parse_image(raw: &[u8]) -> Result<(Vec<u8>, Value)> {
     Ok((bytes, meta))
 }
 
-pub fn generate(key: &str, mut body: Value) -> Result<(Vec<u8>, Value)> {
+pub fn generate(
+    key: &str,
+    mut body: Value,
+    before: impl FnOnce() -> Result<()>,
+) -> Result<(Vec<u8>, Value)> {
     let url = endpoint(&mut body)?;
     let payload = serde_json::to_vec(&body)
         .map_err(|_| anyhow!("Invalid OpenAI image request. No request sent."))?;
@@ -266,9 +270,11 @@ pub fn generate(key: &str, mut body: Value) -> Result<(Vec<u8>, Value)> {
         payload.len() <= 34 * MIB,
         "OpenAI image request too large. No request sent."
     );
+    let header = authorization(key)?;
+    before()?;
     let response = agent(240)
         .post(url)
-        .header("Authorization", authorization(key)?)
+        .header("Authorization", header)
         .header("Content-Type", "application/json")
         .send(payload);
     parse_image(&read_response(response, 46 * MIB)?)

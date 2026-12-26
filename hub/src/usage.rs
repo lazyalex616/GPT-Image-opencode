@@ -1,8 +1,9 @@
 //! Local counts of successfully saved images. No job data or account identifiers.
 use anyhow::{Result, anyhow, ensure};
-use chrono::{Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::{
     fs::{self, File, TryLockError},
     io::{ErrorKind, Read},
@@ -128,8 +129,124 @@ fn record_at(file: &Path, paid: bool, day: impl FnOnce() -> NaiveDate) -> Result
     Ok(())
 }
 
-pub fn record(paid: bool) -> Result<()> {
-    record_at(&path()?, paid, local_day)
+// Keep v0.7 counters readable by running clients. The second file contains
+// only low-cardinality counts and measured native capabilities, never job data.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct History {
+    days: BTreeMap<NaiveDate, u64>,
+    agents: BTreeMap<String, u64>,
+    failures: u64,
+    retries: u64,
+    estimated_cents: u64,
+    unpriced: u64,
+    observed: BTreeMap<String, u64>,
+}
+fn history(file: &Path) -> Result<History> {
+    if !exists(file)? {
+        return Ok(History::default());
+    }
+    ensure!(fs::metadata(file)?.len() < 65536, "Large usage history.");
+    Ok(serde_json::from_reader(File::open(file)?)?)
+}
+fn event(
+    file: &Path,
+    agent: &str,
+    retry: bool,
+    receipt: Option<&Value>,
+    price: u64,
+    day: NaiveDate,
+) -> Result<()> {
+    let parent = file.parent().ok_or_else(|| anyhow!("Usage path."))?;
+    fs::create_dir_all(parent)?;
+    ensure!(
+        parent.symlink_metadata()?.is_dir(),
+        "Invalid usage directory."
+    );
+    let _guard = lock(file, Duration::from_secs(3))?;
+    let mut data = history(file)?;
+    let inc = |c: &mut u64| *c = c.saturating_add(1);
+    if retry {
+        inc(&mut data.retries);
+    }
+    if let Some(r) = receipt {
+        inc(data.days.entry(day).or_default());
+        data.days
+            .retain(|d, _| day.signed_duration_since(*d).num_days().unsigned_abs() <= 62);
+        inc(data.agents.entry(agent.to_string()).or_default());
+        if r["paid"] == true {
+            if price == 0 {
+                inc(&mut data.unpriced)
+            }
+            data.estimated_cents = data.estimated_cents.saturating_add(price);
+        } else {
+            for (key, ok) in [
+                ("png", r["format"] == "png"),
+                ("gif", r["format"] == "gif"),
+                ("transparent", r["transparent"] == true),
+                (
+                    "4k",
+                    (r["width"] == 3840 && r["height"] == 2160)
+                        || (r["width"] == 2160 && r["height"] == 3840),
+                ),
+                (
+                    "model26",
+                    r["reported"]["model"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("gpt-image-2.6")),
+                ),
+            ] {
+                if ok {
+                    inc(data.observed.entry(key.into()).or_default())
+                }
+            }
+        }
+    } else {
+        inc(&mut data.failures);
+    }
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut tmp, &data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(file).map_err(|e| e.error)?;
+    Ok(())
+}
+pub fn record(job: &gpt_image_hub::Job, receipt: Option<&Value>, price: u64) -> Result<()> {
+    let base = path()?;
+    if let Some(r) = receipt {
+        record_at(&base, r["paid"] == true, local_day)?;
+    }
+    event(
+        &base.with_file_name("activity.json"),
+        job.agent.as_deref().unwrap_or("cli"),
+        job.retry,
+        receipt,
+        price,
+        local_day(),
+    )
+}
+fn details(mut v: Value, h: History, day: NaiveDate) -> Value {
+    let period = |week: bool| {
+        h.days
+            .iter()
+            .filter(|(date, _)| {
+                **date <= day
+                    && if week {
+                        date.iso_week() == day.iso_week()
+                    } else {
+                        date.year() == day.year() && date.month() == day.month()
+                    }
+            })
+            .fold(0u64, |s, (_, n)| s.saturating_add(*n))
+    };
+    v["week"] = json!(period(true).max(v["today"].as_u64().unwrap_or_default()));
+    v["month"] = json!(period(false).max(v["today"].as_u64().unwrap_or_default()));
+    v["agents"] = json!(h.agents);
+    v["failures"] = json!(h.failures);
+    v["retries"] = json!(h.retries);
+    v["estimatedCents"] = json!(h.estimated_cents);
+    v["unpriced"] = json!(h.unpriced);
+    v["observedSubscription"] = json!(h.observed);
+    v
 }
 
 // Readers see a complete old or new snapshot without creating a lock, a
@@ -144,7 +261,14 @@ fn snapshot(file: &Path, day: NaiveDate) -> Result<Value> {
 
 pub fn summary() -> Value {
     path()
-        .and_then(|p| snapshot(&p, local_day()))
+        .and_then(|p| {
+            let day = local_day();
+            Ok(details(
+                snapshot(&p, day)?,
+                history(&p.with_file_name("activity.json"))?,
+                day,
+            ))
+        })
         .unwrap_or_else(
             |_| json!({"available": false, "today": 0, "total": 0, "subscription": 0, "api": 0}),
         )
@@ -159,6 +283,35 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()
     }
 
+    #[test]
+    fn activity_does_not_store_content_or_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("activity.json");
+        let d = day();
+        event(
+            &file,
+            "codex",
+            false,
+            Some(&json!({"format":"png","path":"private","width":3840,"height":2160})),
+            0,
+            d,
+        )?;
+        event(&file, "grok", true, Some(&json!({"paid":true})), 9, d)?;
+        event(&file, "grok", false, None, 0, d)?;
+        let data = details(json!({}), history(&file)?, d);
+        assert_eq!(data["agents"]["codex"], 1);
+        assert_eq!(data["estimatedCents"], 9);
+        assert_eq!(data["retries"], 1);
+        assert_eq!(data["failures"], 1);
+        assert_eq!(data["week"], 2);
+        assert_eq!(data["observedSubscription"]["4k"], 1);
+        assert_eq!(
+            details(json!({}), history(&file)?, d.succ_opt().unwrap())["month"],
+            0
+        );
+        assert!(!fs::read_to_string(file)?.contains("private"));
+        Ok(())
+    }
     #[test]
     fn queries_are_read_only_even_at_midnight() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -9,7 +9,21 @@ Install the tools once, then ask your local agent to generate or edit an image. 
 3. In a new agent chat, ask “Use GPT-Image Hub to draw an orange lantern as a transparent PNG and save it as lantern.png.” The client needs permission to run local commands. **已部署** means the files are present. The host controls skill discovery, trust and tool use.
 4. **Usage / 额度与用量** shows the plan, remaining percentages and reset times that the official client reports. [Pro images count against shared usage](https://help.openai.com/en/articles/11084440-images-in-chatgpt). The shared allowance is rolling out to Plus. There is no reliable conversion to a number of images. Statistics only count files saved through this Hub since counting was installed. The counters contain a local date and totals, with no prompts, paths or identifiers.
 
+## Series and native checks
+
+See [Shared Hub batches](../docs/hub-batches.md) for planning, review, recovery and per-item revisions. Use `tasks` for summaries and `settings` to read preferences. Pipe the full modified JSON to `settings --stdin` to save it. Configure estimated US cents per paid image and a per-batch budget. The guard uses your estimate. Only the provider can confirm final charges. Consent is never saved.
+
+Use `capabilities` to check provider support and local evidence without generating. `verifySize` (for example `3840x2160`) and `verifyModel` add acceptance checks. A subscription job retains the original when checks fail. Only a reported image model counts as evidence. Inspect `satisfied`, `unconfirmed`, GIF `loopPlays` (zero is infinite), frame delays, transparency and PNG `diagnostics.clearRatio`.
+
+Use `exactText` for literal lines and inspect spelling visually. Bind each reference using `referenceRoles`, such as character, scene or palette. For paid still edits only, supply a PNG `mask` matching the first image. Fully clear pixels indicate the edit area. See the [Images edits reference](https://developers.openai.com/api/reference/resources/images/methods/edit/).
+
+Set `agent` to a supported client ID to label successful saves. Local counters cover weeks starting Monday, calendar months, failures, preflight retries, estimated US cents, unpriced saves and observed subscription features. Earlier 0.7 totals remain readable. Detailed history starts at upgrade.
+
 ## Deployment
+
+Use `agents repair --stdin` with selected targets to restore managed files. `agents update` checks GitHub. On Windows use `agents update --apply` to activate a verified build alongside the old one. `agents uninstall --confirm` removes owned skill files and managed registrations where applicable. Account data, user files, externally managed registry entries and immutable runtimes remain available.
+
+[WorkBuddy](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market) supports importing skill packages. For WorkBuddy and Doubao Work, export and import a skill in a compatible local client. Check local executable support separately. Discovery alone cannot verify an account or permission to run commands.
 
 Run `gpt-image-hub agents scan` for a read-only inventory. For example, pipe `{"targets":["opencode","codex"]}` into `gpt-image-hub agents deploy --stdin`. Check the result for each selected ID. A client must be detected and support deployment. Use `gpt-image-hub quota` to refresh account and local usage without requesting an image.
 

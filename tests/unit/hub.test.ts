@@ -108,6 +108,7 @@ test("default is one unprivileged, local plan with canonical paths and no creden
   expect(args).toEqual(["plan", "--stdin"])
   expect(env).toEqual({})
   expect(JSON.parse(stdin)).toEqual({
+    agent: "opencode",
     ...job,
     size: "auto",
     aspectRatio: "auto",

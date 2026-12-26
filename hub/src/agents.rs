@@ -1,6 +1,10 @@
 //! Install one skill source and one user-local runtime. A selected client never
 //! chooses an executable, an arbitrary destination, a credential or a registry.
+mod discovery;
+mod maintenance;
 mod registry;
+use maintenance::verified_runtime;
+mod updates;
 use crate::{codex, media, skill};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -12,6 +16,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+pub use updates::update;
 
 fn chinese() -> bool {
     #[cfg(windows)]
@@ -217,50 +222,6 @@ const CLIENTS: &[Client] = &[
         kind: Kind::Import,
     },
 ];
-fn detected(client: &Client) -> bool {
-    if client.id == "codex" {
-        return codex::executable().is_some();
-    }
-    let path = env::var_os("PATH").unwrap_or_default();
-    let exts: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".ps1", ".bat"]
-    } else {
-        &[""]
-    };
-    let on_path = env::split_paths(&path)
-        .filter(|dir| dir.is_absolute() && !dir.to_string_lossy().starts_with("\\\\"))
-        .any(|dir| {
-            client.commands.iter().any(|cmd| {
-                exts.iter()
-                    .any(|ext| dir.join(format!("{cmd}{ext}")).is_file())
-            })
-        });
-    #[cfg(windows)]
-    if !on_path {
-        let paths: &[&str] = match client.id {
-            "cursor" => &["Cursor/Cursor.exe"],
-            "opencode" => &["OpenCode/OpenCode.exe", "OpenCode/OpenCode Desktop.exe"],
-            "workbuddy" => &["WorkBuddy/WorkBuddy.exe", "Tencent/WorkBuddy/WorkBuddy.exe"],
-            "trae-cn" => &["Trae CN/Trae CN.exe"],
-            "doubao" => &["Doubao Work/Doubao Work.exe"],
-            _ => &[],
-        };
-        for key in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
-            let Some(dir) = env::var_os(key)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-            else {
-                continue;
-            };
-            for file in paths {
-                if dir.join(file).is_file() || dir.join("Programs").join(file).is_file() {
-                    return true;
-                }
-            }
-        }
-    }
-    on_path
-}
 fn fingerprint(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -349,10 +310,9 @@ pub fn installed() -> bool {
             return false;
         };
         valid_id(&id)
+            && check_dirs(&home, &home.join(SKILLS).join(NAME)).is_ok()
             && owned(&home.join(SKILLS).join(NAME)).is_ok_and(|v| v.is_some())
-            && bundle(&data.join("runtime").join(&id))
-                .iter()
-                .all(|(_, p)| regular(p))
+            && verified_runtime(&home, &id)
     })
 }
 struct Deployment {
@@ -377,6 +337,16 @@ impl Deployment {
     fn new(home: PathBuf, source: &Path, machine: String) -> Result<Self> {
         let package = bundle(source);
         let id = digest_files(&package)?;
+        let runtimes = home.join(STORE).join("runtime");
+        if exists(&runtimes) && source.parent().is_some_and(|p| same_dir(p, &runtimes)) {
+            ensure!(
+                source
+                    .file_name()
+                    .and_then(|p| p.to_str())
+                    .is_some_and(|slot| maintenance::matches_slot(slot, &id)),
+                "Damaged managed runtime. Repair from the original manager package."
+            );
+        }
         Ok(Self {
             store: home.join(STORE),
             guide: home.join(SKILLS).join(NAME),
@@ -390,11 +360,14 @@ impl Deployment {
         self.home.join(SKILLS).join(REGISTRY)
     }
     fn preflight(&self) -> Result<State> {
-        check_dirs(&self.home, &self.store.join("runtime").join(&self.id))?;
+        self.check(false)
+    }
+    fn check(&self, repair: bool) -> Result<State> {
+        check_dirs(&self.home, &self.store.join("runtime"))?;
         check_dirs(&self.home, &self.guide)?;
         check_dirs(&self.home, &self.home.join(SKILLS).join("skill-registry"))?;
         let registration = registry::prepare(&self.registry(), &self.machine)?;
-        let guide = owned(&self.guide)?;
+        let guide = self.read_guide(repair)?;
         let file = self.store.join("active.txt");
         let active = if exists(&file) {
             Some(read_small(&file)?)
@@ -404,23 +377,17 @@ impl Deployment {
         if let Some(value) = &active {
             ensure!(valid_id(value), "Unexpected runtime identifier.");
             check_dirs(&self.home, &self.store.join("runtime").join(value))?;
-        }
-        let folder = self.store.join("runtime").join(&self.id);
-        if exists(&folder) {
-            ensure!(
-                digest_files(&bundle(&folder))? == self.id,
-                "Modified runtime."
-            );
+            self.guard_version(value)?;
         }
         let installed = guide.is_some()
-            && active.as_ref().is_some_and(|id| {
-                bundle(&self.store.join("runtime").join(id))
-                    .iter()
-                    .all(|(_, p)| regular(p))
-            });
+            && active
+                .as_ref()
+                .is_some_and(|id| verified_runtime(&self.home, id));
         let current = installed
             && guide.as_deref() == Some(canonical_guide(skill::GUIDE).as_str())
-            && active.as_deref() == Some(self.id.as_str())
+            && active
+                .as_deref()
+                .is_some_and(|slot| maintenance::matches_slot(slot, &self.id))
             && registration.is_none();
         Ok(State {
             installed,
@@ -463,15 +430,16 @@ impl Deployment {
         };
         json!({"id":c.id,"name":c.name,"detected":found,"installed":active,"canInstall":can,"update":update,"path":if c.kind==Kind::Import{String::new()}else{path.components().collect::<PathBuf>().to_string_lossy().to_string()},"reasonCode":reason,"reason":reason_text(reason)})
     }
-    fn prepare_bundle(&self) -> Result<()> {
+    fn prepare_bundle(&self) -> Result<String> {
         let root = self.store.join("runtime");
-        let folder = root.join(&self.id);
+        let slot = self.slot()?;
+        let folder = root.join(&slot);
         if exists(&folder) {
             ensure!(
                 digest_files(&bundle(&folder))? == self.id,
                 "Unexpected runtime."
             );
-            return Ok(());
+            return Ok(slot);
         }
         fs::create_dir_all(&root)?;
         let dir = tempfile::tempdir_in(&root)?;
@@ -486,16 +454,20 @@ impl Deployment {
         staged.disable_cleanup(true);
         staged.persist_noclobber(&folder).map_err(|e| e.error)?;
         let _ = dir.keep();
-        Ok(())
+        Ok(slot)
     }
     fn apply(&self) -> Result<()> {
         let state = self.preflight()?;
         if state.current {
             return Ok(());
         }
-        self.prepare_bundle()?;
+        let slot = self.prepare_bundle()?;
         if let Some(change) = state.registration {
             change.commit()?;
+            atomic(
+                &self.store.join("registry.owner"),
+                self.machine.to_ascii_lowercase().as_bytes(),
+            )?;
         }
         // Create in place for inherited permissions. Only change verified Hub files.
         let content = owned(&self.guide)?;
@@ -511,7 +483,11 @@ impl Deployment {
             atomic(&self.guide.join("SKILL.md"), skill::GUIDE.as_bytes())?;
             atomic(&self.guide.join(MARKER), marker.as_bytes())?;
         }
-        atomic(&self.store.join("active.txt"), self.id.as_bytes())?;
+        atomic(
+            &self.store.join("runtime").join(&slot).join(".version"),
+            env!("CARGO_PKG_VERSION").as_bytes(),
+        )?;
+        atomic(&self.store.join("active.txt"), slot.as_bytes())?;
         ensure!(self.preflight()?.current, "Deployment failed to verify.");
         Ok(())
     }
@@ -525,6 +501,7 @@ impl Deployment {
                 junction::create(&self.guide, &alt)?;
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&self.guide, &alt)?;
+                atomic(&self.link_marker(c), NAME.as_bytes())?;
             }
             ensure!(same_dir(&alt, &self.guide), "Could not verify skill link.");
         }
@@ -540,9 +517,29 @@ struct State {
 pub fn scan() -> Result<Value> {
     let deploy = Deployment::local()?;
     let state = deploy.preflight().ok();
+    let restored = if state.is_none() {
+        deploy.check(true).ok()
+    } else {
+        None
+    };
+    let repair = state.as_ref().or(restored.as_ref());
+    let usage = crate::usage::summary();
     let mut rows: Vec<_> = CLIENTS
         .iter()
-        .map(|c| deploy.row(c, detected(c), state.as_ref()))
+        .map(|c| {
+            let info = discovery::find(c);
+            let mut row = deploy.row(c, info.is_some(), state.as_ref());
+            let candidate = deploy.row(c, info.is_some(), repair);
+            row["runtimeOk"] = json!(state.as_ref().is_some_and(|s| s.installed));
+            row["repairable"] = json!(
+                candidate["canInstall"] == true
+                    && candidate["installed"] != true
+                    && (exists(&deploy.guide) || exists(&deploy.store.join("active.txt")))
+                    && (c.kind == Kind::Shared || exists(&deploy.link_marker(c)))
+            );
+            discovery::annotate(&mut row, c, info, &usage);
+            row
+        })
         .collect();
     rows.sort_by_key(|r| r["detected"] != true);
     Ok(json!({"targets":rows,"managed":exists(&deploy.registry())}))
@@ -553,6 +550,15 @@ struct Selection {
     targets: Vec<String>,
 }
 pub fn deploy(input: &str) -> Result<Value> {
+    deploy_selected(input, false)
+}
+pub fn repair(input: &str) -> Result<Value> {
+    deploy_selected(input, true)
+}
+pub fn uninstall() -> Result<Value> {
+    Deployment::local()?.remove()
+}
+fn deploy_selected(input: &str, repair: bool) -> Result<Value> {
     let job: Selection =
         serde_json::from_str(input).map_err(|_| anyhow::anyhow!("Invalid agent selection."))?;
     ensure!(
@@ -575,36 +581,36 @@ pub fn deploy(input: &str) -> Result<Value> {
     let engine = media::sibling()?;
     media::require_engine(&engine)?;
     media::require_gif_support(&engine)?;
-    check_dirs(&d.home, &d.store)?;
-    fs::create_dir_all(&d.store)?;
-    let lock = d.store.join("deploy.lock");
-    if exists(&lock) && !regular(&lock) {
-        bail!("Unexpected deployment lock.")
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock)?;
-    file.try_lock().context("Another installation is active.")?;
-    let state = d.preflight().ok();
+    let _lock = d.lock()?;
+    let state = d.check(repair).ok();
     let mut results = Vec::new();
     let mut initialized = None;
     for client in selected {
-        let row = d.row(client, detected(client), state.as_ref());
-        let (success, reason) =
-            if row["detected"] == true && row["installed"] == true && row["update"] == false {
-                (true, "current")
-            } else if row["canInstall"] != true {
-                (false, row["reasonCode"].as_str().unwrap_or("unavailable"))
-            } else if !*initialized.get_or_insert_with(|| d.apply().is_ok()) {
-                (false, "runtimeFailed")
-            } else if d.connect(client).is_err() {
-                (false, "linkFailed")
+        let row = d.row(client, discovery::find(client).is_some(), state.as_ref());
+        let (success, reason) = if repair
+            && (!exists(&d.guide) && !exists(&d.store.join("active.txt"))
+                || (client.kind == Kind::Alias
+                    && !exists(&d.link_marker(client))
+                    && !exists(&d.alias(client))))
+        {
+            (false, "protected")
+        } else if row["detected"] == true && row["installed"] == true && row["update"] == false {
+            (true, "current")
+        } else if row["canInstall"] != true {
+            (false, row["reasonCode"].as_str().unwrap_or("unavailable"))
+        } else if !*initialized.get_or_insert_with(|| {
+            if repair {
+                d.restore().is_ok()
             } else {
-                (true, "installed")
-            };
+                d.apply().is_ok()
+            }
+        }) {
+            (false, "runtimeFailed")
+        } else if d.connect(client).is_err() {
+            (false, "linkFailed")
+        } else {
+            (true, "installed")
+        };
         results.push(json!({"id":client.id,"success":success,"reasonCode":reason,"reason":reason_text(reason)}));
     }
     Ok(json!({"results":results}))

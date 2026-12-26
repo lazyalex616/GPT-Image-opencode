@@ -23,6 +23,15 @@ const schema = z.strictObject({
   prompt: z.string().refine((s) => !!s.trim() && characters(s) <= 32000, "Use 1 to 32000 characters."),
   out: filePath.describe("Local PNG or GIF, or JPEG, WebP or SVG via paid API. Existing files are preserved."),
   images: z.array(filePath).max(5).optional().describe("Local reference files in order."),
+  referenceRoles: z
+    .array(z.string().trim().min(1))
+    .max(5)
+    .optional()
+    .describe("One role per reference, in the same order."),
+  exactText: z.array(z.string().min(1)).optional().describe("Literal lines to include. Check spelling in the result."),
+  mask: filePath.optional().describe("Local PNG mask for a paid edit. Transparent pixels indicate the edit region."),
+  verifySize: dimensions.optional().describe("Check native pixels without selecting a paid route."),
+  verifyModel: model.optional().describe("Verify only if the image tool reports the model."),
   model: model.optional(),
   size: z
     .union([dimensions, z.literal("auto")])
@@ -46,6 +55,11 @@ const route = z.object({
 })
 const plan = route.extend({
   model: model.nullable(),
+  verifySize: dimensions.nullish(),
+  verifyModel: model.nullish(),
+  masked: z.boolean().optional(),
+  budgetAllows: z.boolean().optional(),
+  estimatedCents: z.int().nonnegative().nullish(),
   size: dimensions.nullable(),
   aspectRatio: aspectRatio.nullable(),
   quality: schema.shape.quality.nullable(),
@@ -54,7 +68,7 @@ const plan = route.extend({
   frameCount: schema.shape.frame_count.nullable(),
   frameDurationMs: schema.shape.frame_duration_ms.nullable(),
   outputCompression: schema.shape.output_compression.nullable(),
-  reasons: z.array(z.enum(["model", "size", "quality", "complexity", "format", "explicit-api"])).max(6),
+  reasons: z.array(z.enum(["model", "size", "quality", "complexity", "format", "explicit-api", "mask"])).max(7),
   references: z.int().min(0).max(5),
 })
 const receipt = route.extend({
@@ -63,6 +77,10 @@ const receipt = route.extend({
   width: z.int().nonnegative().nullable(),
   height: z.int().nonnegative().nullable(),
   transparent: z.boolean().nullable(),
+  alpha: z.boolean().nullish(),
+  native: z.boolean().optional(),
+  loopPlays: z.int().nonnegative().nullish(),
+  estimatedCents: z.int().nonnegative().nullish(),
   frames: z.int().positive().nullable(),
   durationMs: z.int().nonnegative().nullable(),
   frameDelaysMs: z.array(z.int().nonnegative()).max(240).nullish(),
@@ -91,7 +109,18 @@ const receipt = route.extend({
   satisfied: z.boolean(),
   unconfirmed: z
     .array(
-      z.enum(["size", "aspectRatio", "background", "timing", "model", "quality", "complexity", "output_compression"]),
+      z.enum([
+        "size",
+        "aspectRatio",
+        "background",
+        "timing",
+        "model",
+        "quality",
+        "complexity",
+        "output_compression",
+        "loop",
+        "emptyCanvas",
+      ]),
     )
     .max(8),
 })
@@ -156,12 +185,13 @@ export function createHubTool(queue: ImageQueue, run = invoke, getenv = (name: s
       if (job.images) {
         for (const [i, file] of job.images.entries()) job.images[i] = await resolveFile(file, directory, "read", host)
       }
-      const stdin = JSON.stringify(job)
-      if (Buffer.byteLength(stdin) > 256 * 1024) throw new Error("Hub job exceeds 256 KiB.")
+      if (job.mask) job.mask = await resolveFile(job.mask, directory, "read", host)
+      const stdin = JSON.stringify({ ...job, agent: "opencode" })
+      if (Buffer.byteLength(stdin) > 1024 * 1024) throw new Error("Hub job exceeds 1 MiB.")
       const call = async <T>(command: "plan" | "generate", result: z.ZodType<T>, paid = false): Promise<T> => {
         signal?.throwIfAborted()
         const env: NodeJS.ProcessEnv = Object.create(null)
-        const names = ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"]
+        const names = ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE"]
         if (command === "generate" && !paid)
           names.push(
             "PATH",
@@ -213,6 +243,8 @@ export function createHubTool(queue: ImageQueue, run = invoke, getenv = (name: s
               "Paid Hub generation requires GPT_IMAGE_HUB_ALLOW_API=1 and explicit allowApi=true. No request sent.",
             )
           }
+          if (p.budgetAllows === false) throw new Error("Hub budget blocks this job. No request sent.")
+          if (job.mask) await recheckFile(job.mask, directory, "read")
           await checkOutputSpace(job.out)
           for (const file of job.images ?? []) await recheckFile(file, directory, "read")
           await recheckFile(job.out, directory, "write")

@@ -70,6 +70,8 @@ pub struct Report {
     versioned: bool,
     format: Format,
     once: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loop_plays: Option<u32>,
     motion: motion::Motion,
     #[serde(skip_serializing_if = "Option::is_none")]
     transparent: Option<bool>,
@@ -247,6 +249,7 @@ impl Report {
             height,
             frames,
             once,
+            loop_plays: None,
             motion,
             transparent: None,
             preview,
@@ -342,6 +345,9 @@ pub fn animate() -> Result<Report> {
     let mut report = Report::new(format, size, &times, once, review)?;
     report.sheet = sheet;
     report.transparent = transparent;
+    if format == Format::Gif {
+        report.loop_plays = Some(u32::from(plays));
+    }
     report.grid = detected;
     if report.grid.is_some() {
         report
@@ -370,6 +376,7 @@ pub fn gif(
         verified.once,
         review,
     )?;
+    report.loop_plays = Some(verified.plays);
     report.transparent = Some(verified.transparent);
     if let Some(out) = out {
         Format::choose(out, Some(Format::Gif))?;
