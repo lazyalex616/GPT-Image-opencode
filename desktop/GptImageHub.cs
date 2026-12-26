@@ -17,7 +17,7 @@ using Json = System.Collections.Generic.Dictionary<string, object>;
 
 [assembly: System.Reflection.AssemblyTitle("GPT-Image Hub")]
 [assembly: System.Reflection.AssemblyProduct("GPT-Image Hub")]
-[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
 
 namespace GptImageHub
 {
@@ -1805,7 +1805,7 @@ namespace GptImageHub
             if (!rejected) throw new Exception("Missing cost guard");
             DisplaySettings(defaults);
             Switch(Settings);
-            DisplayUpdate(new Json {{"available",false},{"version","1.0.2"},{"installed",false}});
+            DisplayUpdate(new Json {{"available",false},{"version","1.1.0"},{"installed",false}});
             if (applyUpdate.Enabled || !remove.Enabled) throw new Exception("Maintenance guard");
             Snap(dir,"settings");
             // Exercise the same disabled-parent interval as a real update check and scan.

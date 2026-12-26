@@ -19,3 +19,7 @@ __pycache__/
 *.jpg
 *.sqlite*
 .venv/
+desktop/app/src-tauri/target/
+desktop/app/src-tauri/gen/
+desktop/app/src-tauri/binaries/
+desktop/app/src-tauri/notices/
