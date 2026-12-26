@@ -305,17 +305,24 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         .zip(b.canonicalize().ok())
         .is_some_and(|(x, y)| x == y)
 }
+// Windows sync can rewrite line endings without changing an instruction.
+// Never trim whitespace, case-fold, or ignore edits to the actual guidance.
+fn canonical_guide(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
 fn owned(dir: &Path) -> Result<Option<String>> {
     if !exists(dir) {
         return Ok(None);
     }
     let marker = read_small(&dir.join(MARKER))?;
     let actual = read_small(&dir.join("SKILL.md"))?;
+    let normalized = canonical_guide(&actual);
     ensure!(
-        marker == format!("hub-v1:{}", fingerprint(actual.as_bytes())),
+        marker == format!("hub-v1:{}", fingerprint(actual.as_bytes()))
+            || marker == format!("hub-v1:{}", fingerprint(normalized.as_bytes())),
         "Skill was edited outside Hub."
     );
-    Ok(Some(actual))
+    Ok(Some(normalized))
 }
 fn bundle(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut names = vec![
@@ -412,7 +419,7 @@ impl Deployment {
                     .all(|(_, p)| regular(p))
             });
         let current = installed
-            && guide.as_deref() == Some(skill::GUIDE)
+            && guide.as_deref() == Some(canonical_guide(skill::GUIDE).as_str())
             && active.as_deref() == Some(self.id.as_str())
             && registration.is_none();
         Ok(State {
@@ -492,12 +499,15 @@ impl Deployment {
         }
         // Create in place for inherited permissions. Only change verified Hub files.
         let content = owned(&self.guide)?;
-        let marker = format!("hub-v1:{}", fingerprint(skill::GUIDE.as_bytes()));
+        let marker = format!(
+            "hub-v1:{}",
+            fingerprint(canonical_guide(skill::GUIDE).as_bytes())
+        );
         if content.is_none() {
             fs::create_dir_all(self.home.join(SKILLS))?;
             fs::create_dir(&self.guide)?;
         }
-        if content.as_deref() != Some(skill::GUIDE) {
+        if content.as_deref() != Some(canonical_guide(skill::GUIDE).as_str()) {
             atomic(&self.guide.join("SKILL.md"), skill::GUIDE.as_bytes())?;
             atomic(&self.guide.join(MARKER), marker.as_bytes())?;
         }
@@ -603,6 +613,20 @@ pub fn deploy(input: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_sync_changes_line_endings_but_never_owns_a_personal_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("SKILL.md");
+        let guide = canonical_guide(skill::GUIDE);
+        let marker = format!("hub-v1:{}", fingerprint(guide.as_bytes()));
+        fs::write(dir.path().join(MARKER), marker).unwrap();
+        let crlf = guide.replace('\n', "\r\n");
+        fs::write(&file, &crlf).unwrap();
+        assert_eq!(owned(dir.path()).unwrap(), Some(guide));
+        assert_eq!(fs::read_to_string(&file).unwrap(), crlf);
+        fs::write(&file, format!("{crlf}personal")).unwrap();
+        assert!(owned(dir.path()).is_err());
+    }
     #[test]
     fn updates_switch_only_after_verification_and_never_replace_user_edits() {
         let temp = tempfile::tempdir().unwrap();

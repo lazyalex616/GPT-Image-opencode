@@ -11,6 +11,8 @@ import { server } from "../../src/v1"
 import { setup } from "../../src/v2"
 
 let dir: string
+// Legitimate macOS output paths often start with /private/var.
+const leakedDiagnostic = "HUB_DIAGNOSTIC_MUST_NOT_ESCAPE"
 const originalBin = process.env.GPT_IMAGE_HUB_BIN
 const job = { prompt: "a paper bird", out: "bird.png" }
 const binary = path.resolve("fixture-gpt-image-hub.exe")
@@ -96,7 +98,9 @@ function fixture(run: Run, allow = "1") {
 }
 
 test("default is one unprivileged, local plan with canonical paths and no credentials", async () => {
-  const { hub, calls } = fixture(async () => JSON.stringify({ ...output(false), references: 1, extra: "private" }))
+  const { hub, calls } = fixture(async () =>
+    JSON.stringify({ ...output(false), references: 1, extra: leakedDiagnostic }),
+  )
   await writeFile(path.join(dir, "ref.png"), "placeholder")
   const result = await hub.execute({ ...job, images: ["ref.png"], size: "auto", aspectRatio: "auto" }, dir)
   expect(calls).toHaveBeenCalledTimes(1)
@@ -111,7 +115,7 @@ test("default is one unprivileged, local plan with canonical paths and no creden
     out: path.join(dir, job.out),
     images: [path.join(dir, "ref.png")],
   })
-  expect(JSON.stringify(result)).not.toContain("private")
+  expect(JSON.stringify(result)).not.toContain(leakedDiagnostic)
   expect(result.metadata).toMatchObject({ route: "subscription", paid: false })
 })
 
@@ -147,7 +151,7 @@ test.each([{ paid: true }, { paid: false }])(
         frameDelaysMs: null,
         satisfied: false,
         unconfirmed: ["quality"],
-        reported: { debug: "private", usage: { input_tokens: 23, output_tokens: 40, debug: "private" } },
+        reported: { debug: leakedDiagnostic, usage: { input_tokens: 23, output_tokens: 40, debug: leakedDiagnostic } },
       })
     })
     const result = await hub.execute({ ...job, action: "generate", mode: paid ? "api" : "auto", allowApi: true }, dir)
@@ -158,7 +162,7 @@ test.each([{ paid: true }, { paid: false }])(
     expect(generate.stdin).not.toContain("allowApi")
     expect(generate.args).toEqual(paid ? ["generate", "--stdin", "--allow-api"] : ["generate", "--stdin"])
     expect(generate.env).toEqual(paid ? { GPT_IMAGE_HUB_API_KEY: "dedicated-fixture" } : { CODEX_HOME: dir })
-    expect(JSON.stringify(result)).not.toContain("private")
+    expect(JSON.stringify(result)).not.toContain(leakedDiagnostic)
     expect(result.metadata).toMatchObject({
       path: saved,
       satisfied: false,
