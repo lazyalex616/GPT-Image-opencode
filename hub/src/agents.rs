@@ -13,6 +13,52 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn chinese() -> bool {
+    #[cfg(windows)]
+    {
+        // The primary language occupies the low ten bits of LANGID.
+        unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 4 }
+    }
+    #[cfg(not(windows))]
+    {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(|k| env::var(k).ok())
+            .find(|v| !v.is_empty())
+            .is_some_and(|s| s.split(['-', '_', '.']).next() == Some("zh"))
+    }
+}
+fn reason_text(code: &str) -> &'static str {
+    let (zh, en) = match code {
+        "import" => (
+            "需导出后按客户端要求导入",
+            "Export the skill and import it in the client",
+        ),
+        "missing" => ("未检测到客户端", "Client not detected"),
+        "protected" => (
+            "存在同名文件或登记限制，已保护",
+            "Existing files or registry scope protected",
+        ),
+        "conflict" => ("专用目录已有同名技能", "Client already has this skill"),
+        "unsafe" => ("专用目录不可用", "Client directory unavailable"),
+        "update" => ("可更新", "Update available"),
+        "installed" => ("已部署", "Installed"),
+        "link" => ("可链接共享技能", "Can link to shared skill"),
+        "install" => ("可部署共享技能", "Can install shared skill"),
+        "current" => ("已是当前版本", "Already up to date"),
+        "runtimeFailed" => (
+            "共享组件安装或校验失败",
+            "Shared runtime installation or verification failed",
+        ),
+        "linkFailed" => (
+            "共享组件已安装，专用目录链接失败",
+            "Runtime installed but client link failed",
+        ),
+        _ => ("无法部署", "Cannot install"),
+    };
+    if chinese() { zh } else { en }
+}
+
 const NAME: &str = "gpt-image-hub";
 const MARKER: &str = ".gpt-image-hub-owner";
 const STORE: &str = ".local/share/gpt-image-hub";
@@ -393,25 +439,25 @@ impl Deployment {
             && (!exists(&alt) || linked);
         let update = active && state.is_some_and(|s| !s.current);
         let (can, reason) = if c.kind == Kind::Import {
-            (false, "需导出后按客户端要求导入")
+            (false, "import")
         } else if !found {
-            (false, "未检测到客户端")
+            (false, "missing")
         } else if state.is_none() {
-            (false, "存在同名文件或登记限制，已保护")
+            (false, "protected")
         } else if exists(&alt) && !linked {
-            (false, "专用目录已有同名技能")
+            (false, "conflict")
         } else if alias && check_dirs(&self.home, alt.parent().unwrap()).is_err() {
-            (false, "专用目录不可用")
+            (false, "unsafe")
         } else if update {
-            (true, "可更新")
+            (true, "update")
         } else if active {
-            (false, "已部署")
+            (false, "installed")
         } else if alias {
-            (true, "可链接共享技能")
+            (true, "link")
         } else {
-            (true, "可部署共享技能")
+            (true, "install")
         };
-        json!({"id":c.id,"name":c.name,"detected":found,"installed":active,"canInstall":can,"update":update,"path":if c.kind==Kind::Import{String::new()}else{path.components().collect::<PathBuf>().to_string_lossy().to_string()},"reason":reason})
+        json!({"id":c.id,"name":c.name,"detected":found,"installed":active,"canInstall":can,"update":update,"path":if c.kind==Kind::Import{String::new()}else{path.components().collect::<PathBuf>().to_string_lossy().to_string()},"reasonCode":reason,"reason":reason_text(reason)})
     }
     fn prepare_bundle(&self) -> Result<()> {
         let root = self.store.join("runtime");
@@ -542,17 +588,17 @@ pub fn deploy(input: &str) -> Result<Value> {
         let row = d.row(client, detected(client), state.as_ref());
         let (success, reason) =
             if row["detected"] == true && row["installed"] == true && row["update"] == false {
-                (true, "已是当前版本")
+                (true, "current")
             } else if row["canInstall"] != true {
-                (false, row["reason"].as_str().unwrap_or("无法部署"))
+                (false, row["reasonCode"].as_str().unwrap_or("unavailable"))
             } else if !*initialized.get_or_insert_with(|| d.apply().is_ok()) {
-                (false, "共享组件安装或校验失败")
+                (false, "runtimeFailed")
             } else if d.connect(client).is_err() {
-                (false, "共享组件已安装，专用目录链接失败")
+                (false, "linkFailed")
             } else {
-                (true, "已部署")
+                (true, "installed")
             };
-        results.push(json!({"id":client.id,"success":success,"reason":reason}));
+        results.push(json!({"id":client.id,"success":success,"reasonCode":reason,"reason":reason_text(reason)}));
     }
     Ok(json!({"results":results}))
 }

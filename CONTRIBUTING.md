@@ -12,7 +12,12 @@ npm run lint
 cargo fmt --manifest-path engine/Cargo.toml --check
 cargo clippy --locked --manifest-path engine/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path engine/Cargo.toml
+cargo fmt --manifest-path hub/Cargo.toml --check
+cargo clippy --locked --release --manifest-path hub/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --release --manifest-path hub/Cargo.toml
 npm run build
+npm run build:hub
+npm run test:hub
 npm test
 npm run test:package
 ```
@@ -55,4 +60,6 @@ tar -czf "artifacts/gpt-image-opencode-${version}-darwin-${arch}.tar.gz" \
   python/requirements-flow.txt python/test_sprite_gif.py python/sprite_gif.py
 ```
 
-The manual GitHub workflow covers the three non-Mac archives only. Wait for both verified Mac packages before publishing the five-platform distribution. Never reuse stale binaries.
+For both architectures on an Apple silicon cloud Mac with Rosetta, run `bash scripts/build-macos-release.sh "$(git rev-parse HEAD)"` from a clean checkout. The script checks both targets, including the extracted Hub, and emits separate archives and checksums. Label x64 execution under Rosetta in the release notes.
+
+The manual GitHub workflow covers the three non-Mac platforms only. Wait for both verified Mac packages before publishing the five-platform distribution. Never reuse stale binaries.

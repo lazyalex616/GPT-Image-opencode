@@ -1,6 +1,6 @@
 [package]
 name = "gpt-image-hub"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -22,7 +22,7 @@ roxmltree = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 junction = "1"
-windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Storage_Packaging_Appx"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Storage_Packaging_Appx", "Win32_Globalization"] }
 
 [profile.release]
 strip = true

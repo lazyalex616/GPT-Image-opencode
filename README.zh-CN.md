@@ -6,11 +6,11 @@
 
 [下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
 
-**开发分支。** npm 包名沿用 `gpt-image-opencode`。当前发布版请看 [0.6.0 使用说明](https://github.com/lazyalex616/GPT-Image-opencode/blob/v0.6.0/README.zh-CN.md)。本分支精简了订阅参数。
+**0.7.0** 新增 Windows 管理器、通用 Skill 和独立 CLI。多客户端部署请下载 Hub 压缩包。npm 包名仍为 `gpt-image-opencode`，用于安装 OpenCode 插件。
 
-## Agent 管理器预览版
+## Agent 管理器
 
-[Windows 管理器](desktop/README.md) 负责登录、配置、部署和查看用量。运行 `npm run build:hub` 构建便携包，打开 `GPT-Image-Hub-Desktop.exe`，在「账号连接」复用 Codex 的 ChatGPT 登录或填写可选的 API Key。「Agent 部署」会预选支持安装的客户端。确认后点一次「安装所选」，即可部署[共享 Skill 和命令行](hub/README.md)。已发布的 npm 包暂不含此管理器。
+[Windows 管理器](desktop/README.md) 负责登录、配置、部署和查看用量。运行 `npm run build:hub` 构建便携包，打开 `GPT-Image-Hub-Desktop.exe`，在「账号连接」复用 Codex 的 ChatGPT 登录或填写可选的 API Key。「Agent 部署」会预选支持安装的客户端。确认后点一次「安装所选」，即可部署[共享 Skill 和命令行](hub/README.md)。管理器会跟随 Windows 显示语言，中文系统用简体中文，其他系统用英文。
 
 部署后关闭窗口，在 Agent 的新会话中说「用 GPT-Image Hub 画一张透明背景的橙色纸灯笼，保存为 lantern.png」。账号和密钥留在当前电脑。读取同一共享目录的客户端也能发现技能。使用自有技能市场的客户端可尝试「导出技能包」，按客户端要求导入 ZIP。
 

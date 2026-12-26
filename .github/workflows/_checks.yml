@@ -57,7 +57,29 @@ jobs:
       - run: cargo test --locked --release --manifest-path hub/Cargo.toml
       - run: npm run build
       - run: npm run build:hub
-      - run: npm run test:hub
+      - name: Archive and verify the Windows manager
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $zip = "artifacts/gpt-image-hub-$version-win32-x64.zip"
+          Compress-Archive -LiteralPath artifacts/GPT-Image-Hub-Windows-x64 -DestinationPath $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/hub"
+          $env:HUB_TEST_DIR = "$env:RUNNER_TEMP/hub/GPT-Image-Hub-Windows-x64"
+          npm run test:hub
+      - name: Archive and verify the Linux CLI
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          platform='${{ matrix.platform }}'
+          version=$(node -p 'require("./package.json").version')
+          archive="artifacts/gpt-image-hub-$version-$platform.tar.gz"
+          tar -czf "$archive" -C "artifacts/GPT-Image-Hub-$platform" gpt-image-hub gpt-image LICENSE NOTICE.md README.md THIRD-PARTY.txt
+          export HUB_TEST_DIR="$RUNNER_TEMP/hub"
+          mkdir -p "$HUB_TEST_DIR"
+          tar -xzf "$archive" -C "$HUB_TEST_DIR"
+          npm run test:hub
       - run: npm test
       - name: Verify released tools with the packaged engine
         shell: bash
@@ -77,4 +99,6 @@ jobs:
         with:
           name: gpt-image-opencode-${{ matrix.platform }}
           if-no-files-found: error
-          path: artifacts/*.tar.gz
+          path: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
