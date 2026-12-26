@@ -42,7 +42,7 @@ describe("requestCodexImage", () => {
       originator: "opencode",
     })
     expect(JSON.parse(init.body as string)).toEqual({
-      prompt: `${prompt} Generate the image with a width of 1254 pixels and a height of 1254 pixels (1:1 aspect ratio).`,
+      prompt: `${prompt} Use a 1:1 aspect ratio.`,
       background: "opaque",
     })
   })
@@ -110,7 +110,7 @@ describe("requestCodexImage", () => {
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe("https://chatgpt.com/backend-api/codex/images/edits")
     expect(JSON.parse(init.body as string)).toEqual({
-      prompt: `${prompt} Generate the image with a width of 1672 pixels and a height of 941 pixels (16:9 aspect ratio).`,
+      prompt: `${prompt} Use a 16:9 aspect ratio.`,
       background: "opaque",
       images: [{ image_url: dataUrls[0] }, { image_url: dataUrls[1] }],
     })

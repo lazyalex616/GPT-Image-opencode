@@ -4,6 +4,7 @@ import type { Point, Progress, Store } from "./batch-store"
 
 export function reviewSpec(job: Job) {
   const {
+    aspectRatio,
     size,
     nativeSize,
     nativeQuality,
@@ -15,6 +16,7 @@ export function reviewSpec(job: Job) {
     requireNative,
   } = job
   return JSON.stringify({
+    aspectRatio,
     size,
     nativeSize,
     nativeQuality,

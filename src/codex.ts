@@ -1,7 +1,7 @@
 import { PROMPT_LIMIT } from "./brief"
 import { type EditContext, type EditSession, editSession } from "./edit-context"
-import { modelHint, nativeFields } from "./options"
-import { appendSizeToPrompt, type ImageSize } from "./size"
+import { hasProxyHints, modelHint, nativeFields, unsupportedHints } from "./options"
+import { appendSizeToPrompt, aspectRatio, IMAGE_SIZES, type ImageSize } from "./size"
 import { httpFailure, ImageRequestError } from "./transport-error"
 import { readImageBody, requestIdentifier, tooLarge } from "./transport-response"
 import type { ImageGenerationDetails, LoadOpenAIAuth } from "./types"
@@ -22,7 +22,8 @@ type CodexImageResult = { base64: string } & ImageGenerationDetails
 
 export type CodexImageRequest = {
   prompt: string
-  size: ImageSize
+  size?: ImageSize
+  aspectRatio?: string
   nativeSize?: string | null
   nativeQuality?: string | null
   model?: string | null
@@ -80,7 +81,14 @@ function invalid(message: string): never {
   throw new ImageRequestError(`${message} No request sent.`, "invalid_request", "not_sent")
 }
 
-function validateRequest(request: CodexImageRequest) {
+function validateRequest(request: CodexImageRequest, proxy: boolean) {
+  if (!proxy && (hasProxyHints(request) || request.outputFormat))
+    invalid(`${unsupportedHints} Native formats are PNG and GIF.`)
+  if (
+    !aspectRatio.safeParse(request.aspectRatio).success ||
+    (request.aspectRatio && (request.gif || request.size || request.nativeSize))
+  )
+    invalid("Invalid or conflicting aspect ratio.")
   const length = characters(request.prompt)
   if (length > PROMPT_LIMIT) invalid(`Prompt: ${length} characters, maximum ${PROMPT_LIMIT}.`)
   if (!modelHint.safeParse(request.model).success) invalid("Unsupported model hint.")
@@ -105,23 +113,27 @@ function validateRequest(request: CodexImageRequest) {
   }
 }
 
-function encodeRequest(request: CodexImageRequest, omitDefaults: boolean, edit?: EditSession): string {
-  const hinted = request.gif
-    ? request.prompt
-    : request.nativeSize
-      ? `${request.prompt} Generate at ${request.nativeSize} pixels.`
-      : appendSizeToPrompt(request.prompt, request.size)
-  // Budget the actual wire prompt. At the boundary drop only our redundant
-  // size prose, never the user's text. Send the dimensions structurally.
+function encodeRequest(request: CodexImageRequest, connection: Connection, edit?: EditSession): string {
+  const ratio = request.aspectRatio ?? (!connection.baseURL && request.size ? IMAGE_SIZES[request.size] : undefined)
+  let hinted = request.prompt
+  if (!request.gif) {
+    if (request.nativeSize) hinted += ` Generate at ${request.nativeSize} pixels.`
+    else if (ratio && ratio !== "auto") hinted += ` Use a ${ratio} aspect ratio.`
+    else if (request.size) hinted = appendSizeToPrompt(hinted, request.size)
+  }
+  // Preserve the user's complete text at the boundary. Structured size fallback
+  // is limited to proxies. Never pass unsupported fields to the subscription.
   const fits = characters(hinted) <= PROMPT_LIMIT
   const body = {
     prompt: fits ? hinted : request.prompt,
-    ...(!omitDefaults && LEGACY_DEFAULTS),
-    ...(request.nativeSize || !fits ? { size: request.nativeSize ?? request.size } : {}),
-    ...(request.nativeQuality ? { quality: request.nativeQuality } : {}),
-    ...(request.model ? { model: request.model } : {}),
-    ...(request.complexity ? { complexity: request.complexity } : {}),
-    ...(request.outputFormat ? { output_format: request.outputFormat } : {}),
+    ...(connection.baseURL && {
+      ...(!connection.omitDefaults && LEGACY_DEFAULTS),
+      ...(request.nativeSize || !fits ? { size: request.nativeSize ?? request.size } : {}),
+      ...(request.nativeQuality ? { quality: request.nativeQuality } : {}),
+      ...(request.model ? { model: request.model } : {}),
+      ...(request.complexity ? { complexity: request.complexity } : {}),
+      ...(request.outputFormat ? { output_format: request.outputFormat } : {}),
+    }),
     ...(request.gif
       ? { output_format: "gif", frame_count: request.gif.frame_count, frame_duration_ms: request.gif.frame_duration_ms }
       : {}),
@@ -153,7 +165,7 @@ export async function requestCodexImage(
   beforeSubmit?: () => void,
 ): Promise<CodexImageResult> {
   signal?.throwIfAborted()
-  validateRequest(request)
+  validateRequest(request, !!connection.baseURL)
   if (
     request.editContext &&
     (connection.baseURL || request.mask || request.markup || request.gif || request.outputFormat)
@@ -166,7 +178,7 @@ export async function requestCodexImage(
   try {
     const target = await untilStopped(resolveImagesTarget(connection, loadOpenAIAuth, request.editContext), stop)
     stop.throwIfAborted()
-    const payload = encodeRequest(request, connection.omitDefaults ?? !connection.baseURL, target.edit)
+    const payload = encodeRequest(request, connection, target.edit)
     const endpoint = imagesEndpoint(target.baseURL, request.images.length ? "edits" : "generations")
     stop.throwIfAborted()
     beforeSubmit?.()

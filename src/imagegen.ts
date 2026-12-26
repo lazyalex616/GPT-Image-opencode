@@ -4,11 +4,20 @@ import { applyBrief, briefFields, PROMPT_LIMIT } from "./brief"
 import { checkEngine, PREVIEW_EDGE, writeImage } from "./engine"
 import { readReferenceImages } from "./input-image"
 import { nativeRequest } from "./native"
-import { filePath, modelHint, nativeFields, parseOptions, wantsPreview } from "./options"
+import {
+  filePath,
+  hasProxyHints,
+  modelHint,
+  nativeFields,
+  parseOptions,
+  proxyHints,
+  unsupportedHints,
+  wantsPreview,
+} from "./options"
 import { buildSavedMessage, saveGeneratedImage } from "./output-image"
 import { recheckFile, resolveFile } from "./paths"
 import { ImageQueue } from "./queue"
-import { deliverySize, inferSize, SIZE_CHOICES, sizeHint } from "./size"
+import { aspectRatio, deliverySize, inferSize, matchesRatio, sizeHint } from "./size"
 import type { Asset, Attachment, Attempt, HostAccess, ImagegenResult, LoadOpenAIAuth } from "./types"
 import { characters, reviewLines, validationMessage } from "./validation"
 
@@ -49,10 +58,10 @@ const argsShape = {
   output_format: z
     .enum(["png", "jpeg", "webp"])
     .nullish()
-    .describe("Delivery format. Inferred from the filename if omitted. Source PNG is preserved on conversion."),
+    .describe("Local delivery format inferred from the filename. JPEG and WebP conversion preserves the original PNG."),
   resolution: deliverySize
     .nullish()
-    .describe("Exact local output in pixels, e.g. 1920x1080. Use size for the nearest generation aspect ratio."),
+    .describe("Exact local delivery size in pixels, e.g. 1920x1080. The original PNG is kept separately."),
   trim: z.boolean().optional().describe("Trim fully transparent margins in a separate local export before resizing."),
   alpha: z
     .boolean()
@@ -82,6 +91,7 @@ const argsShape = {
     .describe(
       "Output file path, relative to the project directory unless absolute. Match the extension to output_format.",
     ),
+  aspectRatio,
   size: sizeHint.optional(),
   // Same limit as Codex (MAX_EDIT_IMAGES).
   // https://github.com/openai/codex/blob/a4ebc509f4cdff88a8e58e175541970a30a2d385/codex-rs/ext/image-generation/src/tool.rs#L59
@@ -120,16 +130,26 @@ const argsShape = {
     ),
 }
 
-// Some OpenCode versions (e.g. 1.18.34) do not validate plugin tool arguments before calling execute,
-// so execute validates them against the same schema.
+// Keep the reader compatible with raw 0.6 calls while advertising only applicable controls.
 const argsSchema = z.object(argsShape)
+const subscriptionSchema = argsSchema.omit({ ...proxyHints, size: true }).strict()
 
-function checks(asset: Asset, size: string, background: "opaque" | "transparent", exact: boolean): string[] {
-  const [width, height] = size.split("x").map(Number)
+function checks(
+  asset: Asset,
+  size: string | undefined,
+  ratio: string | undefined,
+  background: "opaque" | "transparent",
+  exact: boolean,
+): string[] {
   const issues: string[] = []
-  const margin = exact ? 0 : 1
-  if (Math.abs(asset.width - width) > margin || Math.abs(asset.height - height) > margin)
-    issues.push(`expected ${size}${exact ? "" : " ±1px"}, received ${asset.width}x${asset.height}`)
+  if (size) {
+    const [width, height] = size.split("x").map(Number)
+    const margin = exact ? 0 : 1
+    if (Math.abs(asset.width - width) > margin || Math.abs(asset.height - height) > margin)
+      issues.push(`expected ${size}${exact ? "" : " ±1px"}, received ${asset.width}x${asset.height}`)
+  } else if (!matchesRatio(ratio, asset.width, asset.height)) {
+    issues.push(`expected ${ratio} composition, received ${asset.width}x${asset.height}`)
+  }
   if (background === "transparent" && !asset.transparent) issues.push("no transparent pixels")
   if (background === "opaque" && asset.transparent) issues.push("unexpected transparent pixels")
   return issues
@@ -153,7 +173,7 @@ function reviewNote(available: boolean, compare: boolean, checkText?: string[] |
 
 export type ImagegenTool = {
   description: string
-  schema: typeof argsSchema
+  schema: typeof argsSchema | typeof subscriptionSchema
   execute(input: unknown, directory: string, signal?: AbortSignal, host?: HostAccess): Promise<ImagegenResult>
 }
 
@@ -173,20 +193,24 @@ export function createImagegenTool(
       "Reference images may be attached through `images`; label each image's role inline in `prompt`, for example: 'Image 1: reference image'.",
       "One image per call. For a series use gpt_image_batch when available. For an animated GIF use gpt_imagegen_gif. For transparent assets request background transparent. Avoid chroma keys except on sprite sheets.",
       `${authNote} Returns the absolute path of the delivered image and any preserved source PNG.`,
-      "Provide size, nativeSize or resolution. Exact dimensions alone imply the closest shape hint. Ask only if the shape cannot be inferred.",
-      "In that question, offer every supported size as an option labeled like `1672x941 (16:9)`, put the one you recommend first with ` (Recommended)` appended to its label, and give each option a short description of what it suits.",
-      "Do not add catch-all options such as 'Other' or 'Let me decide'.",
-      "For explicit native resolution requests use nativeSize and requireNative. Never substitute a local resize for native output. For cutouts use cutout and a reference image.",
-      "If the use clearly implies a shape, such as a YouTube thumbnail or an app icon, pick the matching size without asking.",
+      "Use aspectRatio for composition, or omit for automatic framing. For cutouts use cutout and a reference image.",
+      "Local exports can resize or convert PNGs. Never describe a local resize as native output.",
       "The service decides the final pixels, model and quality. Report actual results. For exact pixels use local conversion. Never auto-replay a failed request.",
     ].join(" "),
-    schema: argsSchema,
+    schema: optionsInput?.baseURL ? argsSchema : subscriptionSchema,
     async execute(input, directory, signal, host = {}) {
       signal?.throwIfAborted()
       const parsed = argsSchema.safeParse(input)
       if (!parsed.success) throw new Error(validationMessage(parsed.error, input))
-      const size = parsed.data.size ?? inferSize(parsed.data.nativeSize ?? parsed.data.resolution)
-      if (!size) throw new Error(`Missing size. Use one of: ${SIZE_CHOICES}.`)
+      const legacy = !optionsInput?.baseURL && hasProxyHints(parsed.data)
+      if (legacy && parsed.data.requireNative) throw new Error(`${unsupportedHints} No request sent.`)
+      if (parsed.data.aspectRatio && (parsed.data.size || parsed.data.nativeSize))
+        throw new Error("Choose aspectRatio or legacy dimensions, not both")
+      const size =
+        legacy && parsed.data.nativeSize
+          ? inferSize(parsed.data.nativeSize)
+          : (parsed.data.size ??
+            (parsed.data.aspectRatio ? undefined : inferSize(parsed.data.nativeSize ?? parsed.data.resolution)))
       const args = { ...parsed.data, size }
       if (args.referenceRoles && args.referenceRoles.length !== (args.images?.length ?? 0))
         throw new Error("Provide one reference role per image")
@@ -278,7 +302,7 @@ export function createImagegenTool(
           }
           const budget = Math.min(options.maxRedraws, args.redraws ?? 0)
           const attempts: Attempt[] = []
-          const messages: string[] = []
+          const messages: string[] = legacy ? [`${unsupportedHints} Legacy hints omitted.`] : []
           let previews: Attachment[] = []
           let prompt = original
           let nativeSatisfied = false
@@ -291,12 +315,15 @@ export function createImagegenTool(
                 {
                   prompt,
                   size: args.size,
+                  aspectRatio: args.aspectRatio,
                   background,
                   images,
-                  model: args.model,
-                  nativeSize: args.nativeSize,
-                  nativeQuality: args.nativeQuality,
-                  complexity: args.complexity,
+                  ...(options.baseURL && {
+                    model: args.model,
+                    nativeSize: args.nativeSize,
+                    nativeQuality: args.nativeQuality,
+                    complexity: args.complexity,
+                  }),
                   mask: args.mask && args.guideMode === "native" ? guide : undefined,
                   markup: args.markup && args.guideMode === "native" ? guide : undefined,
                   outputFormat: host.experimentalSvg ? "svg" : undefined,
@@ -320,10 +347,12 @@ export function createImagegenTool(
               const issues = checks(
                 asset,
                 args.nativeSize ?? args.size,
+                args.aspectRatio,
                 background,
                 !!args.nativeSize || !!args.requireNative,
               )
               const redrawable = issues.length > 0
+              if (legacy) issues.push("unsupported legacy hints omitted")
               if (args.model && details.reportedModel !== args.model) issues.push("requested model unconfirmed")
               if (args.nativeQuality && details.quality !== args.nativeQuality)
                 issues.push("requested quality unconfirmed")
@@ -341,18 +370,18 @@ export function createImagegenTool(
                     : "No continuation state available.",
                 )
               nativeSatisfied = issues.length === 0
-              if (args.nativeSize || args.nativeQuality || args.requireNative)
+              if (!legacy && (args.nativeSize || args.nativeQuality || args.requireNative))
                 messages.push(
-                  `Native request: ${args.nativeSize ?? args.size}, ${args.nativeQuality ?? "auto"}. Received ${asset.width}x${asset.height}, ${details.quality ?? "quality unreported"}.`,
+                  `Native request: ${args.nativeSize ?? args.size ?? args.aspectRatio ?? "auto"}, ${args.nativeQuality ?? "auto"}. Received ${asset.width}x${asset.height}, ${details.quality ?? "quality unreported"}.`,
                 )
               if (asset.diagnostics?.blank) messages.push("Review: possible blank or uniform output.")
               if (asset.diagnostics?.fringe) messages.push("Review: possible alpha fringe.")
               if (asset.diagnostics?.clippedEdges.length)
                 messages.push(`Review edge contact: ${asset.diagnostics.clippedEdges.join(", ")}.`)
               attempts.push({ ...asset, ...details, issues })
-              if (details.reportedModel || args.model)
+              if (details.reportedModel || (!legacy && args.model))
                 messages.push(
-                  `Model requested: ${args.model ?? "server selected"}. Server label: ${details.reportedModel ?? "not reported"}. Do not infer a different model version.`,
+                  `Model requested: ${legacy ? "server selected" : (args.model ?? "server selected")}. Server label: ${details.reportedModel ?? "not reported"}. Do not infer a different model version.`,
                 )
               messages.push(
                 `${message} Transparent pixels: ${image.transparent}. Source checks: ${issues.join(", ") || "pass"}.`,

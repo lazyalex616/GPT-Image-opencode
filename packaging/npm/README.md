@@ -1,4 +1,4 @@
-# GPT-Image-opencode
+# GPT-Image Hub
 
 Generate and edit images with your ChatGPT subscription in OpenCode. Keep originals, resume batches, compare revisions and export stills or animations locally.
 
@@ -28,7 +28,7 @@ The npm package bundles the five v0.6.0 builds: Windows x64, Linux x64/arm64 (gl
 
 ## New in 0.6.0
 
-Ask for a health or capabilities check with `gpt_image_review`. Only its explicit `probe` mode spends generation quota. Strict native batches test each combination before expanding. Use reference guides, exact text, agent review, budgeted revisions and animated GIF batches. Subscription hints for 2.6 and 4K remain unconfirmed. The local journal holds received originals until saved and supports recovery after output failures.
+Ask for a health or capabilities check with `gpt_image_review`. Only its explicit `probe` mode spends generation quota. Strict native batches test each combination before expanding. Use reference guides, exact text, agent review, budgeted revisions and animated GIF batches. The subscription selects the renderer and source pixels. The local journal holds received originals until saved and supports recovery after output failures.
 
 For local processing only, try asking OpenCode to compare two existing images or convert a PNG into a 320 × 180 WebP. Generation sends prompts and references to the configured image service. Set the plugin option `preview: false` to omit preview thumbnails from conversation results.
 

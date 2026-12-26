@@ -1,7 +1,5 @@
 import { z } from "zod"
-// The Codex backend ignores the requested pixel size, outputs about 1024x1536 pixels in total,
-// and takes only the aspect ratio from the prompt. These sizes fit that pixel count, so they come out exactly or within 1px.
-// https://github.com/yuji-hatakeyama/opencode-gpt-imagegen/issues/107
+// Legacy size values remain valid for existing callers and batch fingerprints.
 export const IMAGE_SIZES = {
   "1254x1254": "1:1",
   "1536x1024": "3:2",
@@ -21,6 +19,37 @@ export const SIZE_CHOICES = Object.entries(IMAGE_SIZES)
 export function appendSizeToPrompt(prompt: string, size: ImageSize): string {
   const [width, height] = size.split("x")
   return `${prompt} Generate the image with a width of ${width} pixels and a height of ${height} pixels (${IMAGE_SIZES[size]} aspect ratio).`
+}
+
+// Keep the ratio a composition instruction. A subscription cannot guarantee exact pixels.
+export const aspectRatio = z
+  .string()
+  .trim()
+  .regex(/^(?:auto|[1-9]\d{0,4}\s*:\s*[1-9]\d{0,4})$/, "Expected auto or W:H, e.g. 16:9")
+  .overwrite((value) => value.replace(/\s+/g, ""))
+  .optional()
+  .describe(
+    "Still composition hint. Default auto. Use 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3 or custom W:H. Server chooses pixels.",
+  )
+
+// A new W:H request may refer to a completed or uncertain 0.6 size-hint job.
+// Reuse that journal key. Normalizing equivalent custom shapes also prevents
+// re-submission when e.g. 21:9 is rewritten as 7:3.
+export function compositionKey(ratio?: string) {
+  if (!ratio || ratio === "auto") return "auto"
+  const [w, h] = ratio.split(":").map(Number)
+  let x = w,
+    y = h
+  while (y) [x, y] = [y, x % y]
+  const reduced = `${w / x}:${h / x}`
+  return choices.find((key) => IMAGE_SIZES[key] === reduced) ?? reduced
+}
+
+export function matchesRatio(ratio: string | undefined, width: number, height: number) {
+  if (!ratio || ratio === "auto") return true
+  const [w, h] = ratio.split(":").map(Number)
+  // Compare relative proportions, allowing pixel rounding in either orientation.
+  return Math.abs(Math.log((width * h) / (height * w))) <= Math.log(1.01)
 }
 
 function normalizeSize(value: string) {

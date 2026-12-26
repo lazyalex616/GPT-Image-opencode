@@ -1,7 +1,7 @@
 {
   "name": "gpt-image-opencode",
   "version": "0.6.0",
-  "description": "Generate and edit images in OpenCode with ChatGPT, resume batches, review images, and export animations with a bundled Rust engine.",
+  "description": "GPT-Image Hub for OpenCode with ChatGPT image generation, batch recovery and a bundled Rust engine.",
   "license": "MIT",
   "author": "Yuji Hatakeyama",
   "contributors": [

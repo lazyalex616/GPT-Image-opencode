@@ -1,4 +1,4 @@
-# GPT-Image-opencode
+# GPT-Image Hub
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -7,6 +7,8 @@ Generate and edit images in OpenCode using your ChatGPT subscription. Keep the o
 [Download](https://github.com/lazyalex616/GPT-Image-opencode/releases/latest) · [Batch guide](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Optional animation tools](python/README.md) · [Build and test](CONTRIBUTING.md)
 
 This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). The OpenCode adapters are TypeScript. A bundled Rust executable handles decoding, validation, saving and export. No local AI model or GPU is required.
+
+**Development branch.** The npm identifier stays `gpt-image-opencode`. For the released plugin see the [0.6.0 guide](https://github.com/lazyalex616/GPT-Image-opencode/blob/v0.6.0/README.md). This branch simplifies the controls advertised to subscription users.
 
 ## Install
 
@@ -45,12 +47,12 @@ Start with a request like “Draw a folded paper boat with a transparent backgro
 
 Ask OpenCode to run `gpt_image_review` with `{"mode":"health"}`. The result includes the bundled engine version and hashes, optional executables, storage and active queue limits. `checkLogin: true` explicitly checks for a compatible host credential. The host may only expose a partial tool list. `mode: "capabilities"` lists plugin parameters alongside outcomes observed in the current project and route. It cannot enumerate an account's private server settings. Both checks use zero generation requests.
 
-To spend one generation on a controlled test, run `gpt_image_review` with the following arguments. Among the review modes, only `probe` sends a generation request, and it requires `maxCalls: 1`. Set the exact shape in `nativeSize` and inspect the decoded file. A missing or mismatched model label leaves the requested version unconfirmed. The direct route omits implicit model, quality and size fields. Proxy defaults remain compatible. Override with `omitDefaults` if necessary.
+To test a wide composition, use the following `gpt_image_review` request. Only `probe` uses generation allowance and it requires `maxCalls: 1`. The plugin checks the decoded original.
 
 ```json
 {
   "mode": "probe",
-  "probe": { "model": "gpt-image-2.6-sunburst", "nativeSize": "3840x2160", "nativeQuality": "max" },
+  "probe": { "format": "png", "aspectRatio": "16:9" },
   "maxCalls": 1,
   "out": "landscape.png"
 }
@@ -69,7 +71,7 @@ A strict batch tries one job per capability group before admitting the rest. An 
 
 A still, native GIF or individual batch job can use **32,000 Unicode code points** across the prompt and its labeled instructions. A 527-character style fits. Aim for 8,000 characters each for style and character, 1,000 per palette entry, 2,000 per exclusion and 4,000 per reference role. These are suggestions. Each field can use the available space in the combined prompt. Palette and exclusion lists accept 64 entries each.
 
-The plugin preserves the content and reports the excess before submitting a request. It counts labels and separators. When its optional size sentence would exceed the limit, only the structured size parameter is sent alongside the full prompt. An oversized redraw instruction skips that redraw. Each review list (`checkText` or `criteria`) allows 64 items and 8,192 characters in total.
+The plugin preserves the content and reports the excess before submitting a request. It counts labels and separators. If the optional ratio instruction would exceed the limit, the subscription request keeps the full user prompt and omits that instruction. An oversized redraw instruction skips that redraw. Each review list (`checkText` or `criteria`) allows 64 items and 8,192 characters in total.
 
 ### Still images and edits
 
@@ -80,35 +82,32 @@ The plugin preserves the content and reports the excess before submitting a requ
   "referenceRoles": ["Product and exact lettering"],
   "cutout": "shadow",
   "out": "boat-cutout.png",
-  "size": "1672x941",
+  "aspectRatio": "16:9",
   "review": true,
   "checkText": ["Harbor"]
 }
 ```
 
-- `size` is a composition hint. Omit it when supplying `nativeSize` or `resolution` to infer the closest shape. Dimensions accept `x`, `X` and `×` with optional spaces. Choose `1254x1254`, `1536x1024`, `1024x1536`, `1448x1086`, `1086x1448`, `1672x941` or `941x1672`.
+- `aspectRatio` is an optional composition hint for stills. Choose `auto`, `1:1`, `16:9`, `9:16`, `4:3`, `3:4`, `3:2`, `2:3` or a custom `W:H` such as `21:9`. If omitted, a local delivery size can supply a shape hint. Use `auto` to leave the framing up to GPT.
 - Attach up to five PNG, JPEG or WebP references, at most 12 MiB each and 24 MiB combined. Use one `referenceRoles` entry per input. Share `character`, `style`, `palette` and `avoid` between edits.
 - Choose `background: "transparent"` or `alpha: true` for transparency. With a reference, `cutout: "subject"` requests clean edges and `"shadow"` asks GPT to preserve a contact shadow. The receipt distinguishes an alpha channel from actual transparent pixels. Inspect fine hair and translucent edges visually.
 - For a separate delivery, choose `resolution` in pixels, `fit` of `contain`, `cover` or `stretch`, and `output_format` of `png`, `jpeg` or `webp` with matching extension. The filename determines the format if omitted. JPEG cannot preserve alpha. Optional `trim` removes fully transparent margins. `export_quality` and `maxBytes` control the local encoder. The source PNG is retained even if export fails.
 - `gpt_image_convert` takes `inputs` (up to 16), `outDir` and `format`. Choose `size` or `preset`. Options include `fit`, `quality`, `background`, `maxBytes` and either `trim` or `centerAlpha`. Re-encoding strips source metadata.
 
-### Request native pixels and verify the result
+### What the subscription controls
+
+The service picks the model, quality and source dimensions. In a paired test, a 3840 × 2160 WebP request returned 1672 × 941 PNG via the subscription and the requested WebP via the separate OpenAI Images API. This plugin uses the subscription. It never falls back to API billing. GIF frame count and timing worked in our tests. Frame dimensions were selected by the service. Always check the returned file.
 
 ```json
 {
   "prompt": "A watercolor harbor at dawn",
-  "size": "1672x941",
-  "nativeSize": "3840x2160",
-  "nativeQuality": "high",
-  "model": "gpt-image-2.6-sunburst",
+  "aspectRatio": "16:9",
   "requireNative": true,
   "out": "harbor.png"
 }
 ```
 
-The subscription service decides which model, size and quality it returns. In tests, a 3840 × 2160 Sunburst request returned 1672 × 941, medium quality, labeled `gpt-image-2-codex`. That label does not identify a particular 2.6 variant. A local 4K export is always labeled as a conversion.
-
-`nativeSize` overrides the shape hint. Both edges must be multiples of 16, at most 3840 pixels, aspect ratio up to 3:1, with 655,360 to 8,294,400 pixels in total. `nativeQuality` accepts low, medium, high, xhigh or max. Model hints include `gpt-image-2`, `gpt-image-2.6` and its `-sunburst` and `-flare` variants. Omit the model if you care only about pixels. With `requireNative`, unmet or unconfirmed requirements set `nativeSatisfied` to false. The actual source stays on disk and no conversion or retry follows.
+`requireNative` checks the source before conversion or redraw. A still ratio allows 1% for rounding. If strict requirements fail, the original stays on disk. Use a separate export for exact delivery dimensions. Existing manifests and journals can still be read. Older non-strict model, quality, complexity and native size hints are omitted with a warning. A strict legacy job can reuse a matching source, but a new unsupported submission is blocked before spending quota. Explicitly configured compatible proxies retain their legacy options.
 
 ### Review existing work
 
@@ -122,7 +121,7 @@ Save this private manifest as `weather.json`. Named presets can hold character, 
 
 ```json
 {
-  "defaults": { "size": "1254x1254", "style": "cut paper", "palette": ["blue", "cream"] },
+  "defaults": { "aspectRatio": "1:1", "style": "cut paper", "palette": ["blue", "cream"] },
   "presets": { "boat": { "images": ["boat.png"], "referenceRoles": ["Preserve the boat and name"] } },
   "jobs": [
     { "id": "rain", "preset": "boat", "prompt": "A rainy crossing", "out": "rain.png" },

@@ -90,6 +90,75 @@ const rows = (r: Result) =>
     failureKind?: string
   }[]
 
+test("subscription restores legacy receipts, holds pending strict work and keeps aspect ratios distinct", async () => {
+  const legacy = strict(0)
+  const file = path.join(dir, legacy.out)
+  await fs.writeFile(file, PNG_BUFFER)
+  const db = await openStore(digest(JSON.stringify([dir, batch])), { batchStateDir })
+  try {
+    db.claim(3)
+    const key = digest(
+      JSON.stringify([
+        "direct",
+        "gpt-image-2",
+        legacy.prompt,
+        legacy.size,
+        "opaque",
+        null,
+        null,
+        [],
+        { nativeSize: legacy.nativeSize, requireNative: true },
+      ]),
+    )
+    db.complete(db.start(legacy.id, key), file, digest(PNG_BUFFER), 1, 1, false)
+  } finally {
+    db.close()
+  }
+  const config = { batchStateDir }
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body))
+    requests.push(body)
+    return replies(body)
+  }) as typeof fetch
+  const tool = createBatchTool(
+    createImagegenTool(config, async () => ({ type: "oauth", access: "offline" })),
+    config,
+  )
+  const job = { id: "ratio", out: "new.png", prompt: "test", aspectRatio: "4:5" }
+  const manifest = "old.json"
+  await fs.writeFile(path.join(dir, manifest), JSON.stringify([legacy, strict(1), job]))
+  const result = await tool.execute({ batch, manifest, maxCalls: 3 }, dir)
+  expect(rows(result).map((r) => r.state)).toEqual(["reused", "held", "done"])
+  expect(rows(result)[1].reason).toContain("Subscriptions cannot")
+  expect(requests).toEqual([{ background: "opaque", prompt: "test Use a 4:5 aspect ratio." }])
+  expect((await tool.execute({ batch, manifest, maxCalls: 3 }, dir)).metadata.calls).toBe(0)
+  expect((await tool.execute({ batch, jobs: [{ ...job, aspectRatio: "16:9" }] }, dir)).metadata.calls).toBe(1)
+  expect(requests[1].prompt).toContain("16:9")
+  const plain = { id: job.id, prompt: job.prompt, out: job.out }
+  const run = async (overrides: Record<string, string>) =>
+    (await tool.execute({ batch, jobs: [{ ...plain, ...overrides }] }, dir)).metadata.calls
+  expect(await run({ size: "1672x941" })).toBe(0)
+  expect(await run({ aspectRatio: "32:18" })).toBe(0)
+  expect(await run({ aspectRatio: "7:3" })).toBe(1)
+  expect(await run({ aspectRatio: "21:9" })).toBe(0)
+  expect(await run({})).toBe(1)
+  expect(await run({ aspectRatio: "auto" })).toBe(0)
+  expect(requests[3].prompt).toBe("test")
+  const inherited = {
+    batch,
+    defaults: { size: "1254x1254" },
+    presets: { wide: { aspectRatio: "16:9" } },
+    jobs: [{ ...plain, preset: "wide" }],
+  }
+  expect((await tool.execute(inherited, dir)).metadata.calls).toBe(0)
+  expect(
+    (await tool.execute({ ...inherited, jobs: [{ ...plain, preset: "wide", aspectRatio: "4:5" }] }, dir)).metadata
+      .calls,
+  ).toBe(0)
+  expect(
+    (await tool.execute({ ...inherited, jobs: [{ ...plain, preset: "wide", size: "1672x941" }] }, dir)).metadata.calls,
+  ).toBe(0)
+})
 test("strict groups fail independently and policy-held work cannot steal the remaining budget", async () => {
   const other = (n: number) => ({ ...strict(n), nativeQuality: "high" })
   const req = { batch, jobs: [strict(1), strict(2), other(3), other(4), ordinary(5), ordinary(6)], maxCalls: 4 }

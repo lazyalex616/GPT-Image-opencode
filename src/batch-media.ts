@@ -5,6 +5,7 @@ import type { Job } from "./batch-manifest"
 import { type Details, digest, type Point, type Store } from "./batch-store"
 import { type EngineOptions, invoke, runEngine } from "./engine"
 import type { ImagegenTool } from "./imagegen"
+import { compositionKey, matchesRatio } from "./size"
 import type { HostAccess } from "./types"
 
 export type Animation = ReturnType<typeof createAnimationTool>
@@ -36,11 +37,14 @@ export function requestIdentity(
   rework?: string,
 ) {
   const gif = isGif(job.out)
+  const shape = gif
+    ? "gif"
+    : (job.size ?? (route === "direct" ? compositionKey(job.aspectRatio) : (job.aspectRatio ?? "auto")))
   const common = [
     route,
     job.model ?? "gpt-image-2",
     brief,
-    gif ? "gif" : job.size,
+    shape,
     background,
     job.parent?.id,
     job.parent?.revision,
@@ -77,7 +81,7 @@ export function requestIdentity(
       hashes.length > 0,
       background,
       job.model,
-      job.nativeSize ?? (gif ? null : job.size),
+      job.nativeSize ?? (gif ? null : shape),
       job.nativeQuality,
       job.complexity,
       gif ? timing(job) : null,
@@ -98,6 +102,7 @@ export function accepted(job: Job, asset: Evidence) {
   const gif = isGif(job.out)
   const size = job.nativeSize ?? (gif ? null : job.size)
   if (size && size !== `${asset.width}x${asset.height}`) return false
+  if (!gif && !matchesRatio(job.aspectRatio, asset.width, asset.height)) return false
   if (job.nativeQuality && asset.quality !== job.nativeQuality) return false
   if (job.model && asset.reportedModel !== job.model) return false
   if (asset.metadataConflict || job.complexity) return false

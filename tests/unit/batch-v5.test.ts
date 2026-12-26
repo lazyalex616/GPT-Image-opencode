@@ -544,7 +544,7 @@ test("a merged target size supplies the composition hint and shares explicit-siz
   expect((await tool.execute({ ...a, jobs: [{ ...item, size: "1672x941" }] }, dir)).metadata.calls).toBe(0)
   expect((await tool.execute(b, dir)).metadata.calls).toBe(1)
   expect((await tool.execute({ ...b, jobs: [{ ...b.jobs[0], size: "1024x1536" }] }, dir)).metadata.calls).toBe(0)
-  await expect(tool.execute({ batch, jobs: [item] }, dir)).rejects.toThrow("size is missing")
+  expect((await tool.execute({ batch, jobs: [item] }, dir)).metadata.calls).toBe(1)
 })
 
 test("an ambiguous earlier segment stays visible after completing later entries", async () => {

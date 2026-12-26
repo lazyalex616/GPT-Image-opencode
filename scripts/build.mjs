@@ -39,7 +39,7 @@ const build = await Bun.build({
   minify: false,
 })
 if (!build.success) throw new AggregateError(build.logs, "Plugin build failed")
-console.log(`GPT-Image-opencode ${pkg.version} (${process.platform}-${process.arch})`)
+console.log(`GPT-Image Hub ${pkg.version} (${process.platform}-${process.arch})`)
 
 // Distribute the license texts of bundled code alongside the two runtime files.
 const notices = []

@@ -1,8 +1,8 @@
 import { z } from "zod"
 import { digest, type Progress } from "./batch-store"
 import { briefFields } from "./brief"
-import { filePath, modelHint, nativeFields } from "./options"
-import { deliverySize, dimensions, type ImageSize, inferSize, sizeHint } from "./size"
+import { filePath, modelHint, nativeFields, proxyHints } from "./options"
+import { aspectRatio, deliverySize, dimensions, inferSize, sizeHint } from "./size"
 import { validationMessage } from "./validation"
 
 // Names are opaque database keys, not path components. Keep them byte-for-byte stable.
@@ -18,7 +18,7 @@ const revision = z.int().positive()
 const output = filePath.regex(/\.(png|webp|jpe?g)$/i)
 const format = {
   trim: z.boolean().optional(),
-  output_format: z.enum(["png", "jpeg", "webp"]).optional(),
+  output_format: z.enum(["png", "jpeg", "webp"]).optional().describe("Local export format. Source PNG is preserved."),
   fit: z.enum(["contain", "cover", "stretch"]).optional(),
   export_quality: z.int().min(1).max(100).optional(),
   maxBytes: z.int().min(1).max(67108864).optional(),
@@ -33,11 +33,12 @@ const defaults = z.strictObject({
   complexity: z.enum(["low", "medium", "high"]).optional(),
   frame_count: z.int().min(2).max(16).optional(),
   frame_duration_ms: z.int().min(20).max(2000).optional(),
+  aspectRatio,
   size: sizeHint.optional(),
   background: z.enum(["opaque", "transparent"]).optional(),
   alpha: z.boolean().optional(),
   images: z.array(filePath).max(5).optional(),
-  resolution: deliverySize.optional(),
+  resolution: deliverySize.optional().describe("Exact local export size in pixels."),
 })
 const jobSchema = defaults.extend({
   id: name,
@@ -53,11 +54,9 @@ const jobSchema = defaults.extend({
     .describe("Previously completed revision. Prepended to references."),
   exports: z.array(extra).max(8).optional(),
 })
+const presetName = name.refine((n) => !["__proto__", "constructor", "prototype"].includes(n))
 const presets = z
-  .record(
-    name.refine((n) => !["__proto__", "constructor", "prototype"].includes(n)),
-    defaults,
-  )
+  .record(presetName, defaults)
   .refine((v) => Object.keys(v).length <= 100, {
     error: (issue) => `Received ${Object.keys(issue.input as object).length} presets (maximum 100)`,
   })
@@ -143,8 +142,20 @@ export const schema = z.strictObject({
     .describe("Restore or reconcile using the original PNG/GIF format. Overview requires PNG."),
   cols: z.int().min(1).max(16).optional(),
 })
+// Parse old manifests with the complete schema before computing the plan hash.
+// Newly registered tools advertise only settings honored by their connection.
+const hidden = { ...proxyHints, size: true } as const
+const publicDefaults = defaults.omit(hidden)
+export const subscriptionSchema = schema.extend({
+  jobs: z.array(jobSchema.omit(hidden)).min(1).max(100).optional(),
+  defaults: publicDefaults.optional(),
+  presets: z
+    .record(presetName, publicDefaults)
+    .refine((value) => Object.keys(value).length <= 100)
+    .optional(),
+})
 export type Input = z.infer<typeof schema>
-export type Job = z.infer<typeof jobSchema> & { size: ImageSize; editGif?: string }
+export type Job = z.infer<typeof jobSchema> & { editGif?: string }
 export type Export = z.infer<typeof extra>
 export type Plan = {
   jobs: Job[]
@@ -251,15 +262,22 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
     labels.push(label)
     const preset = job.preset ? input.presets?.[job.preset] : undefined
     const inherited = { ...input.defaults, ...preset }
+    if (preset?.aspectRatio && !preset.size) delete inherited.size
+    if (preset?.size && !preset.aspectRatio) delete inherited.aspectRatio
     if (preset?.alpha != null && preset.background == null) delete inherited.background
     if (preset?.background != null && preset.alpha == null) delete inherited.alpha
     const merged = { ...inherited, ...job }
+    if (job.aspectRatio && !job.size) delete merged.size
+    if (job.size && !job.aspectRatio) delete merged.aspectRatio
+    if (merged.aspectRatio && (merged.size || merged.nativeSize))
+      throw new Error(`${label}. Choose aspectRatio or legacy dimensions.`)
     if (job.alpha != null && job.background == null) delete merged.background
     if (job.background != null && job.alpha == null) delete merged.alpha
     if (/\.gif$/i.test(job.out)) {
       if (merged.nativeSize && !merged.nativeSize.split("x").every((v) => Number(v) >= 16 && Number(v) <= 2048))
         throw new Error(`${label}.nativeSize: GIF edges must be 16–2048 pixels`)
       if (
+        (merged.aspectRatio && merged.aspectRatio !== "auto") ||
         merged.output_format ||
         merged.fit ||
         merged.trim ||
@@ -270,20 +288,17 @@ export function segment(args: Input, previous: Progress | undefined, source?: { 
         merged.cutout
       )
         throw new Error(`${label}. Native GIF jobs cannot use still image delivery options or cutouts.`)
+      delete merged.aspectRatio
       merged.size ??= "1254x1254"
     } else if (!nativeFields.nativeSize.safeParse(merged.nativeSize).success) {
       throw new Error(`${label}.nativeSize is outside the still-image size limits`)
     } else if (merged.frame_count || merged.frame_duration_ms || merged.motion) {
       throw new Error(`${label}. Frame and motion settings require a GIF job.`)
     }
-    merged.size ??= inferSize(merged.nativeSize ?? merged.resolution)
-    if (!merged.size)
-      throw new Error(
-        `${label}.size is missing. Provide size, nativeSize or resolution in this job, preset or defaults.`,
-      )
+    if (!merged.aspectRatio) merged.size ??= inferSize(merged.nativeSize ?? merged.resolution)
     if (merged.requireNative && merged.resolution && merged.resolution !== (merged.nativeSize ?? merged.size))
       throw new Error(`${label}.resolution conflicts with requireNative`)
-    return { ...merged, size: merged.size }
+    return merged
   })
   const submitted = same ? previous.submitted : 0
   const budget = Math.min(args.budget ?? (same ? previous.budget : 10000), maxTotalRequests)
