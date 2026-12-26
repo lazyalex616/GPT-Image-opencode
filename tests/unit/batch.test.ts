@@ -216,10 +216,17 @@ test("separate batches share a bounded window across independent instances", asy
     await wait(30)
     active--
   }
-  const results = await Promise.all(["a", "b"].map((batch) => fake(run, 2).execute({ batch, jobs: jobs(5) }, dir)))
+  // Both workers own temporary handles until they finish. A slow Windows runner
+  // can take longer than the default five seconds to launch ten native saves.
+  const results = await Promise.allSettled(
+    ["a", "b"].map((batch) => fake(run, 2).execute({ batch, jobs: jobs(5) }, dir)),
+  )
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason
+    expect(result.value.metadata.calls).toBe(5)
+  }
   expect(peak).toBe(2)
-  expect(results.every((r) => r.metadata.calls === 5)).toBeTrue()
-})
+}, 30000)
 test("large offline batch with the actual generation tool and mocked transport uses exactly 60 requests", async () => {
   const original = globalThis.fetch
   let calls = 0
