@@ -22,7 +22,28 @@ npm test
 npm run test:package
 ```
 
-The native command and plugin must have matching versions. The JavaScript bundle includes all runtime dependencies. GitHub Actions stages Windows x64 and Linux x64/arm64 archives. Build the two macOS archives separately from the same source revision before packaging. For releases, verify the exact tested commit on main, the platform hashes, and the files within each archive. Publish via GitHub Releases. Never reuse the upstream registry publisher.
+The native command and plugin must have matching versions. The JavaScript bundle includes all runtime dependencies. The [release workflow](.github/workflows/release.yml) builds all six platforms on GitHub-hosted runners. Never reuse the upstream registry publisher.
+
+## Desktop and release builds
+
+Install the [Tauri 2 platform prerequisites](https://v2.tauri.app/start/prerequisites/) for local development. After the root build and `npm run build:hub`, run the following from the repository root.
+
+```sh
+npm ci --prefix desktop/app
+npm test --prefix desktop/app
+node --test scripts/release-assets.test.mjs
+node scripts/stage-desktop.mjs
+cd desktop/app
+npm run tauri -- build --ci --no-bundle -- --locked
+cargo test --manifest-path src-tauri/Cargo.toml --locked --release
+```
+
+The staging step copies the tested tools and notices beside the desktop project. It checks the Rust host, Node CPU and version before bundling. Run `npm run tauri -- dev` inside `desktop/app` after staging to work on the UI.
+
+1. Update the version across the root, npm distribution, native crates, desktop project and lockfiles. Keep the Windows assembly and plugin health check in sync.
+2. Choose **Build and release** under Actions and clear **publish** for a rehearsal. Feature branches always run without publishing. Apple Silicon uses the hosted macOS 26 image by default. A manual dispatch can also select the hosted macOS 15 image if the queue is full. Each native runner builds its own CLI, plugin and installers. Downloads stay under the run for ten days.
+3. Push the matching stable tag (for example `v1.1.0`) or dispatch from main with **publish** enabled. The release job requires all six verified platform folders and exactly 24 files. It rechecks SHA256 before upload, compares GitHub digests, then publishes one draft as latest. Existing releases are protected. Inspect a partial draft and its checksums before retrying a failed upload.
+4. Sign only in trusted release builds. Set both `WINDOWS_CERTIFICATE` (base64 PFX) and `WINDOWS_CERTIFICATE_PASSWORD` as Actions secrets. For Developer ID signing and notarization set `APPLE_CERTIFICATE` (base64 P12), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` (app-specific password) and `APPLE_TEAM_ID`. Omit all values for unsigned Windows and ad-hoc macOS tests. Partial signing configuration fails the build.
 
 For manually authorized live acceptance, set OPENCODE_MODEL to a vision-capable provider/model, optionally set OPENCODE_BIN to the path to the native OpenCode 2 CLI, then use npm run test:e2e. This makes two generation requests if the agent follows the instructions, uses your active login and creates archived sessions. The generated test files stay in a disposable working directory for visual review. CI never does this.
 
@@ -40,7 +61,7 @@ Use the npm pack file list and preserve POSIX permissions in the final tarball. 
 
 The cloud Mac automation checks new or updated pull requests and pushes to the default branch. Compare the tested SHA to the PR head or push commit. Check the actual Darwin architecture, exit codes, test counts, skipped tests and clean working tree. The bot's PR comment must match its run log. A successful trigger alone does not verify a build. Pushes report privately.
 
-The normal cloud Mac is Apple silicon. An arm64 pass does not establish Intel compatibility. For a release, run the checks above on each target architecture, including an x64 runtime for Intel. Set up Python 3.12 with `python/requirements.txt`, run `python -I -B python/test_sprite_gif.py -v` and execute the package tests with the built engine. Use a matching Node runtime and verify the executable architecture before staging a Mac archive.
+For optional independent checks, the normal cloud Mac is Apple silicon. The two GitHub-hosted release jobs run each architecture natively. An arm64 pass does not establish Intel compatibility. For a release, run the checks above on each target architecture, including an x64 runtime for Intel. Set up Python 3.12 with `python/requirements.txt`, run `python -I -B python/test_sprite_gif.py -v` and execute the package tests with the built engine. Use a matching Node runtime and verify the executable architecture before staging a Mac archive.
 
 ```sh
 set -eu

@@ -1,5 +1,6 @@
 // Each release loads its own sibling executable and optional animation helper.
 const releases = {
+  "win32-arm64": () => import("./win32-arm64/dist/index.js"),
   "win32-x64": () => import("./win32-x64/dist/index.js"),
   "linux-x64": () => import("./linux-x64/dist/index.js"),
   "linux-arm64": () => import("./linux-arm64/dist/index.js"),

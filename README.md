@@ -8,6 +8,8 @@ Generate and edit images in OpenCode using your ChatGPT subscription. Keep the o
 
 This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). The OpenCode adapters are TypeScript. A bundled Rust executable handles decoding, validation, saving and export. No local AI model or GPU is required.
 
+**1.1.0** adds a [desktop manager](desktop/README.md) for Windows, macOS and Linux on both Intel/AMD x64 and ARM64. Switch between light, dark and system appearance. The original Windows portable manager remains available.
+
 **1.0.2** starts each scan with no agents selected. Choose the clients you want to install or update. Hub excludes Codex and ChatGPT from deployment. Other agents can still use your ChatGPT subscription through the official Codex client. [Upgrading a shared installation](hub/README.md#upgrading-from-101-or-earlier)
 
 **1.0.1** keeps Hub reference images in memory. Interrupting a request while waiting for Codex no longer leaves a reference copy or an empty output file. Update the [Hub CLI](hub/README.md) along with the plugin.
@@ -16,15 +18,17 @@ This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](htt
 
 ## Agent manager
 
-Use the [Windows manager](desktop/README.md) to sign in with ChatGPT through Codex, configure an optional OpenAI project key, and deploy the [shared Skill and CLI](hub/README.md) to the agents you select. Check usage in the manager and ask your agent to create the image. You can close the manager after deployment. Build the manager with `npm run build:hub`. Existing OpenCode installations keep their five tools and login.
+Choose an installer for your operating system and CPU in [Releases](https://github.com/lazyalex616/GPT-Image-opencode/releases/latest). Use EXE or MSI on Windows, DMG on macOS, and DEB, RPM or AppImage on Linux. The ZIP on Windows contains the original manager. The Hub tarballs contain the portable CLI.
+
+Open **Accounts** and check your ChatGPT login. In **Agents**, choose the clients you want and install the [shared Skill and CLI](hub/README.md). Then close the manager and ask your agent for an image. The separate OpenCode plugin keeps its own five tools and login.
 
 ## Install
 
-For npm, add `gpt-image-opencode@latest` to the OpenCode 2 `plugins` array. The [npm package](https://www.npmjs.com/package/gpt-image-opencode) includes all five platform builds. Follow step 3 for login. Use just one registration per host.
+For npm, add `gpt-image-opencode@latest` to the OpenCode 2 `plugins` array. The [npm package](https://www.npmjs.com/package/gpt-image-opencode) selects a bundled engine for your platform. Follow step 3 for login. Use just one registration per host.
 
 For a manual installation, use the following steps.
 
-1. Download the archive for your machine from Releases. Choose `win32-x64`, `linux-x64`, `linux-arm64`, `darwin-x64` or `darwin-arm64`. Check the archive against `SHA256SUMS` and unpack it into a permanent directory.
+1. Download the archive for your machine from Releases. Choose `win32-x64`, `win32-arm64`, `linux-x64`, `linux-arm64`, `darwin-x64` or `darwin-arm64`. Check the archive against `SHA256SUMS` and unpack it into a permanent directory.
 2. In your OpenCode 2 `opencode.jsonc`, replace the original `opencode-gpt-imagegen@latest` entry with the plugin below. Keep your other plugins and settings. Point `package` at the extracted `dist` directory. Remove duplicate registrations of `gpt_imagegen` and `gpt_imagegen_gif` from that configuration.
 3. In `/connect`, choose OpenAI and a Codex browser or device code login with image access. Some OpenCode versions label these methods “legacy”. Token sharing alone does not provide this access. Reload OpenCode and check `opencode plugin list` for `gpt-image-opencode`.
 

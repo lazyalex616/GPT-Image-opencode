@@ -6,6 +6,8 @@
 
 [下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
 
+**1.1.0** 新增[跨平台桌面管理器](desktop/README.md)，支持 Windows、macOS 和 Linux 的 x64 与 ARM64。界面可跟随系统，或手动切换浅色和深色。原版 Windows 便携管理器仍然保留。
+
 **1.0.2** 每次扫描后都默认不勾选任何客户端。Codex 和 ChatGPT 不再作为部署目标，其他 Agent 仍可通过官方 Codex 客户端使用 ChatGPT 订阅。
 
 **1.0.1** 让 Hub 在内存中处理参考图。等待 Codex 返回结果时强制结束进程，也不会留下参考图副本或空的输出文件。请同时更新插件和 [Hub CLI](hub/README.md)。
@@ -14,11 +16,13 @@
 
 ## Agent 管理器
 
-[Windows 管理器](desktop/README.md) 负责登录、配置、部署和查看用量。运行 `npm run build:hub` 构建便携包，打开 `GPT-Image-Hub-Desktop.exe`，在「账号连接」复用 Codex 的 ChatGPT 登录或填写可选的 API Key。在「Agent 部署」里勾选需要的客户端，点「安装所选」或「更新所选」，即可部署[共享 Skill 和命令行](hub/README.md)。管理器会跟随 Windows 显示语言，中文系统用简体中文，其他系统用英文。
+从[发布页](https://github.com/lazyalex616/GPT-Image-opencode/releases/latest)选对应系统和处理器的安装包。Windows 用 EXE 或 MSI，Mac 用 DMG，Linux 用 DEB、RPM 或 AppImage。Windows ZIP 保留原管理器，其他平台的 Hub 压缩包提供便携命令行工具。
 
-部署后关闭窗口，在 Agent 的新会话中说「用 GPT-Image Hub 画一张透明背景的橙色纸灯笼，保存为 lantern.png」。账号和密钥留在当前电脑。读取同一共享目录的客户端也能发现技能。使用自有技能市场的客户端可尝试「导出技能包」，按客户端要求导入 ZIP。
+打开「账号连接」检查 ChatGPT 登录，在「Agent 部署」勾选需要的客户端并安装[共享技能和命令行工具](hub/README.md)。可选的 API Key 在 Windows 使用凭据管理器保存，macOS 和 Linux 沿用环境变量 `GPT_IMAGE_HUB_API_KEY`。ChatGPT 订阅仍为默认选项，付费 API 需要另行授权。
 
-如果旧版自动升级失败，请直接打开 1.0.2 管理器，重新勾选支持的 Agent。受管电脑通过技能登记排除 Codex。其他电脑如已有 Codex 配置目录，Hub 会单独禁用这个共享技能，保留账号和其他技能。遇到同一路径的手动启用或配置冲突时，部署会停止。原有批次记录仍可读取。
+部署后关闭窗口，在 Agent 的新会话中说「用 GPT-Image Hub 画一张透明背景的橙色纸灯笼，保存为 lantern.png」。账号和密钥留在当前电脑。读取同一共享目录的客户端也能发现技能。使用自有技能市场的客户端可尝试「导出技能包」，按客户端要求导入导出的技能目录，原 Windows 便携版也能导出 ZIP。
+
+如果旧版自动升级失败，请直接打开新版管理器，重新勾选支持的 Agent。受管电脑通过技能登记排除 Codex。其他电脑如已有 Codex 配置目录，Hub 会单独禁用这个共享技能，保留账号和其他技能。遇到同一路径的手动启用或配置冲突时，部署会停止。原有批次记录仍可读取。
 
 「额度与用量」按账号实际返回显示剩余百分比和重置时间。Pro 生图会消耗共享周额度，百分比不能换算成剩余张数，详见 [OpenAI 生图说明](https://help.openai.com/en/articles/11084440-images-in-chatgpt)。本机计数仅含本版本 Hub 成功保存的图片。
 
@@ -26,11 +30,11 @@
 
 ## 安装
 
-用 npm 安装时，在 OpenCode 2 的 `plugins` 数组中添加 `gpt-image-opencode@latest`，按第 3 步登录。[npm 包](https://www.npmjs.com/package/gpt-image-opencode) 内含五个平台的程序。每台机器只保留一种加载方式。
+用 npm 安装时，在 OpenCode 2 的 `plugins` 数组中添加 `gpt-image-opencode@latest`，按第 3 步登录。[npm 包](https://www.npmjs.com/package/gpt-image-opencode) 会选择对应平台的程序。每台机器只保留一种加载方式。
 
 手动安装请按以下步骤操作。
 
-1. 从 Releases 选择 win32-x64、linux-x64、linux-arm64、darwin-x64 或 darwin-arm64，核对 SHA256SUMS 后解压到固定目录。
+1. 从 Releases 选择 win32-x64、win32-arm64、linux-x64、linux-arm64、darwin-x64 或 darwin-arm64，核对 SHA256SUMS 后解压到固定目录。
 2. 在 OpenCode 2 的 `opencode.jsonc` 中替换原来的 `opencode-gpt-imagegen@latest`，保留其余配置。若另装了注册 `gpt_imagegen_gif` 的本地插件，停用旧注册，避免同名冲突。示例路径相对于配置文件，升级时改用新版的 dist 目录。
 3. 使用支持图片接口的 OpenAI 连接。Codex browser 或 device code 登录可用，单纯的 token sharing 不满足这个插件的图片授权要求。重新加载后用 `opencode plugin list` 检查 `gpt-image-opencode`。
 4. 原生 GIF、拼图切帧和静图转换无需 Python。若要补帧，在独立环境安装 [光流依赖](python/README.md)，再在 options 中指定解释器绝对路径 `pythonPath`。配置文件只写路径，不写凭据。

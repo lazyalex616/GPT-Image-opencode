@@ -1,8 +1,275 @@
-name: Verify release candidate
+name: Build and release
 on:
+  push:
+    tags: ["v*.*.*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish from main or a matching version tag (other branches only test)
+        type: boolean
+        default: true
+      macos_arm_image:
+        description: Apple Silicon runner image
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15]
+
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && 'public' || github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  verify:
-    uses: ./.github/workflows/_checks.yml
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+            echo "::error::Tag must match v$version"; exit 1
+          fi
+          if [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+            PUBLISH=false
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { host: windows-2025, platform: win32-x64, node: x64, target: x86_64-pc-windows-msvc }
+          - { host: windows-11-arm, platform: win32-arm64, node: arm64, target: aarch64-pc-windows-msvc }
+          - { host: macos-15-intel, platform: darwin-x64, node: x64, target: x86_64-apple-darwin }
+          - host: ${{ inputs.macos_arm_image == 'macos-15' && 'macos-15' || 'macos-26' }}
+            platform: darwin-arm64
+            node: arm64
+            target: aarch64-apple-darwin
+          - { host: ubuntu-24.04, platform: linux-x64, node: x64, target: x86_64-unknown-linux-gnu }
+          - { host: ubuntu-24.04-arm, platform: linux-arm64, node: arm64, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 65
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      CARGO_INCREMENTAL: "0"
+      NO_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26"
+          architecture: ${{ matrix.node }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install Linux desktop and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev libxdo-dev librsvg2-dev patchelf rpm libarchive-tools xdg-utils file
+      - name: Set up the native Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup set default-host ${{ matrix.target }}
+          rustup toolchain install stable --no-self-update --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
+          node -e 'require("node:assert").equal(process.platform+"-"+process.arch, process.env.PLATFORM)'
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            engine/target
+            hub/target
+            desktop/app/src-tauri/target/release/deps
+            desktop/app/src-tauri/target/release/build
+            desktop/app/src-tauri/target/release/.fingerprint
+          key: desktop-v1-${{ matrix.platform }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install locked JS dependencies
+        run: |
+          npm ci --no-audit
+          npm ci --prefix desktop/app --no-audit
+      - name: Offline tests and native tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm run lint
+          npm test --prefix desktop/app
+          for crate in engine hub; do
+            cargo fmt --manifest-path "$crate/Cargo.toml" --check
+            cargo test --locked --release --manifest-path "$crate/Cargo.toml"
+          done
+          npm run build
+          npm run build:hub
+          npm test
+          npm run test:package
+          node scripts/stage-desktop.mjs "$PLATFORM"
+      - name: Build and test desktop bridge
+        working-directory: desktop/app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          npm run tauri -- build --ci --no-bundle -- --locked
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml
+      - name: Package Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ needs.plan.outputs.publish == 'true' && secrets.WINDOWS_CERTIFICATE || '' }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ needs.plan.outputs.publish == 'true' && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
+        run: ./scripts/bundle-windows.ps1
+      - name: Package macOS disk image
+        if: runner.os == 'macOS'
+        working-directory: desktop/app
+        env:
+          APPLE_CERTIFICATE: ${{ needs.plan.outputs.publish == 'true' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ needs.plan.outputs.publish == 'true' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ needs.plan.outputs.publish == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ needs.plan.outputs.publish == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ needs.plan.outputs.publish == 'true' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ needs.plan.outputs.publish == 'true' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APPLE_CERTIFICATE$APPLE_CERTIFICATE_PASSWORD$APPLE_SIGNING_IDENTITY$APPLE_ID$APPLE_PASSWORD$APPLE_TEAM_ID" ]]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            export APPLE_SIGNING_IDENTITY=-
+            echo "Ad-hoc test build. No Developer ID or notarization."
+          else
+            : "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_SIGNING_IDENTITY:?}"
+            : "${APPLE_ID:?}" "${APPLE_PASSWORD:?}" "${APPLE_TEAM_ID:?}"
+            echo "DESKTOP_SIGNED=true" >> "$GITHUB_ENV"
+          fi
+          npm run tauri -- bundle --ci --bundles dmg
+      - name: Package Linux installers
+        if: runner.os == 'Linux'
+        working-directory: desktop/app
+        run: npm run tauri -- bundle --ci --verbose --bundles deb,rpm,appimage
+      - name: Verify desktop installers
+        run: node scripts/collect-desktop.mjs
+      - name: Archive the original Windows manager
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $folder = "GPT-Image-Hub-Windows-${{ matrix.node }}"
+          $zip = "artifacts/gpt-image-hub-$env:VERSION-$env:PLATFORM.zip"
+          Compress-Archive -LiteralPath "artifacts/$folder" -DestinationPath $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/hub"
+          $env:HUB_TEST_DIR = "$env:RUNNER_TEMP/hub/$folder"
+          npm run test:hub
+      - name: Archive the portable Hub
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          archive="artifacts/gpt-image-hub-$VERSION-$PLATFORM.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "artifacts/GPT-Image-Hub-$PLATFORM" gpt-image-hub gpt-image LICENSE NOTICE.md README.md THIRD-PARTY.txt
+          export HUB_TEST_DIR="$RUNNER_TEMP/hub"
+          mkdir -p "$HUB_TEST_DIR"
+          tar -xzf "$archive" -C "$HUB_TEST_DIR"
+          npm run test:hub
+      - name: Archive OpenCode plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          COPYFILE_DISABLE=1 tar -czf "artifacts/gpt-image-opencode-$VERSION-$PLATFORM.tar.gz" dist package.json README.md README.zh-CN.md LICENSE NOTICE.md engine/README.md docs/batch-roadmap.md CONTRIBUTING.md python/README.md python/requirements.txt python/requirements-flow.txt python/test_sprite_gif.py python/sprite_gif.py
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: native-${{ matrix.platform }}
+          path: artifacts/gpt-image-*-${{ matrix.platform }}*
+          if-no-files-found: error
+          retention-days: 10
+
+  collect:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: native-*
+          path: packages
+      - run: node --test scripts/release-assets.test.mjs
+      - run: node scripts/release-assets.mjs
+      - run: cd release && sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-${{ needs.plan.outputs.version }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 10
+
+  publish:
+    needs: [plan, collect]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-${{ needs.plan.outputs.version }}
+          path: release
+      - name: Verify all assets and publish one release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum --strict --check SHA256SUMS
+          tag="v$VERSION"
+          sha=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq .sha)
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$sha" ]]
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+            [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$sha" ]]
+          fi
+          sha256sum SHA256SUMS > "$RUNNER_TEMP/expected"
+          cat SHA256SUMS >> "$RUNNER_TEMP/expected"
+          if existing=$(gh release view "$tag" --json isDraft,targetCommitish,assets 2>/dev/null); then
+            jq -e --arg sha "$sha" '.isDraft and .targetCommitish == $sha' <<<"$existing" >/dev/null || {
+              echo "::error::Refusing to modify a published release or an unrelated draft."
+              exit 1
+            }
+            jq -r '.assets[] | [(.digest|sub("^sha256:";"")),.name]|join("  ")' <<<"$existing" > "$RUNNER_TEMP/present"
+            if grep -Fxv -f "$RUNNER_TEMP/expected" "$RUNNER_TEMP/present"; then
+              echo "::error::Unexpected asset in draft. Inspect the draft before resuming."
+              exit 1
+            fi
+          else
+            gh release create "$tag" --target "$sha" --draft --title "GPT-Image Hub $VERSION" --generate-notes --notes "Desktop installers for Windows, macOS and Linux. Use the matching CPU architecture. Treat Windows or macOS builds without a verified publisher as test builds. See [installation and signing](https://github.com/$GH_REPO/blob/$tag/desktop/README.md)."
+            : > "$RUNNER_TEMP/present"
+          fi
+          # Never replace existing files. A retry uploads only missing assets from the same build.
+          mapfile -t missing < <(comm -23 <(sort "$RUNNER_TEMP/expected") <(sort "$RUNNER_TEMP/present") | cut -c 67-)
+          if (( ${#missing[@]} )); then
+            gh release upload "$tag" "${missing[@]}"
+          fi
+          gh release view "$tag" --json assets --jq '.assets[] | [(.digest|sub("^sha256:";"")),.name]|join("  ")' > "$RUNNER_TEMP/actual"
+          diff <(sort "$RUNNER_TEMP/expected") <(sort "$RUNNER_TEMP/actual")
+          gh release edit "$tag" --draft=false --latest
+          [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$sha" ]]

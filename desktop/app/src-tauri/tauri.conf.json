@@ -1,0 +1,39 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "GPT-Image Hub",
+  "version": "../package.json",
+  "identifier": "io.github.lazyalex616.gpt-image-hub",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main", "title": "GPT-Image Hub", "width": 1050, "height": 720,
+      "minWidth": 800, "minHeight": 560, "center": true, "dragDropEnabled": false
+    }],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "category": "Utility",
+    "shortDescription": "Manage GPT image tools for local agents",
+    "externalBin": ["binaries/gpt-image-hub", "binaries/gpt-image"],
+    "resources": {
+      "notices/DESKTOP-LICENSES.txt": "DESKTOP-LICENSES.txt",
+      "notices/LICENSE": "LICENSE",
+      "notices/NOTICE.md": "NOTICE.md",
+      "notices/THIRD-PARTY.txt": "THIRD-PARTY.txt"
+    },
+    "windows": {
+      "wix": { "language": "en-US" },
+      "nsis": { "languages": ["English", "SimpChinese"], "displayLanguageSelector": true }
+    },
+    "macOS": { "minimumSystemVersion": "11.0", "hardenedRuntime": true, "entitlements": "Entitlements.plist" }
+  }
+}

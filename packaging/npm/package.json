@@ -1,6 +1,6 @@
 {
   "name": "gpt-image-opencode",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "GPT-Image Hub for OpenCode with ChatGPT image generation, batch recovery and a bundled Rust engine.",
   "license": "MIT",
   "author": "Yuji Hatakeyama",
@@ -48,6 +48,7 @@
     "python/requirements.txt",
     "python/requirements-flow.txt",
     "win32-x64/dist",
+    "win32-arm64/dist",
     "linux-x64/dist",
     "linux-arm64/dist",
     "darwin-x64/dist",
