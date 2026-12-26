@@ -76,7 +76,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev libxdo-dev librsvg2-dev patchelf rpm rpm2cpio cpio xdg-utils file
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev libxdo-dev librsvg2-dev patchelf rpm libarchive-tools xdg-utils file
       - name: Set up the native Rust toolchain
         shell: bash
         run: |

@@ -140,11 +140,10 @@ function linux(work) {
   run("dpkg-deb", ["-x", deb, "deb"], work)
   const rpmDir = path.join(work, "rpm")
   mkdirSync(rpmDir)
-  run(
-    "bash",
-    ["-eo", "pipefail", "-c", 'rpm2cpio "$1" | cpio --quiet -idm --no-absolute-filenames', "extract", rpm],
-    rpmDir,
-  )
+  // Check the package digest separately, then let libarchive read the RPM
+  // directly. No partial-pipe exits when cpio reaches the archive trailer.
+  run("rpm", ["--checksig", "--nosignature", rpm])
+  run("bsdtar", ["-xf", rpm, "-C", rpmDir])
   binary(image)
   const env = { ...process.env }
   delete env.APPIMAGE_EXTRACT_AND_RUN
