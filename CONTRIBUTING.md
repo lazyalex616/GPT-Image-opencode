@@ -21,6 +21,10 @@ The native command and plugin must have matching versions. The JavaScript bundle
 
 For manually authorized live acceptance, set OPENCODE_MODEL to a vision-capable provider/model, optionally set OPENCODE_BIN to the path to the native OpenCode 2 CLI, then use npm run test:e2e. This makes two generation requests if the agent follows the instructions, uses your active login and creates archived sessions. The generated test files stay in a disposable working directory for visual review. CI never does this.
 
+## Independent subscription research
+
+See [Codex experiments](experiments/README.md) for the separate ChatGPT login check, opt-in live image probes and cross-client verification. Only the offline shared-engine test runs in CI.
+
 ## npm distribution
 
 Keep the development manifest private. Stage the three files from `packaging/npm` in a disposable build directory alongside the original LICENSE, NOTICE.md, Python requirement files and one `<platform>/dist/` folder from each verified release archive. Check the version against every platform manifest. Always use the fork's `gpt-image-opencode` name. Never publish from the source root.
