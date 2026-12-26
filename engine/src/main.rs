@@ -39,12 +39,22 @@ fn run(command: Command) -> Result<()> {
     match command {
         Command::Contact => emit(contact::create()?),
         Command::Animate => emit(animation::animate()?),
-        Command::SaveGif { out, preview } => {
-            emit(animation::gif(Path::new("-"), Some(&out), preview.preview)?)
-        }
-        Command::InspectGif { input, preview } => {
-            emit(animation::gif(&input, None, preview.preview)?)
-        }
+        Command::SaveGif { out, preview } => emit(animation::gif(
+            Path::new("-"),
+            Some(&out),
+            preview.preview,
+            true,
+        )?),
+        Command::InspectGif {
+            input,
+            preview,
+            require_motion,
+        } => emit(animation::gif(
+            &input,
+            None,
+            preview.preview,
+            require_motion,
+        )?),
         Command::GifReferences { input } => emit(animation::gif_references(&input)?),
         Command::InspectGrid { input } => emit(animation::grid::detect(
             &input::decode(&input::read(&input)?)?.oriented(),

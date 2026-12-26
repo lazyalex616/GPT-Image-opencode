@@ -4,6 +4,7 @@ import { z } from "zod"
 import { createAnimationTool } from "./animation"
 import { createBatchTool } from "./batch"
 import { createConvertTool } from "./convert"
+import { createHubTool } from "./hub"
 import { createImagegenTool } from "./imagegen"
 import { parseOptions } from "./options"
 import { ImageQueue } from "./queue"
@@ -11,7 +12,7 @@ import { createReviewTool } from "./review"
 import type { Attachment, HostAccess } from "./types"
 import { loadOpenAIAuth } from "./v2-auth"
 
-async function hostSession(context: Context, execution: ToolContext) {
+async function hostSession(context: Context, execution: ToolContext, preview = true) {
   const session = await context.session.get({ sessionID: execution.sessionID })
   const directory = session.location.directory
   const host: HostAccess = {
@@ -43,7 +44,7 @@ async function hostSession(context: Context, execution: ToolContext) {
       })
     },
   }
-  if (context.options?.preview !== false && session.model && context.model?.list) {
+  if (preview && context.options?.preview !== false && session.model && context.model?.list) {
     const selected = session.model
     try {
       const models = await context.model.list({ location: { directory } })
@@ -77,6 +78,7 @@ export const setup: Plugin["setup"] = async (context) => {
   const batch = createBatchTool(imagegen, context.options, undefined, animation)
   const review = createReviewTool(context.options, queue, { imagegen, animation, auth })
   const convert = createConvertTool(context.options, queue)
+  const hub = createHubTool(queue)
   // Use the plugin's own Zod registry so that descriptions survive host version differences.
   await context.tool.transform((editor) => {
     editor.add({
@@ -104,6 +106,7 @@ export const setup: Plugin["setup"] = async (context) => {
       ["gpt_image_review", review],
       ["gpt_imagegen_gif", animation],
       ["gpt_image_batch", batch],
+      ...(hub ? [["gpt_image_hub", hub] as const] : []),
     ] as const) {
       editor.add({
         name,
@@ -111,7 +114,7 @@ export const setup: Plugin["setup"] = async (context) => {
         input: z.toJSONSchema(tool.schema, { io: "input" }),
         options: { codemode: false },
         async execute(args, execution) {
-          const { directory, host } = await hostSession(context, execution)
+          const { directory, host } = await hostSession(context, execution, name !== "gpt_image_hub")
           const r = await tool.execute(args, directory, execution.signal, host)
           // OpenCode persists JSON values only. Missing optional fields must
           // be absent, including those nested in per-job receipts.

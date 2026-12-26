@@ -8,6 +8,12 @@
 
 **开发分支。** npm 包名沿用 `gpt-image-opencode`。当前发布版请看 [0.6.0 使用说明](https://github.com/lazyalex616/GPT-Image-opencode/blob/v0.6.0/README.zh-CN.md)。本分支精简了订阅参数。
 
+## 独立预览版
+
+[Hub 命令行和通用 Skill](hub/README.md) 可以独立于 OpenCode 使用。[Windows 小窗口](desktop/README.md) 包含图像创作、账号连接和 Agent 接入。运行 `npm run build:hub` 构建便携包，双击 `GPT-Image-Hub-Desktop.exe` 打开。已发布的 npm 包暂不包含这套程序。
+
+普通 PNG 和原生 GIF 默认使用 Codex 的 ChatGPT 登录。自动模式下，指定模型、准确像素、画质或 WebP 等要求会转到 API 预检。提交前会单独确认付费，订阅失败不会自动改走 API。原有五个工具和登录方式保持不变。
+
 ## 安装
 
 用 npm 安装时，在 OpenCode 2 的 `plugins` 数组中添加 `gpt-image-opencode@latest`，按第 3 步登录。[npm 包](https://www.npmjs.com/package/gpt-image-opencode) 内含五个平台的程序。每台机器只保留一种加载方式。

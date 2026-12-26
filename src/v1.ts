@@ -4,6 +4,7 @@ import { xdgData } from "xdg-basedir"
 import { createAnimationTool } from "./animation"
 import { createBatchTool } from "./batch"
 import { createConvertTool } from "./convert"
+import { createHubTool } from "./hub"
 import { createImagegenTool } from "./imagegen"
 import { parseOptions } from "./options"
 import { ImageQueue } from "./queue"
@@ -32,6 +33,7 @@ export const server: Plugin = async (_input, options) => {
   const batch = createBatchTool(imagegen, options, undefined, animation)
   const review = createReviewTool(options, queue, { imagegen, animation, auth })
   const convert = createConvertTool(options, queue)
+  const hub = createHubTool(queue)
   return {
     tool: {
       gpt_imagegen: {
@@ -75,6 +77,16 @@ export const server: Plugin = async (_input, options) => {
           return { output: r.message, metadata: r.metadata }
         },
       },
+      ...(hub && {
+        gpt_image_hub: {
+          description: hub.description,
+          args: hub.schema.shape,
+          async execute(input: unknown, context: ToolContext) {
+            const result = await hub.execute(input, context.directory, context.abort, hostAccess(context))
+            return { output: result.message, metadata: result.metadata }
+          },
+        },
+      }),
       ...(options?.convert === false
         ? {}
         : {

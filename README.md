@@ -10,6 +10,10 @@ This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](htt
 
 **Development branch.** The npm identifier stays `gpt-image-opencode`. For the released plugin see the [0.6.0 guide](https://github.com/lazyalex616/GPT-Image-opencode/blob/v0.6.0/README.md). This branch simplifies the controls advertised to subscription users.
 
+## Standalone preview
+
+The [Hub CLI and portable Skill](hub/README.md) can use a Codex ChatGPT login or an explicitly authorized API key. The [Windows preview](desktop/README.md) adds a small account, creation and setup window. Build them separately with `npm run build:hub`. Existing plugin installations keep their five tools and their login.
+
 ## Install
 
 For npm, add `gpt-image-opencode@latest` to the OpenCode 2 `plugins` array. The [npm package](https://www.npmjs.com/package/gpt-image-opencode) includes all five platform builds. Follow step 3 for login. Use just one registration per host.
