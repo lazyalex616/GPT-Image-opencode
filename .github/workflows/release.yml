@@ -6,8 +6,8 @@ on:
     inputs:
       route:
         type: choice
-        description: Normal release, fallback rehearsal without publishing, or isolated Mac worker
-        options: [normal, rehearse, apple-worker]
+        description: Normal, test draft (verify), forced fallback test draft (rehearse), or internal worker
+        options: [normal, verify, rehearse, apple-worker]
         default: normal
       publish:
         description: Publish from main or a matching version tag (other branches only test)
@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.route == 'apple-worker' && 'apple' || 'release' }}-${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && 'public' || github.ref }}
+  group: ${{ inputs.route == 'apple-worker' && 'apple' || inputs.route == 'verify' && 'verify' || 'release' }}-${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && 'public' || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -41,7 +41,7 @@ jobs:
         env:
           ROUTE: ${{ inputs.route }}
           IMAGE: ${{ inputs.macos_arm_image || 'macos-26' }}
-          PUBLISH: ${{ inputs.route != 'rehearse' && (github.event_name == 'push' || inputs.publish) }}
+          PUBLISH: ${{ inputs.route != 'verify' && inputs.route != 'rehearse' && (github.event_name == 'push' || inputs.publish) }}
         run: |
           set -euo pipefail
           version=$(node -p 'require("./package.json").version')
@@ -212,6 +212,7 @@ jobs:
     permissions:
       contents: read
       actions: write
+      checks: read
     outputs:
       fallback: ${{ steps.watch.outputs.fallback }}
     steps:
@@ -235,10 +236,19 @@ jobs:
           echo "$url"
           run=${url##*/}
           [[ "$run" =~ ^[0-9]+$ ]]
+          requested_cancel=false
           while true; do
             gh api "repos/$GH_REPO/actions/runs/$run" > run.json
             jq -e --arg sha "$GITHUB_SHA" '.head_sha==$sha and .event=="workflow_dispatch"' run.json >/dev/null
             [[ $(jq -r .status run.json) == completed ]] && break
+            # A runner that has executed even one step must finish on GitHub.
+            if [[ "$requested_cancel" == false && $SECONDS -ge 300 ]]; then
+              gh api "repos/$GH_REPO/actions/runs/$run/jobs" > jobs.json
+              if jq -e 'any(.jobs[]; (.name|contains("darwin-arm64")) and .status=="queued" and (.runner_id//0)==0 and (.steps|length)==0)' jobs.json; then
+                gh api -X POST "repos/$GH_REPO/actions/runs/$run/cancel" --silent
+                requested_cancel=true
+              fi
+            fi
             sleep 25
           done
           if [[ $(jq -r .conclusion run.json) == success ]]; then
@@ -246,8 +256,10 @@ jobs:
             exit 0
           fi
           gh api "repos/$GH_REPO/actions/runs/$run/jobs" > jobs.json
-          job=$(jq -er '[.jobs[]|select(.name|contains("darwin-arm64"))]|select(length==1)|.[0]|select((.runner_name//"")=="" and (.steps|length)==0)|.id' jobs.json)
-          gh api "repos/$GH_REPO/check-runs/$job/annotations" | jq -e 'any(.[]; .message|test("job was not acquired by Runner|capacity constraints";"i"))'
+          job=$(jq -er '[.jobs[]|select(.name|contains("darwin-arm64"))]|select(length==1)|.[0]|select((.runner_name//"")=="" and (.runner_id//0)==0 and (.steps|length)==0)|.id' jobs.json)
+          if [[ "$requested_cancel" != true ]]; then
+            gh api "repos/$GH_REPO/check-runs/$job/annotations" | jq -e 'any(.[]; .message|test("job was not acquired by Runner|capacity constraints";"i"))'
+          fi
           echo "fallback=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7.0.2
         if: steps.watch.outputs.fallback != 'true'
@@ -327,7 +339,9 @@ jobs:
 
   publish:
     needs: [plan, collect]
-    if: needs.plan.outputs.publish == 'true'
+    if: >-
+      always() && !cancelled() && needs.collect.result == 'success' &&
+      (needs.plan.outputs.publish == 'true' || inputs.route == 'verify' || inputs.route == 'rehearse')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -340,12 +354,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          LIVE: ${{ needs.plan.outputs.publish }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
           cd release
           sha256sum --strict --check SHA256SUMS
           tag="v$VERSION"
+          if [[ "$LIVE" != true ]]; then
+            tag="test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
           sha=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq .sha)
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$sha" ]]
@@ -376,5 +394,11 @@ jobs:
           fi
           gh release view "$tag" --json assets --jq '.assets[] | [(.digest|sub("^sha256:";"")),.name]|join("  ")' > "$RUNNER_TEMP/actual"
           diff <(sort "$RUNNER_TEMP/expected") <(sort "$RUNNER_TEMP/actual")
+          if [[ "$LIVE" != true ]]; then
+            gh release view "$tag" --json isDraft,targetCommitish | jq -e --arg sha "$sha" '.isDraft and .targetCommitish==$sha'
+            gh release delete "$tag" --yes
+            echo "Verified and removed rehearsal draft $tag"
+            exit 0
+          fi
           gh release edit "$tag" --draft=false --latest
           [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$sha" ]]
