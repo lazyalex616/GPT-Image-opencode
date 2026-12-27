@@ -47,6 +47,23 @@ The staging step copies the tested tools and notices beside the desktop project.
 
 For manually authorized live acceptance, set OPENCODE_MODEL to a vision-capable provider/model, optionally set OPENCODE_BIN to the path to the native OpenCode 2 CLI, then use npm run test:e2e. This makes two generation requests if the agent follows the instructions, uses your active login and creates archived sessions. The generated test files stay in a disposable working directory for visual review. CI never does this.
 
+## Apple Silicon capacity fallback
+
+**Build and release** starts five native jobs and dispatches a separate Apple Silicon worker at the same ref. The parent checks the exact commit. A Mac that starts work owns its result. Build failures, test failures, manual cancellations and missing packages stop publication.
+
+If no machine takes the job within five minutes, the parent cancels the unassigned worker and checks again that no steps ran. An explicit GitHub capacity cancellation also qualifies. The recovery job uses a checksum-pinned Grok Build CLI and the repository's native ARM64 macOS environment. Configure the Actions secret `GROK_BUILD_API_KEY` with access to the CLI and cloud agents. The cloud environment needs Rust stable, Node 26, Bun, Xcode tools and permission to push temporary branches on the selected repository. Renew the key before its configured expiry. No personal workstation participates.
+
+The Mac runs `scripts/cloud-apple.sh` on the requested commit. It publishes a one-use Git tree under `cursor/hub-return-<ticket>` with only the DMG, portable CLI, plugin and a checksum file. The parent compares the commit with the authenticated CLI receipt, checks the source parent, ticket, inventory and SHA256s, then retires the ref with a lease. The temporary branch is visible in public repositories. No signing credentials go to the cloud agent. If Developer ID signing is configured, a production build stops on unavailable GitHub capacity instead of silently switching to ad-hoc signatures.
+
+| Manual route | Behavior                                                                                            |
+| ------------ | --------------------------------------------------------------------------------------------------- |
+| normal       | Try GitHub first. Clear **publish** for artifacts only.                                             |
+| verify       | Use normal routing. Upload to a unique draft, compare all GitHub digests and remove the test draft. |
+| rehearse     | Simulate missing GitHub capacity and test Grok with the same draft checks.                          |
+| apple-worker | Internal child job. Only builds the Apple Silicon artifact.                                         |
+
+To investigate a failure, inspect the child run or the cloud job ID in the parent log. Rerun failed jobs after correcting credentials or availability. Do not upload replacement files by hand.
+
 ## Independent subscription research
 
 See [Codex experiments](experiments/README.md) for the separate ChatGPT login check, opt-in live image probes and cross-client verification. Only the offline shared-engine test runs in CI.

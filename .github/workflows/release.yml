@@ -4,6 +4,11 @@ on:
     tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
+      route:
+        type: choice
+        description: Normal, test draft (verify), forced fallback test draft (rehearse), or internal worker
+        options: [normal, verify, rehearse, apple-worker]
+        default: normal
       publish:
         description: Publish from main or a matching version tag (other branches only test)
         type: boolean
@@ -18,13 +23,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && 'public' || github.ref }}
+  group: ${{ inputs.route == 'apple-worker' && 'apple' || inputs.route == 'verify' && 'verify' || 'release' }}-${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && 'public' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
       version: ${{ steps.plan.outputs.version }}
       publish: ${{ steps.plan.outputs.publish }}
     steps:
@@ -33,7 +39,9 @@ jobs:
           persist-credentials: false
       - id: plan
         env:
-          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+          ROUTE: ${{ inputs.route }}
+          IMAGE: ${{ inputs.macos_arm_image || 'macos-26' }}
+          PUBLISH: ${{ inputs.route != 'verify' && inputs.route != 'rehearse' && (github.event_name == 'push' || inputs.publish) }}
         run: |
           set -euo pipefail
           version=$(node -p 'require("./package.json").version')
@@ -44,6 +52,12 @@ jobs:
           if [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
             PUBLISH=false
           fi
+          if [[ "$ROUTE" == apple-worker ]]; then
+            [[ "$IMAGE" == macos-15 || "$IMAGE" == macos-26 ]]
+            echo "matrix=[{\"host\":\"$IMAGE\",\"platform\":\"darwin-arm64\",\"node\":\"arm64\",\"target\":\"aarch64-apple-darwin\"}]" >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix=[{"host":"windows-2025","platform":"win32-x64","node":"x64","target":"x86_64-pc-windows-msvc"},{"host":"windows-11-arm","platform":"win32-arm64","node":"arm64","target":"aarch64-pc-windows-msvc"},{"host":"macos-15-intel","platform":"darwin-x64","node":"x64","target":"x86_64-apple-darwin"},{"host":"ubuntu-24.04","platform":"linux-x64","node":"x64","target":"x86_64-unknown-linux-gnu"},{"host":"ubuntu-24.04-arm","platform":"linux-arm64","node":"arm64","target":"aarch64-unknown-linux-gnu"}]' >> "$GITHUB_OUTPUT"
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
 
@@ -52,16 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { host: windows-2025, platform: win32-x64, node: x64, target: x86_64-pc-windows-msvc }
-          - { host: windows-11-arm, platform: win32-arm64, node: arm64, target: aarch64-pc-windows-msvc }
-          - { host: macos-15-intel, platform: darwin-x64, node: x64, target: x86_64-apple-darwin }
-          - host: ${{ inputs.macos_arm_image == 'macos-15' && 'macos-15' || 'macos-26' }}
-            platform: darwin-arm64
-            node: arm64
-            target: aarch64-apple-darwin
-          - { host: ubuntu-24.04, platform: linux-x64, node: x64, target: x86_64-unknown-linux-gnu }
-          - { host: ubuntu-24.04-arm, platform: linux-arm64, node: arm64, target: aarch64-unknown-linux-gnu }
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.host }}
     timeout-minutes: 65
     env:
@@ -199,8 +204,120 @@ jobs:
           if-no-files-found: error
           retention-days: 10
 
+  apple:
+    if: inputs.route != 'apple-worker'
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    permissions:
+      contents: read
+      actions: write
+      checks: read
+    outputs:
+      fallback: ${{ steps.watch.outputs.fallback }}
+    steps:
+      - name: Try GitHub Apple Silicon first
+        id: watch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE: ${{ inputs.macos_arm_image || 'macos-26' }}
+          REHEARSE: ${{ inputs.route == 'rehearse' }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+        run: |
+          set -euo pipefail
+          if [[ "$REHEARSE" == true ]]; then
+            echo "Forced no-runner rehearsal"
+            echo "fallback=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          url=$(gh workflow run release.yml --ref "$GITHUB_REF_NAME" -f route=apple-worker -f publish="$PUBLISH" -f macos_arm_image="$IMAGE")
+          echo "$url"
+          run=${url##*/}
+          [[ "$run" =~ ^[0-9]+$ ]]
+          requested_cancel=false
+          while true; do
+            gh api "repos/$GH_REPO/actions/runs/$run" > run.json
+            jq -e --arg sha "$GITHUB_SHA" '.head_sha==$sha and .event=="workflow_dispatch"' run.json >/dev/null
+            [[ $(jq -r .status run.json) == completed ]] && break
+            # A runner that has executed even one step must finish on GitHub.
+            if [[ "$requested_cancel" == false && $SECONDS -ge 300 ]]; then
+              gh api "repos/$GH_REPO/actions/runs/$run/jobs" > jobs.json
+              if jq -e 'any(.jobs[]; (.name|contains("darwin-arm64")) and .status=="queued" and (.runner_id//0)==0 and (.steps|length)==0)' jobs.json; then
+                gh api -X POST "repos/$GH_REPO/actions/runs/$run/cancel" --silent
+                requested_cancel=true
+              fi
+            fi
+            sleep 25
+          done
+          if [[ $(jq -r .conclusion run.json) == success ]]; then
+            gh run download "$run" --name native-darwin-arm64 --dir apple
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/actions/runs/$run/jobs" > jobs.json
+          job=$(jq -er '[.jobs[]|select(.name|contains("darwin-arm64"))]|select(length==1)|.[0]|select((.runner_name//"")=="" and (.runner_id//0)==0 and (.steps|length)==0)|.id' jobs.json)
+          if [[ "$requested_cancel" != true ]]; then
+            gh api "repos/$GH_REPO/check-runs/$job/annotations" | jq -e 'any(.[]; .message|test("job was not acquired by Runner|capacity constraints";"i"))'
+          fi
+          echo "fallback=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7.0.2
+        if: steps.watch.outputs.fallback != 'true'
+        with:
+          name: native-darwin-arm64
+          path: apple/*
+          if-no-files-found: error
+
+  grok:
+    if: needs.apple.outputs.fallback == 'true'
+    needs: [plan, apple]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare pinned Grok Build CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --silent --show-error --compressed https://x.ai/cli/unified/agent-host-2.0.25-linux-x86_64 -o "$RUNNER_TEMP/grok"
+          echo "beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f  $RUNNER_TEMP/grok" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/grok"
+          "$RUNNER_TEMP/grok" --version
+
+      - id: request
+        name: Run the exact revision on a native cloud Mac
+        env:
+          CURSOR_API_KEY: ${{ secrets.GROK_BUILD_API_KEY }}
+          REQUIRE_SIGNING: ${{ needs.plan.outputs.publish == 'true' && secrets.APPLE_CERTIFICATE != '' }}
+        run: |
+          test "$REQUIRE_SIGNING" != true || { echo "::error::Cannot downgrade a signed release"; exit 1; }
+          bash scripts/request-apple.sh
+      - name: Validate and retire the temporary return branch
+        env:
+          TICKET: ${{ steps.request.outputs.ticket }}
+          COMMIT: ${{ steps.request.outputs.commit }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          bash scripts/receive-apple.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: native-darwin-arm64
+          path: apple/*
+          if-no-files-found: error
+
   collect:
-    needs: [plan, build]
+    needs: [plan, build, apple, grok]
+    if: >-
+      always() && !cancelled() && needs.build.result == 'success' &&
+      needs.apple.result == 'success' &&
+      (needs.grok.result == 'success' || needs.apple.outputs.fallback != 'true')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -222,7 +339,9 @@ jobs:
 
   publish:
     needs: [plan, collect]
-    if: needs.plan.outputs.publish == 'true'
+    if: >-
+      always() && !cancelled() && needs.collect.result == 'success' &&
+      (needs.plan.outputs.publish == 'true' || inputs.route == 'verify' || inputs.route == 'rehearse')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -235,12 +354,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          LIVE: ${{ needs.plan.outputs.publish }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
           cd release
           sha256sum --strict --check SHA256SUMS
           tag="v$VERSION"
+          if [[ "$LIVE" != true ]]; then
+            tag="test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
           sha=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq .sha)
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$sha" ]]
@@ -271,5 +394,11 @@ jobs:
           fi
           gh release view "$tag" --json assets --jq '.assets[] | [(.digest|sub("^sha256:";"")),.name]|join("  ")' > "$RUNNER_TEMP/actual"
           diff <(sort "$RUNNER_TEMP/expected") <(sort "$RUNNER_TEMP/actual")
+          if [[ "$LIVE" != true ]]; then
+            gh release view "$tag" --json isDraft,targetCommitish | jq -e --arg sha "$sha" '.isDraft and .targetCommitish==$sha'
+            gh release delete "$tag" --yes
+            echo "Verified and removed rehearsal draft $tag"
+            exit 0
+          fi
           gh release edit "$tag" --draft=false --latest
           [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$sha" ]]
