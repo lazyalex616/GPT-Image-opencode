@@ -84,8 +84,10 @@ jobs:
       - name: Verify released tools with the packaged engine
         shell: bash
         run: |
+          set -eo pipefail
           if [[ "${{ matrix.platform }}" == "linux-x64" || "${{ matrix.platform }}" == "win32-x64" ]]; then
-            export GPT_IMAGE_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)' | tr -d '\r')"
+            GPT_IMAGE_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)' | tr -d '\r')"
+            export GPT_IMAGE_TEST_PYTHON
           fi
           npm run test:package
       - shell: bash

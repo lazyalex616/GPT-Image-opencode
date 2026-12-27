@@ -23,4 +23,5 @@ jobs:
       - run: npm test --prefix desktop/app
       - run: npm run build --prefix desktop/app
       - run: node --test scripts/release-assets.test.mjs
+      - run: bash scripts/test-apple-transfer.sh
       - run: cargo fmt --manifest-path desktop/app/src-tauri/Cargo.toml --check
