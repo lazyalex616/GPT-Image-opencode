@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import * as fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { createAnimationTool } from "../../src/animation"
 import { type CodexImageRequest, requestCodexImage } from "../../src/codex"
 import { createConvertTool } from "../../src/convert"
 import { writeImage } from "../../src/engine"
@@ -29,6 +30,35 @@ afterEach(async () => {
 })
 
 describe("preflight", () => {
+  test("invalid filenames and directories never submit still or GIF requests", async () => {
+    const load = mock(auth)
+    const still = createImagegenTool({}, load)
+    const animation = createAnimationTool({}, load, new ImageQueue())
+    await fs.mkdir(path.join(dir, "existing.png"))
+    for (const out of ["", " ", "\t", ".", "assets/", "cat.png/", "existing.png", ".png", "assets/.jpg", "a.txt"]) {
+      await expect(still.execute({ ...args, out }, dir)).rejects.toThrow()
+    }
+    for (const out of [".gif", "assets/.gif", "image.gif/", "assets/"]) {
+      await expect(animation.execute({ prompt: "wave", format: "gif", out }, dir)).rejects.toThrow("requires .gif")
+    }
+    expect(load).not.toHaveBeenCalled()
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+  })
+
+  test("the output bytes match each requested still extension", async () => {
+    const still = createImagegenTool({}, auth)
+    for (const out of ["cat.PNG", "cat.JPG", "cat.Jpeg", "cat.WebP"]) {
+      const result = await still.execute({ ...args, out }, dir)
+      expect(result.savedPath).toBe(path.join(dir, out))
+      const bytes = await fs.readFile(result.savedPath)
+      if (out === "cat.PNG") expect(bytes).toEqual(PNG_BUFFER)
+      else if (out === "cat.WebP") expect(bytes.toString("ascii", 8, 12)).toBe("WEBP")
+      else expect(bytes.subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]))
+      expect(await fs.readFile(result.attempts[0].path)).toEqual(PNG_BUFFER)
+    }
+    expect(globalThis.fetch).toHaveBeenCalledTimes(4)
+  })
+
   test("bad paths, oversize input and missing engine never consume a request", async () => {
     const missing = createImagegenTool({ enginePath: path.join(dir, "missing") }, auth)
     const tool = createImagegenTool({}, auth)

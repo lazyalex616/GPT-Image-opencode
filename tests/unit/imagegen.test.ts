@@ -35,6 +35,17 @@ describe("createImagegenTool", () => {
     const imagegen = createImagegenTool(undefined, loadAuth)
 
     const schema = z.toJSONSchema(imagegen.schema, { io: "input" })
+    const field = schema.properties?.out
+    if (typeof field !== "object" || !field.pattern) throw new Error("Missing output path pattern")
+    const pattern = new RegExp(field.pattern)
+    for (const out of ["cat.png", "cat.PNG", "photo.JPG", "files/photo.Jpeg", "cat.WebP"]) {
+      expect(pattern.test(out)).toBeTrue()
+      expect(imagegen.schema.shape.out.parse(out)).toBe(out)
+    }
+    for (const out of ["", " ", ".", "assets/", "cat.png/", ".png", "assets/.jpg", "cat.gif", "cat.png.txt"]) {
+      expect(pattern.test(out)).toBeFalse()
+      expect(imagegen.schema.shape.out.safeParse(out).success).toBeFalse()
+    }
 
     expect(schema).toMatchObject({
       type: "object",

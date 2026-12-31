@@ -217,6 +217,21 @@ test("rejects injected options, external inputs and cancellation without invokin
   expect(calls).not.toHaveBeenCalled()
 })
 
+test("rejects invalid output paths before normalization or invoking the Hub", async () => {
+  const { hub, calls } = fixture(async () => "unexpected")
+  for (const out of ["", " ", ".", "assets/", "bird.png/", "bird.png/.", ".png", "assets/.gif", "bird.bmp"]) {
+    await expect(hub.execute({ ...job, out, action: "generate" }, dir)).rejects.toThrow("out")
+  }
+  expect(calls).not.toHaveBeenCalled()
+})
+
+test("accepts a .JPG plan as jpeg but rejects a mismatched format before generation", async () => {
+  const { hub, calls } = fixture(async () => JSON.stringify({ ...output(true), format: "jpeg" }))
+  await hub.execute({ ...job, out: "bird.JPG", mode: "api" }, dir)
+  await expect(hub.execute({ ...job, mode: "api", action: "generate", allowApi: true }, dir)).rejects.toThrow("format")
+  expect(calls.mock.calls.map(([call]) => call.args[0])).toEqual(["plan", "plan"])
+})
+
 test("rechecks output after planning before a paid generation", async () => {
   const { hub, calls } = fixture(async () => {
     await mkdir(path.join(dir, job.out))

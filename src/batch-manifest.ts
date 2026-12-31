@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { digest, type Progress } from "./batch-store"
 import { briefFields } from "./brief"
-import { filePath, modelHint, nativeFields, proxyHints } from "./options"
+import { filePath, modelHint, nativeFields, outputPath, proxyHints, stillExtensions } from "./options"
 import { aspectRatio, deliverySize, dimensions, inferSize, sizeHint } from "./size"
 import { validationMessage } from "./validation"
 
@@ -15,7 +15,7 @@ const name = z
     "Use a nonempty name without leading/trailing whitespace, control characters or path separators",
   )
 const revision = z.int().positive()
-const output = filePath.regex(/\.(png|webp|jpe?g)$/i)
+const output = outputPath(...stillExtensions).describe("Local export filename ending in .png, .jpg, .jpeg or .webp.")
 const format = {
   trim: z.boolean().optional(),
   output_format: z.enum(["png", "jpeg", "webp"]).optional().describe("Local export format. Source PNG is preserved."),
@@ -47,7 +47,7 @@ const jobSchema = defaults.extend({
     .string()
     .max(32000)
     .refine((s) => !!s.trim()),
-  out: filePath.regex(/\.(png|webp|jpe?g|gif)$/i),
+  out: outputPath(...stillExtensions, "gif").describe("Use .png, .jpg, .jpeg or .webp for stills, .gif for animation."),
   parent: z
     .strictObject({ id: name, revision })
     .optional()
@@ -136,8 +136,7 @@ export const schema = z.strictObject({
   before: revision.optional().describe("For history of a specific ID, show revisions earlier than this number."),
   page: z.int().min(1).max(100000).optional(),
   pageSize: z.int().min(1).max(100).optional(),
-  out: filePath
-    .regex(/\.(png|gif)$/i)
+  out: outputPath("png", "gif")
     .optional()
     .describe("Restore or reconcile using the original PNG/GIF format. Overview requires PNG."),
   cols: z.int().min(1).max(16).optional(),

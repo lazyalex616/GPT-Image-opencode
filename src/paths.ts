@@ -3,6 +3,11 @@ import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import type { HostAccess } from "./types"
 
+export function outputFormat(file: string) {
+  const extension = path.extname(file).slice(1).toLowerCase()
+  return extension === "jpg" ? "jpeg" : extension
+}
+
 function localPath(input: string): void {
   // Avoid UNC/device paths, NTFS alternate streams and URLs. Also reject control
   // characters so a file name cannot create spurious lines in a tool result.

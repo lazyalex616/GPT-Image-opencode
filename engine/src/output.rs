@@ -60,6 +60,7 @@ impl Report {
 }
 
 pub(crate) fn publish(path: &Path, data: &[u8], max_version: u16) -> Result<PathBuf> {
+    ensure!(!path.is_dir(), "output must be a file");
     let parent = path
         .parent()
         .context("output must have a parent directory")?;
@@ -96,6 +97,18 @@ pub(crate) fn publish(path: &Path, data: &[u8], max_version: u16) -> Result<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_is_not_a_versioned_file_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("photos.png");
+        fs::create_dir(&out).unwrap();
+        assert!(publish(&out, b"data", 2).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(Format::from_path(&out).is_err());
+        assert!(Format::from_path(&dir.path().join("new.png/")).is_err());
+        assert!(Format::from_path(&dir.path().join("file.JPEG")).is_ok());
+    }
 
     #[test]
     fn collision_exhaustion_keeps_originals_and_removes_temp_files() {

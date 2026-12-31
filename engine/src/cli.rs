@@ -134,6 +134,7 @@ pub enum Format {
 
 impl Format {
     pub fn from_path(path: &Path) -> Result<Self> {
+        check_file_output(path)?;
         match path
             .extension()
             .and_then(|s| s.to_str())
@@ -154,6 +155,20 @@ impl Format {
             Self::Webp => "webp",
         }
     }
+}
+
+pub fn check_file_output(path: &Path) -> Result<()> {
+    // Path::extension ignores trailing separators and "." components.
+    let raw = path.to_string_lossy();
+    let leaf = raw
+        .rsplit(std::path::is_separator)
+        .next()
+        .unwrap_or_default();
+    ensure!(
+        !matches!(leaf, "" | "." | "..") && !path.is_dir(),
+        "output must be a file"
+    );
+    Ok(())
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]

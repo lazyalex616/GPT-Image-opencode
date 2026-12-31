@@ -168,6 +168,17 @@ class AnimationTest(unittest.TestCase):
         exact = animate(dict(req, maxBytes=good["bytes"]))
         self.assertEqual(exact["bytes"], good["bytes"])
 
+    def test_file_outputs_reject_directories_before_encoding(self):
+        folder = self.dir / "existing.GIF"
+        folder.mkdir()
+        missing = self.dir / "missing.gif"
+        for out in (str(folder), str(missing) + "/", str(missing) + "/."):
+            with self.subTest(out=out), self.assertRaisesRegex(Invalid, "output must be a file"):
+                animate(dict(self.req, out=out))
+        self.assertTrue(folder.is_dir())
+        self.assertFalse((self.dir / "existing-v2.GIF").exists())
+        self.assertFalse(missing.exists())
+
     def test_png_exports_are_lossless_and_versioned(self):
         req = self.native_sample()
         native, _ = read_frames(req["sourceGif"])

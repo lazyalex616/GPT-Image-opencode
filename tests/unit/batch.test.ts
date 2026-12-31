@@ -45,6 +45,19 @@ function fake(onCall?: (prompt: string, images: string[], signal?: AbortSignal) 
   return createBatchTool(imagegen, { batchStateDir, concurrency })
 }
 
+test("rejects extension-only batch destinations before starting the first image", async () => {
+  let calls = 0
+  const tool = fake(async () => {
+    calls++
+  })
+  for (const invalid of [{ out: ".gif" }, { out: "assets/.webp" }, { exports: [{ out: ".jpg" }] }]) {
+    await expect(tool.execute({ batch: "bad-path", jobs: [make(0), { ...make(1), ...invalid }] }, dir)).rejects.toThrow(
+      "out",
+    )
+  }
+  expect(calls).toBe(0)
+})
+
 test("schema supports 100 jobs and execution verifies all permissions before the pilot", async () => {
   const tool = fake()
   expect(z.toJSONSchema(tool.schema, { io: "input" }).type).toBe("object")

@@ -7,7 +7,7 @@ import { invoke, PREVIEW_EDGE, runEngine, writeImage } from "./engine"
 import type { ImagegenTool } from "./imagegen"
 import { journal } from "./journal"
 import { measurements } from "./native"
-import { filePath, modelHint, nativeFields, parseOptions, proxyHints, wantsPreview } from "./options"
+import { filePath, modelHint, nativeFields, outputPath, parseOptions, proxyHints, wantsPreview } from "./options"
 import { recheckFile, resolveFile } from "./paths"
 import type { ImageQueue } from "./queue"
 import { aspectRatio, sizeHint } from "./size"
@@ -45,10 +45,7 @@ const schema = z.strictObject({
     .enum(["stills", "gif", "grid", "health", "capabilities", "history", "recover", "probe"])
     .optional()
     .describe("Default stills. For GIF motion or grid detection use one input."),
-  out: filePath
-    .regex(/\.(png|gif)$/i)
-    .optional()
-    .describe("Optional contact sheet of stills, in input order."),
+  out: outputPath("png", "gif").optional().describe("Optional contact sheet of stills, in input order."),
   checkText: reviewLines.optional(),
   criteria: reviewLines
     .optional()

@@ -207,6 +207,9 @@ enum Format {
 
 impl Format {
     fn choose(out: &Path, format: Option<Self>) -> Result<Self> {
+        if format != Some(Self::Sequence) {
+            crate::cli::check_file_output(out)?;
+        }
         let ext = out
             .extension()
             .and_then(|v| v.to_str())
@@ -401,6 +404,23 @@ pub fn gif_references(path: &Path) -> Result<impl Serialize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_outputs_reject_directory_paths_but_sequences_allow_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("existing.GIF");
+        std::fs::create_dir(&folder).unwrap();
+        for path in [
+            folder.clone(),
+            dir.path().join("missing.gif/"),
+            dir.path().join("missing.gif/."),
+        ] {
+            assert!(Format::choose(&path, None).is_err());
+        }
+        assert!(Format::choose(&folder, Some(Format::Sequence)).is_ok());
+        assert!(Format::choose(&dir.path().join("image.GIF"), None).is_ok());
+    }
+
     #[test]
     fn rates_are_quantized_without_long_term_drift() {
         for (fps, tick, expected) in [

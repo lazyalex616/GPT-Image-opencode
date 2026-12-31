@@ -988,6 +988,8 @@ def animate(req):
     fmt = req.get("format", suffix[1:])
     require(fmt in ("gif", "webp", "apng", "sequence", "sheet", "mp4", "webm"), "unknown animation format")
     if fmt != "sequence":
+        # Path() already stripped any trailing separator or "." component.
+        require(os.path.basename(req["out"]) not in ("", ".", "..") and not out.is_dir(), "output must be a file")
         valid = {"apng": (".apng", ".png"), "sheet": (".png",)}.get(fmt, ("." + fmt,))
         require(suffix in valid, "animation format and output extension differ")
     require(out.name not in ("", ".", ".."), "output needs a local name")

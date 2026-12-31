@@ -9,13 +9,15 @@ import {
   hasProxyHints,
   modelHint,
   nativeFields,
+  outputPath,
   parseOptions,
   proxyHints,
+  stillExtensions,
   unsupportedHints,
   wantsPreview,
 } from "./options"
 import { buildSavedMessage, saveGeneratedImage } from "./output-image"
-import { recheckFile, resolveFile } from "./paths"
+import { outputFormat, recheckFile, resolveFile } from "./paths"
 import { ImageQueue } from "./queue"
 import { aspectRatio, deliverySize, inferSize, matchesRatio, sizeHint } from "./size"
 import type { Asset, Attachment, Attempt, HostAccess, ImagegenResult, LoadOpenAIAuth } from "./types"
@@ -86,11 +88,9 @@ const argsShape = {
     .max(PROMPT_LIMIT)
     .refine((s) => s.trim().length > 0, "Prompt cannot be blank")
     .describe("Description of the image to generate."),
-  out: filePath
-    .regex(/\.(png|jpe?g|webp)$/i, "Choose .png, .jpeg or .webp")
-    .describe(
-      "Output file path, relative to the project directory unless absolute. Match the extension to output_format.",
-    ),
+  out: outputPath(...stillExtensions).describe(
+    "Output file path, relative to the project directory unless absolute. Use .png, .jpg, .jpeg or .webp to match output_format.",
+  ),
   aspectRatio,
   size: sizeHint.optional(),
   // Same limit as Codex (MAX_EDIT_IMAGES).
@@ -234,8 +234,7 @@ export function createImagegenTool(
           const options = parseOptions(optionsInput)
           const preview = wantsPreview(options.preview, host)
           const engine = { enginePath: options.enginePath, signal, preview }
-          const suffix = path.extname(args.out).toLowerCase().slice(1)
-          const format = suffix === "jpg" ? "jpeg" : suffix
+          const format = outputFormat(args.out)
           if (args.output_format && format !== args.output_format)
             throw new Error("File extension does not match output_format")
           if (args.alpha != null && args.background != null && args.alpha !== (args.background === "transparent"))

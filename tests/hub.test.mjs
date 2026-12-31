@@ -114,6 +114,35 @@ test("offline plans, no billing from input or account fallback", () => {
   assert.equal(ok(["plan", "--file", "job.json"]).model, "gpt-image-2.6-sunburst")
   assert.equal(call(["key", "set", "--stdin"], "invalid").status, 1)
 })
+test("plans preserve supported formats and reject directory-shaped output before a turn", () => {
+  for (const [suffix, format] of [
+    ["PNG", "png"],
+    ["GiF", "gif"],
+    ["JPG", "jpeg"],
+    ["jpeg", "jpeg"],
+    ["WebP", "webp"],
+    ["SVG", "svg"],
+  ]) {
+    const plan = ok(["plan", "--stdin"], { mode: "auto", prompt: "cat", out: `cat.${suffix}` })
+    assert.equal(plan.format, format)
+    assert.equal(plan.paid, !["gif", "png"].includes(format))
+  }
+  const turns = path.join(root, "turns")
+  writeFileSync(turns, "")
+  mkdirSync(path.join(root, "folder.gif"))
+  try {
+    for (const out of ["", "   ", "\t", ".", "assets/", "cat.txt", ".gif", "folder.gif", "new.gif/", "new.gif/."]) {
+      for (const command of ["plan", "generate"]) {
+        assert.equal(call([command, "--stdin"], { ...base, out }).status, 1, `${command} ${out}`)
+      }
+    }
+    assert.equal(readFileSync(turns, "utf8"), "")
+    assert.equal(existsSync(path.join(root, "new.gif")), false)
+    assert.equal(existsSync(path.join(root, "folder-v2.gif")), false)
+  } finally {
+    rmSync(turns)
+  }
+})
 test("skill install, collision and managed registry", () => {
   for (const client of [".codex", ".chatgpt"]) {
     assert.equal(call(["skill", "export", "--dir", path.join(root, client, "skills")]).status, 1)
@@ -176,6 +205,15 @@ test("verification-only fields never route to paid generation, and settings cann
     assert.equal(call(["plan", "--stdin"], { ...base, mask: "mask.png" }).status, 1)
   } finally {
     replace({})
+  }
+})
+test("a valid PNG cannot be published as a GIF", () => {
+  writeFileSync(file, events(png))
+  try {
+    assert.equal(call(["generate", "--stdin"], { ...base, out: "mismatch.GIF" }).status, 1)
+    assert.equal(existsSync(path.join(root, "mismatch.GIF")), false)
+  } finally {
+    writeFileSync(file, events(gif))
   }
 })
 test("malformed outputs have no public destination", () => {

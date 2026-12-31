@@ -2,7 +2,7 @@ import path from "node:path"
 import type { Export, Job } from "./batch-manifest"
 import { digest, type Store } from "./batch-store"
 import { type EngineOptions, writeImage } from "./engine"
-import { recheckFile, resolveFile } from "./paths"
+import { outputFormat, recheckFile, resolveFile } from "./paths"
 import type { HostAccess } from "./types"
 
 type Delivery = { out: string; flags: string[]; primary: boolean }
@@ -15,8 +15,7 @@ export async function destinations(job: Job, background: string, root: string, h
   const requests: (Export | Job)[] = [job, ...(job.exports ?? [])]
   for (const [i, request] of requests.entries()) {
     const out = i === 0 ? main : await resolveFile(request.out, root, "write", host)
-    const suffix = path.extname(out).toLowerCase().slice(1)
-    const format = suffix === "jpg" ? "jpeg" : suffix
+    const format = outputFormat(out)
     if (request.output_format && request.output_format !== format)
       throw new Error("Delivery extension does not match output_format")
     if (format === "jpeg" && background === "transparent") throw new Error("JPEG cannot preserve transparency")

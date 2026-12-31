@@ -163,9 +163,10 @@ const localKeys = [
 ] as const
 type Format = z.infer<typeof formats>
 function accepts(out: string, format: Format) {
+  if (format === "sequence") return true
+  if (/[\\/]$/.test(out)) return false
   const ext = path.extname(out).toLowerCase()
   return (
-    format === "sequence" ||
     (format === "sheet" && ext === ".png") ||
     (format === "apng" && ext === ".png") ||
     (format !== "sheet" && ext === `.${format}`)
@@ -191,7 +192,7 @@ function validate(a: Args, format: Format) {
       throw new Error("Use editGif or explicit still images, not both")
     if (a.referenceRoles && a.referenceRoles.length !== (a.images?.length ?? 0))
       throw new Error("Provide one reference role per image")
-    if (!/\.gif$/i.test(a.out) || format !== "gif" || localKeys.some((k) => k !== "format" && a[k] != null))
+    if (format !== "gif" || !accepts(a.out, format) || localKeys.some((k) => k !== "format" && a[k] != null))
       throw new Error(
         "Native generation requires .gif, frame_count and/or frame_duration_ms. Use a second local conversion for custom timing.",
       )

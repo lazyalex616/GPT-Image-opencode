@@ -102,6 +102,19 @@ test("dry run, subscription and payment gates are checked before execution", () 
   assert.deepEqual(run().tasks, [])
 })
 
+test("a later directory output stops the whole batch before any request or budget charge", () => {
+  const dir = mkdtempSync(path.join(root, "bad-out-"))
+  fixture(gif, dir)
+  writeFileSync(path.join(dir, "sample.png"), Buffer.from(png, "base64"))
+  writeFileSync(path.join(dir, "turns"), "")
+  const m = manifest("invalidPath")
+  m.jobs[1].job.out = "folder.gif/"
+  run(m, false, dir)
+  assert.equal(readFileSync(path.join(dir, "turns"), "utf8"), "")
+  assert.deepEqual(run(undefined, true, dir).tasks, [])
+  assert.equal(existsSync(path.join(dir, m.jobs[0].job.out)), false)
+})
+
 test("output collision checks respect Linux paths and Windows aliases", () => {
   const m = {
     id: "case",

@@ -78,6 +78,11 @@ pub struct Plan {
 }
 
 pub fn format_of(path: &std::path::Path) -> Result<&'static str> {
+    // Path::extension ignores trailing separators and "/." components.
+    ensure!(
+        !path.to_string_lossy().ends_with(['/', '\\', '.']),
+        "Expected an output file, not a directory."
+    );
     match path
         .extension()
         .and_then(|v| v.to_str())

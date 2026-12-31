@@ -51,8 +51,18 @@ fn local_path(path: &Path) -> Result<()> {
 }
 pub fn validate_paths(job: &Job) -> Result<()> {
     local_path(&job.out)?;
+    check_output(&job.out)?;
     for f in job.images.iter().chain(&job.mask) {
         local_path(f)?;
+    }
+    Ok(())
+}
+// Check every batch item before dispatch, then recheck when a worker starts.
+fn check_output(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(existing) => ensure!(existing.is_file(), "Output is not a regular file."),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("Cannot inspect output path."),
     }
     Ok(())
 }
@@ -310,9 +320,7 @@ impl Destination {
         let path = std::path::absolute(path)?;
         let parent = path.parent().context("Expected output directory.")?;
         fs::create_dir_all(parent)?;
-        if let Ok(existing) = fs::symlink_metadata(&path) {
-            ensure!(existing.is_file(), "Output is not a regular file.");
-        }
+        check_output(&path)?;
         // Check write access before spending a request. Close the anonymous
         // probe immediately so a killed provider wait leaves no placeholder.
         drop(tempfile::tempfile_in(parent)?);

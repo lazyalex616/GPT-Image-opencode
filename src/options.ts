@@ -44,6 +44,15 @@ export function hasProxyHints(value: Partial<Record<keyof typeof proxyHints, unk
 }
 export const unsupportedHints = "Subscriptions cannot select the model, quality, complexity or exact pixels."
 export const filePath = z.string().min(1).max(4096)
+export const stillExtensions = ["png", "jpg", "jpeg", "webp"] as const
+
+// JSON Schema drops the RegExp "i" flag. Spell out both cases and require a
+// stem, since path.extname("assets/.png") returns an empty string.
+export function outputPath(...extensions: ((typeof stillExtensions)[number] | "gif" | "svg")[]) {
+  const choices = extensions.join("|").replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`)
+  const pattern = new RegExp(String.raw`[^\\/]\.(?:${choices})$`)
+  return filePath.regex(pattern, `Choose a filename ending in .${extensions.join(", .")}`)
+}
 
 const optionsSchema = z.object({
   baseURL: z

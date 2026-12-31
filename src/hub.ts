@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process"
 import * as path from "node:path"
 import { z } from "zod"
-import { filePath } from "./options"
-import { recheckFile, resolveFile } from "./paths"
+import { filePath, outputPath, stillExtensions } from "./options"
+import { outputFormat, recheckFile, resolveFile } from "./paths"
 import { checkOutputSpace, type ImageQueue } from "./queue"
 import { aspectRatio, dimensions } from "./size"
 import type { HostAccess } from "./types"
@@ -21,7 +21,9 @@ const schema = z.strictObject({
   mode: z.enum(["subscription", "api", "auto"]).default("subscription"),
   allowApi: z.boolean().default(false).describe("Only set true for a single explicitly authorized paid generation."),
   prompt: z.string().refine((s) => !!s.trim() && characters(s) <= 32000, "Use 1 to 32000 characters."),
-  out: filePath.describe("Local PNG or GIF, or JPEG, WebP or SVG via paid API. Existing files are preserved."),
+  out: outputPath(...stillExtensions, "gif", "svg").describe(
+    "Use .png or .gif, or .jpg, .jpeg, .webp or .svg via paid API. Existing files are preserved.",
+  ),
   images: z.array(filePath).max(5).optional().describe("Local reference files in order."),
   referenceRoles: z
     .array(z.string().trim().min(1))
@@ -234,6 +236,8 @@ export function createHubTool(queue: ImageQueue, run = invoke, getenv = (name: s
         signal,
         async () => {
           const p = await call("plan", plan)
+          if (p.format !== outputFormat(job.out))
+            throw new Error("Hub plan format does not match out. No request sent.")
           if (p.paid !== (p.route === "api") || (job.mode !== "auto" && job.mode !== p.route)) {
             throw new Error("Invalid Hub route. No request sent.")
           }
