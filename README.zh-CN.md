@@ -6,6 +6,8 @@
 
 [下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
 
+**1.1.1** 会在生图前检查输出文件名。批量任务里有一项误填目录或只写了扩展名，整批都会在第一次请求前停下。插件和 Hub 都能识别 .JPG、.WebP 等大小写混合的扩展名。
+
 **1.1.0** 新增[跨平台桌面管理器](desktop/README.md)，支持 Windows、macOS 和 Linux 的 x64 与 ARM64。界面可跟随系统，或手动切换浅色和深色。原版 Windows 便携管理器仍然保留。
 
 **1.0.2** 每次扫描后都默认不勾选任何客户端。Codex 和 ChatGPT 不再作为部署目标，其他 Agent 仍可通过官方 Codex 客户端使用 ChatGPT 订阅。
