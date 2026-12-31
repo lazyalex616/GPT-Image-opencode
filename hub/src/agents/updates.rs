@@ -349,6 +349,104 @@ try {
         Ok(command)
     }
 
+    // A Windows child can inherit the original pipe handles in addition to
+    // its redirected standard streams. The old GUI reads until EOF. Keeping
+    // either writer in the new tray process would keep the old GUI alive.
+    fn isolate_pipes() -> Result<()> {
+        use windows_sys::Win32::{
+            Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+            Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+            System::Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            },
+        };
+        for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // These are borrowed process handles. Keep them open to send the
+            // result back to our caller, clearing only the inheritance bit.
+            let handle = unsafe { GetStdHandle(stream) };
+            if !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && unsafe { GetFileType(handle) } == FILE_TYPE_PIPE
+                && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tray_handoff_releases_the_callers_pipes() {
+        use std::{thread, time::Instant};
+        const ROLE: &str = "HUB_TEST_PIPE_ROLE";
+        const DIR: &str = "HUB_TEST_PIPE_DIR";
+        let child = || {
+            let mut c = Command::new(env::current_exe().unwrap());
+            c.args([
+                "--exact",
+                "agents::updates::windows::tray_handoff_releases_the_callers_pipes",
+                "--nocapture",
+            ])
+            .stdin(Stdio::null())
+            .creation_flags(0x08000000);
+            c
+        };
+        match env::var(ROLE).as_deref() {
+            Ok("tray") => {
+                let dir = PathBuf::from(env::var_os(DIR).unwrap());
+                fs::write(dir.join("running"), "").unwrap();
+                let begin = Instant::now();
+                while !dir.join("exit").exists() && begin.elapsed() < Duration::from_secs(15) {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                let _ = fs::write(dir.join("done"), "");
+                return;
+            }
+            Ok("updater") => {
+                isolate_pipes().unwrap();
+                let tray = child()
+                    .env(ROLE, "tray")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                drop(tray);
+                println!("handover");
+                return;
+            }
+            _ => {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = child()
+            .env(ROLE, "updater")
+            .env(DIR, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reader = thread::spawn(move || runner.wait_with_output().unwrap());
+        let wait = |file: &str| {
+            let start = Instant::now();
+            while !dir.path().join(file).exists() && start.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(dir.path().join(file).exists());
+        };
+        wait("running");
+        let start = Instant::now();
+        while !reader.is_finished() && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        let released = reader.is_finished() && !dir.path().join("done").exists();
+        fs::write(dir.path().join("exit"), "").unwrap();
+        wait("done");
+        let output = reader.join().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("handover")
+        );
+        assert!(released, "The replacement kept the updater's pipe open.");
+    }
+
     fn portable(manager: &Path, quiet: bool) -> Result<()> {
         crate::desktop::refresh_startup(manager)?;
         let previous = env::current_exe()?.with_file_name(FILES[0]);
@@ -427,6 +525,7 @@ try {
     }
 
     pub(super) fn apply(info: &Value, tag: &str, quiet: bool, desktop: bool) -> Result<PathBuf> {
+        isolate_pipes()?;
         let manifest = download(&format!("{RELEASES}/download/v{tag}/SHA256SUMS"), 64 * 1024)?;
         let targets: Vec<_> = super::super::scan()?["targets"]
             .as_array()

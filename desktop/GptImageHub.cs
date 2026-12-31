@@ -17,7 +17,7 @@ using Json = System.Collections.Generic.Dictionary<string, object>;
 
 [assembly: System.Reflection.AssemblyTitle("GPT-Image Hub")]
 [assembly: System.Reflection.AssemblyProduct("GPT-Image Hub")]
-[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
 
 namespace GptImageHub
 {
@@ -2027,7 +2027,7 @@ namespace GptImageHub
                 var calls=new List<string>();
                 Hub.Fixture=delegate(string command,string input) {
                     calls.Add(command);
-                    return new Json {{"available",true},{"version","1.2.1"},{"installed",calls.Count==2}};
+                    return new Json {{"available",true},{"version","1.2.2"},{"installed",calls.Count==2}};
                 };
                 try { form.CheckAutomaticUpdate(); }
                 finally { Hub.Fixture=null; }
