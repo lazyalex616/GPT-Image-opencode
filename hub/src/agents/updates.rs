@@ -40,16 +40,64 @@ fn download(url: &str, limit: u64) -> Result<Vec<u8>> {
         .timeout_connect(Some(Duration::from_secs(10)))
         .build()
         .into();
-    let mut res = client
-        .get(url)
-        .call()
-        .map_err(|_| anyhow::anyhow!("Unable to read the stable GitHub release."))?;
+    let mut res = match client.get(url).call() {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(status)) if github_limit(url, status) => {
+            return release_via_gh(limit);
+        }
+        Err(_) => bail!("Unable to read the stable GitHub release."),
+    };
     ensure!(res.status() == 200, "Unexpected GitHub response.");
     res.body_mut()
         .with_config()
         .limit(limit)
         .read_to_vec()
         .map_err(|_| anyhow::anyhow!("Incomplete or oversized release asset."))
+}
+
+fn github_limit(url: &str, status: u16) -> bool {
+    url == ENDPOINT && matches!(status, 403 | 429)
+}
+
+// Shared public IPs can exhaust GitHub's anonymous quota. Let the installed
+// GitHub CLI handle its own authentication for the same public metadata.
+fn release_via_gh(limit: u64) -> Result<Vec<u8>> {
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    let gh = PathBuf::from(env::var_os("ProgramFiles").context("Missing Program Files.")?)
+        .join("GitHub CLI/gh.exe");
+    #[cfg(not(windows))]
+    let gh = ["/usr/bin/gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .context("GitHub is rate limiting update checks.")?;
+    ensure!(
+        gh.is_absolute() && gh.is_file(),
+        "GitHub is rate limiting update checks."
+    );
+    let mut command = Command::new(gh);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let result = command
+        .args([
+            "api",
+            "--hostname",
+            "github.com",
+            "repos/lazyalex616/GPT-Image-opencode/releases/latest",
+        ])
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    ensure!(
+        result.status.success() && result.stdout.len() as u64 <= limit,
+        "GitHub is rate limiting update checks."
+    );
+    Ok(result.stdout)
 }
 #[cfg(any(windows, test))]
 fn digest<'a>(info: &'a Value, file: &str) -> Result<&'a str> {
@@ -438,6 +486,14 @@ pub fn update(apply: bool, quiet: bool, desktop: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_cli_is_only_used_for_rate_limited_release_metadata() {
+        assert!(github_limit(ENDPOINT, 403));
+        assert!(github_limit(ENDPOINT, 429));
+        assert!(!github_limit(RELEASES, 403));
+        assert!(!github_limit(ENDPOINT, 404));
+        assert!(!github_limit(ENDPOINT, 500));
+    }
     #[test]
     fn validate_release_and_double_check_digest() {
         let hash = fingerprint(b"verified");

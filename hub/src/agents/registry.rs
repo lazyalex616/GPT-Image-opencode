@@ -10,6 +10,38 @@ use std::{
 
 const SOURCE: &str = "~/.agents/skills/gpt-image-hub";
 
+// A synced registry describes the machine that installed the guide. A
+// different machine can consume it locally without joining the source fleet.
+pub(super) fn synced(file: &Path, machine: &str) -> Result<bool> {
+    if !super::exists(file) {
+        return Ok(false);
+    }
+    ensure!(
+        regular(file) && file.metadata()?.len() < 4 * 1024 * 1024 && !machine.is_empty(),
+        "Unknown registry or machine."
+    );
+    let raw = fs::read_to_string(file)?;
+    let doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+    let rows = doc["skills"].as_array().context("Missing skills.")?;
+    ensure!(
+        doc["version"] == 1 && rows.iter().all(|v| v["name"].is_string()),
+        "Unknown registry."
+    );
+    let mut matching = rows
+        .iter()
+        .filter(|row| row["name"] == NAME || row["source"] == SOURCE);
+    let Some(row) = matching.next() else {
+        return Ok(false);
+    };
+    let Some(source) = row["machines"][0].as_str() else {
+        return Ok(false);
+    };
+    Ok(!source.trim().is_empty()
+        && !source.eq_ignore_ascii_case(machine)
+        && matching.next().is_none()
+        && *row == entry(source))
+}
+
 fn entry(machine: &str) -> Value {
     json!({"name":NAME,"class":"opencode-only","source":SOURCE,"clients":["opencode"],"machines":[machine.to_ascii_lowercase()]})
 }

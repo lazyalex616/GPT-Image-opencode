@@ -338,6 +338,75 @@ mod tests {
     }
 
     #[test]
+    fn synced_guide_is_read_only_during_install_upgrade_and_removal() {
+        let (_tmp, d) = fixture();
+        let registry = d.registry();
+        fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        let remote = json!({"version":1,"fleets":{"opencode":["source"]},"skills":[
+            {"name":NAME,"class":"opencode-only","clients":["opencode"],"machines":["source"],"source":"~/.agents/skills/gpt-image-hub"}
+        ]});
+        let doc = remote.to_string();
+        fs::write(&registry, &doc).unwrap();
+        fs::create_dir_all(&d.guide).unwrap();
+        let guide = d.guide.join("SKILL.md");
+        let marker = d.guide.join(MARKER);
+        let text = format!("{}\nCustom instructions.\n", skill::GUIDE);
+        let receipt = "hub-v1:cace9c7368be2925c74aecc5067c8cd99eec46d121ef5b9422f1cf792631543f";
+        fs::write(&guide, &text).unwrap();
+        fs::write(&marker, receipt).unwrap();
+        let c = client("opencode").unwrap();
+        let state = d.preflight().unwrap();
+        assert!(
+            state.synced
+                && !state.installed
+                && state.registration.is_none()
+                && state.visibility.is_none()
+        );
+        d.manage_target(c, "install").unwrap();
+        let state = d.preflight().unwrap();
+        assert!(state.current && !state.choices.selected(client("cursor").unwrap()));
+        d.manage_target(c, "disable").unwrap();
+        fs::write(&d.package[0].1, b"upgrade").unwrap();
+        let next = Deployment::new(
+            d.home.clone(),
+            d.package[0].1.parent().unwrap(),
+            d.machine.clone(),
+        )
+        .unwrap();
+        next.apply().unwrap();
+        assert!(next.preflight().unwrap().current);
+        assert_eq!(
+            next.row(c, Some("cli"), Some(&next.preflight().unwrap()))["enabled"],
+            false
+        );
+        next.manage_target(c, "enable").unwrap();
+        next.manage_target(c, "uninstall").unwrap();
+        assert!(next.remove().unwrap()["removed"] == true);
+        assert!(next.remove().unwrap()["removed"] == false);
+        assert_eq!(read_small(&guide).unwrap(), text);
+        assert_eq!(read_small(&marker).unwrap(), receipt);
+        assert_eq!(read_small(&registry).unwrap(), doc);
+        assert!(!d.store.join("registry.owner").exists());
+        assert!(!d.store.join("active.txt").exists());
+        fs::write(&guide, "different user file").unwrap();
+        assert!(next.preflight().is_err());
+        fs::write(&guide, &text).unwrap();
+        fs::write(&marker, format!("hub-v1:{}", "a".repeat(64))).unwrap();
+        assert!(next.preflight().is_err());
+        fs::write(&marker, receipt).unwrap();
+        let mut duplicate = remote.clone();
+        duplicate["skills"]
+            .as_array_mut()
+            .unwrap()
+            .push(remote["skills"][0].clone());
+        fs::write(&registry, duplicate.to_string()).unwrap();
+        assert!(next.preflight().is_err());
+        fs::write(&registry, &doc).unwrap();
+        fs::write(d.store.join("active.txt"), "a".repeat(64)).unwrap();
+        assert!(next.preflight().is_err());
+    }
+
+    #[test]
     fn runtime_updates_preserve_a_recognizable_custom_guide_and_its_receipt() {
         let (_tmp, d) = fixture();
         d.apply().unwrap();

@@ -17,7 +17,7 @@ using Json = System.Collections.Generic.Dictionary<string, object>;
 
 [assembly: System.Reflection.AssemblyTitle("GPT-Image Hub")]
 [assembly: System.Reflection.AssemblyProduct("GPT-Image Hub")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
 
 namespace GptImageHub
 {

@@ -8,6 +8,8 @@ Generate and edit images in OpenCode using your ChatGPT subscription. Keep the o
 
 This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). The OpenCode adapters are TypeScript. A bundled Rust executable handles decoding, validation, saving and export. No local AI model or GPU is required.
 
+**1.2.1** lets a second computer reuse a synced Hub guide while keeping the runtime and client choices local. When GitHub rate limits anonymous checks, Hub can ask the installed GitHub CLI for public release metadata.
+
 **1.2.0** adds [Settings and agent management](desktop/README.md). Search for a client, install its skill, switch it off or remove it. Codex is opt-in. Choose a language, appearance and login behavior. Windows setup EXE and portable builds can update themselves while the manager runs.
 
 **1.1.1** checks filenames before generating an image. A directory or a bare extension in a batch stops the run before the first request. Mixed-case extensions such as .JPG and .WebP work across the plugin and Hub.

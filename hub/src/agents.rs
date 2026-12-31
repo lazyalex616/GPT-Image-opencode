@@ -73,6 +73,7 @@ fn reason_text(code: &str) -> &'static str {
 const NAME: &str = "gpt-image-hub";
 const MARKER: &str = ".gpt-image-hub-owner";
 const STORE: &str = ".local/share/gpt-image-hub";
+const SYNCED: &str = "synced-guide";
 const SKILLS: &str = ".agents/skills";
 const REGISTRY: &str = "skill-registry/registry.json";
 
@@ -515,6 +516,36 @@ impl Deployment {
         let runtime_ok = active
             .as_ref()
             .is_some_and(|id| verified_runtime(&self.home, id));
+        let owner = self.store.join("registry.owner");
+        let receipt = self.store.join(SYNCED);
+        let synced = !exists(&owner)
+            && customized(&self.guide)
+            && registry::synced(&self.registry(), &self.machine)?;
+        if exists(&receipt) {
+            ensure!(
+                read_small(&receipt)? == NAME && synced,
+                "Synced guide scope changed."
+            );
+        }
+        if synced {
+            ensure!(
+                active.is_none() || runtime_ok,
+                "Damaged runtime for synced skill."
+            );
+            return Ok(State {
+                installed: runtime_ok,
+                current: runtime_ok
+                    && active
+                        .as_deref()
+                        .is_some_and(|id| maintenance::matches_slot(id, &self.id))
+                    && exists(&receipt),
+                registration: None,
+                visibility: None,
+                custom_guide: true,
+                synced: true,
+                choices: Choices::load(&self.home, false)?,
+            });
+        }
         let (installed, guide_current, custom_guide) = match self.read_guide(repair) {
             Ok(guide) => (
                 runtime_ok && guide.is_some(),
@@ -524,7 +555,6 @@ impl Deployment {
             Err(_) if runtime_ok && customized(&self.guide) => (true, true, true),
             Err(err) => return Err(err),
         };
-        let owner = self.store.join("registry.owner");
         let can_migrate = if exists(&owner) {
             ensure!(
                 read_small(&owner)? == self.machine.to_ascii_lowercase(),
@@ -551,6 +581,7 @@ impl Deployment {
             registration,
             visibility,
             custom_guide,
+            synced: false,
             choices: Choices::load(&self.home, active.is_some())?,
         })
     }
@@ -684,6 +715,9 @@ impl Deployment {
             &self.store.join("runtime").join(&slot).join(".version"),
             env!("CARGO_PKG_VERSION").as_bytes(),
         )?;
+        if state.synced && !exists(&self.store.join(SYNCED)) {
+            atomic(&self.store.join(SYNCED), NAME.as_bytes())?;
+        }
         atomic(&self.store.join("active.txt"), slot.as_bytes())?;
         ensure!(self.preflight()?.current, "Deployment failed to verify.");
         Ok(())
@@ -713,6 +747,7 @@ struct State {
     installed: bool,
     current: bool,
     custom_guide: bool,
+    synced: bool,
     registration: Option<registry::Registration>,
     visibility: Option<crate::codex_visibility::Change>,
     choices: Choices,
@@ -752,7 +787,7 @@ pub fn scan() -> Result<Value> {
         .collect();
     rows.sort_by_key(|r| r["detected"] != true);
     Ok(
-        json!({"targets":rows,"managed":exists(&deploy.registry()),"customGuide":state.as_ref().is_some_and(|s|s.custom_guide)}),
+        json!({"targets":rows,"managed":exists(&deploy.registry()),"customGuide":state.as_ref().is_some_and(|s|s.custom_guide),"syncedGuide":state.as_ref().is_some_and(|s|s.synced)}),
     )
 }
 #[derive(Deserialize)]

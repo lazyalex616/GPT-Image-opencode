@@ -6,6 +6,8 @@
 
 [下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
 
+**1.2.1** 支持在另一台电脑上复用已同步的 Hub 技能说明。每台电脑独立安装运行程序，分别管理 Agent 开关。GitHub 匿名查询达到上限时，Hub 可以通过已安装的 GitHub CLI 查询公开版本。
+
 **1.2.0** 新增[设置和 Agent 管理](desktop/README.md)。可以搜索客户端，单独安装、开关或移除画图技能。Codex 默认关闭。语言和外观默认跟随系统。开启开机自启后可以选择静默进入托盘。Windows 便携版和 EXE 安装版在管理器运行时可自动检查并安装稳定版。
 
 **1.1.1** 会在生图前检查输出文件名。批量任务里有一项误填目录或只写了扩展名，整批都会在第一次请求前停下。插件和 Hub 都能识别 .JPG、.WebP 等大小写混合的扩展名。

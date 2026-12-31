@@ -16,7 +16,7 @@ type Config = ReturnType<typeof parseOptions>
 type Mode = "health" | "capabilities" | "history"
 type Entry = Record<string, unknown>
 declare const __GPT_IMAGE_SUMS__: Record<string, string>
-const expectedVersion = "1.2.0"
+const expectedVersion = "1.2.1"
 const executableName = process.platform === "win32" ? "gpt-image.exe" : "gpt-image"
 const models = modelHint.unwrap().unwrap().options
 const qualities = nativeFields.nativeQuality.unwrap().options

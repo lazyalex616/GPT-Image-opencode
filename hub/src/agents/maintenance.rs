@@ -94,15 +94,21 @@ impl Deployment {
         let _lock = self.lock()?;
         check_dirs(&self.home, &self.guide)?;
         check_dirs(&self.home, &self.home.join(SKILLS).join("skill-registry"))?;
-        if owned(&self.guide)?.is_none() {
-            return Ok(json!({"removed":false}));
-        }
-        for item in fs::read_dir(&self.guide)? {
-            let name = item?.file_name();
-            ensure!(
-                name == "SKILL.md" || name == MARKER,
-                "Additional files found. Uninstall stopped."
-            );
+        let receipt = self.store.join(SYNCED);
+        let synced = exists(&receipt);
+        if synced {
+            ensure!(self.preflight()?.synced, "Unexpected sync receipt.");
+        } else {
+            if registry::synced(&self.registry(), &self.machine)? || owned(&self.guide)?.is_none() {
+                return Ok(json!({"removed":false}));
+            }
+            for item in fs::read_dir(&self.guide)? {
+                let name = item?.file_name();
+                ensure!(
+                    name == "SKILL.md" || name == MARKER,
+                    "Additional files found. Uninstall stopped."
+                );
+            }
         }
         let pointer = self.store.join("active.txt");
         let active = read_small(&pointer)?;
@@ -152,9 +158,13 @@ impl Deployment {
         }
         // Never remove a live executable, credential, journal, user directory
         // or unmanaged registration. A running process can finish normally.
-        fs::remove_file(self.guide.join("SKILL.md"))?;
-        fs::remove_file(self.guide.join(MARKER))?;
-        fs::remove_dir(&self.guide)?;
+        if synced {
+            fs::remove_file(receipt)?;
+        } else {
+            fs::remove_file(self.guide.join("SKILL.md"))?;
+            fs::remove_file(self.guide.join(MARKER))?;
+            fs::remove_dir(&self.guide)?;
+        }
         fs::remove_file(pointer)?;
         Ok(json!({"removed":true, "runtimesRetained":true}))
     }
