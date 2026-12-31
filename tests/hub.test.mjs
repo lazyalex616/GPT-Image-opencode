@@ -258,9 +258,41 @@ test("manager deploys one shared runtime, preserves existing user files and coun
   const profile = path.join(root, "deployment")
   const bindir = path.join(profile, "command")
   mkdirSync(bindir, { recursive: true })
-  for (const cmd of ["opencode", "claude", "cursor", "qwen", "workbuddy", "grok", "codex", "chatgpt"])
+  for (const cmd of [
+    "opencode",
+    "claude",
+    "cursor",
+    "qwen",
+    "workbuddy",
+    "codex",
+    "chatgpt",
+    "agy",
+    "dst",
+    "cbc",
+    "kimi-code",
+    "qoderclicn",
+    "muse",
+    "doubao-work",
+  ])
     copyFileSync(mock, path.join(bindir, cmd + suffix))
-  const subenv = { ...env, HOME: profile, USERPROFILE: profile, PATH: bindir, COMPUTERNAME: "desk" }
+  const grok = path.join(profile, ".grok", "bin")
+  mkdirSync(grok, { recursive: true })
+  copyFileSync(mock, path.join(grok, `grok${suffix}`))
+  const codexHome = path.join(profile, ".codex")
+  mkdirSync(codexHome)
+  writeFileSync(path.join(codexHome, "events.jsonl"), events(gif))
+  const config = path.join(codexHome, "config.toml")
+  const existingConfig = '# unrelated\n[history]\npersistence = "save-all"\n'
+  writeFileSync(config, existingConfig)
+  mkdirSync(path.join(profile, ".lingma"))
+  const subenv = {
+    ...env,
+    HOME: profile,
+    USERPROFILE: profile,
+    CODEX_HOME: codexHome,
+    PATH: bindir,
+    COMPUTERNAME: "desk",
+  }
   const run = (args, input, { expected = 0, ...options } = {}) => {
     const r = spawnSync(exe, args, {
       env: subenv,
@@ -275,7 +307,9 @@ test("manager deploys one shared runtime, preserves existing user files and coun
     return expected === 0 ? JSON.parse(r.stdout) : null
   }
   const scan = () => run(["agents", "scan"]).targets
+  const row = (id) => scan().find((r) => r.id === id)
   const deploy = (...targets) => run(["agents", "deploy", "--stdin"], { targets }).results
+  const manage = (id, operation, expected = 0) => run(["agents", "manage", "--stdin"], { id, operation }, { expected })
   const store = path.join(profile, ".local/share/gpt-image-hub")
   const shared = path.join(profile, ".agents/skills/gpt-image-hub")
   const blocked = path.join(profile, ".qwen/skills/gpt-image-hub")
@@ -295,7 +329,25 @@ test("manager deploys one shared runtime, preserves existing user files and coun
   assert.equal(before.find((x) => x.id === "qwen").canInstall, false)
   assert.equal(before.find((x) => x.id === "workbuddy").canInstall, false)
   const initial = readFileSync(reg, "utf8")
-  for (const excluded of ["codex", "chatgpt"]) {
+  const codex = before.find(({ id }) => id === "codex")
+  assert.equal(codex.installed, false)
+  assert.equal(codex.enabled, false)
+  assert.equal(codex.canManage, true)
+  assert.equal(new Set(before.map((r) => r.id)).size, before.length)
+  for (const id of ["grok", "antigravity-cli", "deepseek", "codebuddy", "kimi-code-cli", "qoder-cn", "muse"]) {
+    assert.equal(before.find((r) => r.id === id).channel, "cli", id)
+  }
+  const lingma = before.find((r) => r.id === "lingma")
+  assert.equal(lingma.channel, "config")
+  assert.equal(lingma.executable, null)
+  assert.equal(lingma.callable, false)
+  for (const id of ["doubao", "workbuddy"]) {
+    assert.equal(before.find((r) => r.id === id).canManage, false)
+    manage(id, "install", 1)
+  }
+  manage("chatgpt", "install", 1)
+  manage("codex", "unknown", 1)
+  for (const excluded of ["chatgpt", "other-unknown"]) {
     assert.ok(!before.some((r) => r.id === excluded))
     for (const action of ["deploy", "repair"]) {
       for (const targets of [[excluded], ["opencode", excluded]]) {
@@ -326,7 +378,10 @@ test("manager deploys one shared runtime, preserves existing user files and coun
   assert.deepEqual(registry.skills[1], { name: "existing" })
   const after = scan()
   assert.ok(request.every((id) => after.find((r) => r.id === id).installed))
-  assert.ok(!after.some((r) => r.id === "codex" || r.id === "chatgpt"))
+  assert.ok(!after.some((r) => r.id === "chatgpt"))
+  assert.equal(after.find((r) => r.id === "codex").enabled, false)
+  assert.equal(after.find((r) => r.id === "deepseek").installed, false)
+  assert.equal(after.find((r) => r.id === "antigravity-cli").installed, false)
   const active = readFileSync(path.join(store, "active.txt"), "utf8")
   assert.match(active, /^[a-f0-9]{64}$/)
   assert.deepEqual(readdirSync(path.join(store, "runtime")), [active])
@@ -359,10 +414,92 @@ test("manager deploys one shared runtime, preserves existing user files and coun
     readFileSync(path.join(store, "usage.json"), "utf8"),
     /纸灯笼|managed.gif|profile|prompt|api_key/i,
   )
+  const privateGuide = path.join(codexHome, "skills/gpt-image-hub/SKILL.md")
+  const plan = (agent, expected = 0) =>
+    run(["plan", "--stdin"], { ...base, agent, out: "managed-plan.gif" }, { expected })
+  plan("codex", 1)
+  plan("chatgpt", 1)
+  assert.equal(manage("codex", "install").success, true)
+  assert.equal(readFileSync(privateGuide, "utf8"), readFileSync(path.join(shared, "SKILL.md"), "utf8"))
+  assert.equal(row("codex").enabled, true)
+  plan("codex")
+  manage("codex", "disable")
+  assert.equal(existsSync(privateGuide), false)
+  assert.equal(row("codex").enabled, false)
+  assert.equal(row("codex").installed, true)
+  plan("codex", 1)
+  assert.equal(deploy("codex")[0].success, true)
+  assert.equal(row("codex").enabled, false)
+  manage("codex", "enable")
+  assert.equal(existsSync(privateGuide), true)
+  manage("codex", "uninstall")
+  assert.equal(row("codex").installed, false)
+  assert.equal(existsSync(privateGuide), false)
+  assert.equal(readFileSync(config, "utf8"), existingConfig)
+  assert.deepEqual(JSON.parse(readFileSync(reg, "utf8")), registry)
+
+  assert.ok(deploy("codebuddy", "antigravity-cli", "deepseek").every((r) => r.success))
+  const buddy = path.join(profile, ".codebuddy/skills/gpt-image-hub")
+  assert.equal(realpathSync.native(buddy), realpathSync.native(shared))
+  manage("codebuddy", "disable")
+  assert.equal(existsSync(buddy), false)
+  manage("codebuddy", "enable")
+  assert.equal(existsSync(buddy), true)
+  manage("codebuddy", "uninstall")
+  assert.equal(existsSync(buddy), false)
+  manage("deepseek", "disable")
+  plan("deepseek", 1)
+  run(["generate", "--stdin"], { ...base, agent: "deepseek", out: "disabled.gif" }, { expected: 1 })
+  assert.equal(existsSync(path.join(root, "disabled.gif")), false)
+  const batch = {
+    id: "access",
+    action: "plan",
+    jobs: [{ id: "first", job: { ...base, agent: "deepseek", out: "batch.gif" } }],
+  }
+  run(["batch", "--stdin"], batch, { expected: 1 })
+  plan("opencode")
+  plan("antigravity-cli")
+  assert.equal(row("opencode").enabled, true)
+  manage("deepseek", "enable")
+  run(["batch", "--stdin"], batch)
+  manage("deepseek", "uninstall")
+  plan("deepseek", 1)
+  assert.equal(row("deepseek").installed, false)
+  assert.equal(row("antigravity-cli").enabled, true)
+  assert.equal(readFileSync(path.join(store, "active.txt"), "utf8"), active)
+  assert.equal(existsSync(shared), true)
   writeFileSync(path.join(shared, "SKILL.md"), "user edit")
   assert.equal(deploy("opencode")[0].success, false)
   assert.equal(readFileSync(path.join(shared, "SKILL.md"), "utf8"), "user edit")
 })
+test("desktop managers share preferences, preserve job settings and migrate language", () => {
+  const profile = mkdtempSync(path.join(root, "desktop settings "))
+  const local = { ...env, HOME: profile, USERPROFILE: profile, XDG_CONFIG_HOME: path.join(profile, ".config") }
+  function invoke(args, input) {
+    return spawnSync(exe, args, { env: local, encoding: "utf8", windowsHide: true, input: JSON.stringify(input) })
+  }
+  function run(args, input) {
+    const r = invoke(args, input)
+    assert.equal(r.status, 0, r.stderr)
+    return JSON.parse(r.stdout)
+  }
+  const read = ["desktop", "preferences"]
+  const save = ["desktop", "save", "--stdin"]
+  const initial = { language: "system", theme: "system", autoStart: false, silent: false, autoUpdate: true }
+  assert.deepEqual(run(read), { ...initial, initialized: false, canApplyUpdate: win })
+  const image = { ...run(["settings"]), language: "zh", concurrency: 6, maxPaid: 0 }
+  run(["settings", "--stdin"], image)
+  assert.equal(run(read).language, "zh")
+  const change = { ...initial, language: "en", theme: "dark", autoUpdate: false }
+  const saved = run(save, { ...change, silent: true })
+  assert.deepEqual(saved, { ...change, initialized: true, canApplyUpdate: win })
+  assert.deepEqual(run(["settings"]), { ...image, language: "en" })
+  for (const patch of [{ theme: "unknown" }, { autoUpdate: "yes" }, { executable: "other" }]) {
+    assert.notEqual(invoke(save, { ...change, ...patch }).status, 0)
+    assert.deepEqual(run(read), saved)
+  }
+})
+
 test("packaged OpenCode V2 to Rust Hub and back through real pipes", async () => {
   const plugin = (await import(pathToFileURL(path.resolve("dist/index.js")).href)).default
   process.env.GPT_IMAGE_HUB_BIN = exe

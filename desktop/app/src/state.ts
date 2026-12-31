@@ -1,4 +1,14 @@
 export type Language = "en" | "zh" | "system"
+export type Preferences = {
+  language: Language
+  theme: "light" | "dark" | "system"
+  autoStart: boolean
+  silent: boolean
+  autoUpdate: boolean
+}
+export type DesktopPreferences = Preferences & { initialized?: boolean; canApplyUpdate: boolean }
+export type Release = { version: string; available: boolean; installed?: boolean }
+export type Operation = "install" | "uninstall" | "enable" | "disable"
 export type Config = {
   language: Language
   mode: "subscription" | "api" | "auto"
@@ -15,6 +25,8 @@ export type Target = {
   installed: boolean
   detected: boolean
   canInstall: boolean
+  canManage: boolean
+  enabled: boolean
   update: boolean
   repairable: boolean
   runtimeOk: boolean
@@ -77,8 +89,24 @@ export function language(choice: Language, system: string) {
 }
 export const targets = (list: Target[]) =>
   list
-    .filter((t) => !["codex", "chatgpt"].includes(t.id.trim().toLowerCase()))
-    .sort((a, b) => Number(b.detected) - Number(a.detected))
+    .filter((t) => t.id.trim().toLowerCase() !== "chatgpt")
+    .sort((a, b) => Number(b.installed) - Number(a.installed) || Number(b.detected) - Number(a.detected))
+export function agentActions(t: Target) {
+  const managed = t.detected && t.canManage && t.installed
+  return {
+    install: !t.installed && eligible(t),
+    update: t.installed && eligible(t),
+    toggle: managed,
+    uninstall: managed,
+    export: t.reasonCode === "import",
+  }
+}
+export function matchAgent(t: Target, label: string, query: string) {
+  const normalize = (s: string) => s.toLowerCase().replace(/[\s_-]/g, "")
+  const search = normalize(query)
+  const aliases: Record<string, string> = { qwen: "千问", doubao: "豆包", antigravity: "Antygravity" }
+  return [t.id, t.name, label, aliases[t.id] ?? ""].some((s) => normalize(s).includes(search))
+}
 export const eligible = (t: Target) => t.detected && t.canInstall && (!t.installed || t.update)
 export const repairable = (t: Target) => t.detected && t.repairable && (!t.installed || !t.runtimeOk)
 export function estimate(s: Config) {
@@ -106,6 +134,20 @@ export function mergeSettings(base: Config, latest: Config, next: Config, langOn
   }
   if (output.budgetCents && !output.unitCents) throw Error("PRICE")
   return output
+}
+
+// The previous desktop stored only the theme in its webview. Import it once,
+// without sending platform capabilities or the migration marker back over IPC.
+export function legacyTheme(settings: DesktopPreferences, oldTheme: string | null) {
+  if (settings.initialized === false && (oldTheme === "dark" || oldTheme === "light")) return oldTheme
+  return undefined
+}
+export function changedPreferences(settings: DesktopPreferences, change: Partial<Preferences>): Preferences {
+  const { language, theme, autoStart, silent, autoUpdate } = { ...settings, ...change }
+  return { language, theme, autoStart, silent: autoStart && silent, autoUpdate }
+}
+export function hasDraft(base?: Config, draft?: Config) {
+  return !!base && !!draft && (Object.keys(base) as (keyof Config)[]).some((key) => draft[key] !== base[key])
 }
 
 export function periodLabel({ windowDurationMins: minutes }: Period) {
@@ -176,7 +218,7 @@ export async function settle(requests: Promise<unknown>[]) {
   if (failed) throw failed.reason
 }
 export function refreshAfter(
-  change: "deploy" | "repair" | "uninstall" | "setKey" | "login",
+  change: "deploy" | "repair" | "uninstall" | "manage" | "setKey" | "login",
   read: {
     scan: () => Promise<void>
     status: () => Promise<void>

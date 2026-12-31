@@ -191,6 +191,9 @@ async fn execute(
     discard: bool,
 ) -> Result<Value> {
     let mut command = Command::new(cli);
+    if req.args.contains(&"--desktop") {
+        command.env("GPT_IMAGE_MANAGER_PID", std::process::id().to_string());
+    }
     command
         .args(req.args)
         .kill_on_drop(true)
@@ -257,6 +260,16 @@ async fn hub(app: tauri::AppHandle, action: Action, input: Option<Value>) -> Res
             _ => {}
         }
     }
+    let input = if action == Action::ApplyUpdate
+        && input == json!({"quiet":true})
+        && app
+            .get_webview_window("main")
+            .is_some_and(|window| window.is_visible().unwrap_or(true))
+    {
+        Value::Null
+    } else {
+        input
+    };
     let req = request::prepare(action, input)?;
     let mut cli = sidecar("gpt-image-hub")?;
     let folder = if action == Action::Export {
@@ -273,7 +286,12 @@ async fn hub(app: tauri::AppHandle, action: Action, input: Option<Value>) -> Res
     // Scan the same bundle we deploy, otherwise every scan asks for another update.
     let stage = if matches!(
         action,
-        Action::Scan | Action::Export | Action::Deploy | Action::Repair | Action::Uninstall
+        Action::Scan
+            | Action::Export
+            | Action::Deploy
+            | Action::Repair
+            | Action::Uninstall
+            | Action::Manage
     ) {
         staged(&app, &cli)?
     } else {
@@ -283,7 +301,11 @@ async fn hub(app: tauri::AppHandle, action: Action, input: Option<Value>) -> Res
         cli = dir.path().join(cli.file_name().ok_or(NO_CLI)?);
     }
     let mut reply = timeout(
-        Duration::from_secs(120),
+        Duration::from_secs(if action == Action::ApplyUpdate {
+            300
+        } else {
+            120
+        }),
         execute(&cli, req, folder, action == Action::Batch),
     )
     .await
@@ -299,6 +321,14 @@ async fn hub(app: tauri::AppHandle, action: Action, input: Option<Value>) -> Res
         reply["loginFailed"] = json!(!signed_in && failed);
         reply["credentialStore"] = json!(if cfg!(windows) { "windows" } else { "none" });
     }
+    // The NSIS installer updates its own per-user installation. MSI deployments
+    // are maintained by Windows Installer instead.
+    if cfg!(windows) && matches!(action, Action::Preferences | Action::SavePreferences) {
+        reply["canApplyUpdate"] = json!(cli.with_file_name("uninstall.exe").is_file());
+    }
+    if action == Action::ApplyUpdate && reply["installed"] == true {
+        app.exit(0);
+    }
     Ok(reply)
 }
 
@@ -313,8 +343,42 @@ fn app_picker(app: tauri::AppHandle) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+fn startup_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::{menu::MenuBuilder, tray::TrayIconBuilder};
+    let menu = MenuBuilder::new(app)
+        .text("show", "打开 / Open GPT-Image Hub")
+        .text("exit", "退出 / Quit")
+        .build()?;
+    let mut tray = TrayIconBuilder::new().tooltip("GPT-Image Hub").menu(&menu);
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.on_menu_event(|app, event| match event.id.as_ref() {
+        "show" => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }
+        "exit" => app.exit(0),
+        _ => {}
+    })
+    .build(app)?;
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
+        .setup(|app| {
+            let silent = env::args_os().any(|arg| arg == "--silent");
+            if (!silent || startup_tray(app).is_err())
+                && let Some(window) = app.get_webview_window("main")
+            {
+                window.show()?;
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![hub])
         .run(tauri::generate_context!())

@@ -128,21 +128,11 @@ impl Job {
             "Up to five reference images are supported."
         );
         ensure!(
-            self.agent.as_deref().is_none_or(|a| matches!(
-                a,
-                "opencode"
-                    | "cursor"
-                    | "grok"
-                    | "claude"
-                    | "qwen"
-                    | "gemini"
-                    | "copilot"
-                    | "trae-cn"
-                    | "workbuddy"
-                    | "doubao"
-                    | "cli"
-                    | "other"
-            )),
+            self.agent.as_deref().is_none_or(|id| id != "chatgpt"
+                && (1..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
             "Use a known agent ID or other."
         );
         ensure!(
@@ -490,19 +480,21 @@ mod tests {
         );
     }
     #[test]
-    fn native_clients_cannot_request_hub_generation() {
-        for id in ["codex", "chatgpt", "Codex", "ChatGPT"] {
+    fn check_agent_id_syntax_without_accessing_the_local_registry() {
+        for id in ["chatgpt", "Codex", "ChatGPT", "", "../agent"] {
             let j = Job {
                 agent: Some(id.into()),
                 ..job("png")
             };
             assert!(j.plan().is_err());
         }
-        let j = Job {
-            agent: Some("opencode".into()),
-            ..job("png")
-        };
-        assert!(!j.plan().unwrap().paid);
+        for id in ["opencode", "codex", "antigravity", "deepseek"] {
+            let j = Job {
+                agent: Some(id.into()),
+                ..job("png")
+            };
+            assert!(!j.plan().unwrap().paid);
+        }
     }
     #[test]
     fn gif_timing_and_references() {

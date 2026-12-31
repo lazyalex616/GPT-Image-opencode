@@ -2,7 +2,12 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   accountState,
+  agentActions,
   afterLanguageSave,
+  changedPreferences,
+  hasDraft,
+  legacyTheme,
+  matchAgent,
   periodLabel,
   refreshAfter,
   taskPage,
@@ -30,22 +35,68 @@ test("language follows system until explicitly changed", () => {
   assert.equal(language("system", "fr-FR"), "en")
   assert.equal(language("en", "zh-CN"), "en")
 })
-test("reject legacy deployment targets and preserve detected eligibility", () => {
-  const row = { id: "grok", detected: true, canInstall: true }
+test("list installed agents first, keep Codex opt-in and exclude ChatGPT", () => {
+  const row = { id: "grok", installed: false, detected: true, canInstall: true, canManage: true }
+  const codex = { ...row, id: "codex", enabled: false }
   const items = targets([
     { ...row, id: "cursor", detected: false },
     row,
-    { ...row, id: "Codex" },
-    { ...row, id: "ChatGPT" },
+    codex,
+    { ...row, id: "claude", installed: true },
+    { ...row, id: " ChatGPT " },
   ])
   assert.deepEqual(
     items.map((t) => t.id),
-    ["grok", "cursor"],
+    ["claude", "grok", "codex", "cursor"],
   )
-  assert.deepEqual(items.filter(eligible), [row])
+  assert.deepEqual(items.filter(eligible), [row, codex])
+  assert.equal(agentActions(codex).install, true)
+  assert.equal(agentActions(codex).toggle, false)
   assert.equal(eligible({ ...row, installed: true, update: false }), false)
   assert.equal(eligible({ ...row, installed: true, update: true }), true)
   assert.equal(repairable({ ...row, installed: true, repairable: true, runtimeOk: false }), true)
+})
+test("installed agents can be toggled, updated and removed independently", () => {
+  const agent = { installed: true, detected: true, canManage: true, enabled: false, update: true, canInstall: true }
+  assert.deepEqual(agentActions(agent), { install: false, update: true, toggle: true, uninstall: true, export: false })
+  assert.equal(agentActions({ ...agent, enabled: true }).toggle, true)
+  assert.equal(agentActions({ ...agent, canManage: false }).uninstall, false)
+  assert.equal(agentActions({ ...agent, detected: false }).toggle, false)
+  const manual = { detected: true, canManage: false, canInstall: false, installed: false, reasonCode: "import" }
+  assert.deepEqual(agentActions(manual), {
+    install: false,
+    update: false,
+    toggle: false,
+    uninstall: false,
+    export: true,
+  })
+  assert.equal(agentActions({ ...manual, reasonCode: "protected" }).export, false)
+})
+test("agent search accepts IDs, translated names and whitespace", () => {
+  const qwen = { id: "qwen", name: "Qwen Code" }
+  assert.equal(matchAgent(qwen, "Qwen Code", "千问"), true)
+  assert.equal(matchAgent(qwen, "千问", "QWEN-CODE"), true)
+  assert.equal(matchAgent(qwen, "千问", "Codex"), false)
+  assert.equal(matchAgent({ id: "grok", name: "Grok Build" }, "Grok Build", " grokbuild "), true)
+})
+test("only migrate a known webview theme until native settings have been saved", () => {
+  const first = { initialized: false, theme: "system" }
+  assert.equal(legacyTheme(first, "dark"), "dark")
+  assert.equal(legacyTheme(first, "light"), "light")
+  for (const old of [null, "system", "invalid"]) assert.equal(legacyTheme(first, old), undefined)
+  assert.equal(legacyTheme({ ...first, initialized: true }, "dark"), undefined)
+})
+test("preference writes preserve other settings, omit platform flags and clear silent without startup", () => {
+  const data = { theme: "dark", language: "system", autoStart: true, silent: true, autoUpdate: false }
+  const native = { ...data, canApplyUpdate: true, initialized: true }
+  assert.deepEqual(changedPreferences(native, { language: "zh" }), { ...data, language: "zh" })
+  assert.deepEqual(changedPreferences(native, { autoStart: false }), { ...data, autoStart: false, silent: false })
+  assert.deepEqual(changedPreferences(native, { autoUpdate: true }), { ...data, autoUpdate: true })
+})
+test("an incomplete image draft is still an edit when checking for idle installation", () => {
+  assert.equal(hasDraft(base, { ...base }), false)
+  assert.equal(hasDraft(base, { ...base, maxPaid: 0 }), true)
+  assert.equal(hasDraft(base, { ...base, budgetCents: NaN }), true)
 })
 test("shared quota never invents an image count or reuses expired windows", () => {
   const p = { remainingPercent: 36, resetsAt: 5 }
@@ -105,7 +156,7 @@ test("batch history distinguishes unavailable, unreadable and empty journals", (
   assert.equal(taskPage(data, 2).page, 1)
 })
 test("deployment and repair refresh installed targets and runtime status", async () => {
-  for (const action of ["deploy", "repair", "uninstall"]) {
+  for (const action of ["deploy", "repair", "uninstall", "manage"]) {
     const calls = []
     await refreshAfter(action, {
       scan: async () => {

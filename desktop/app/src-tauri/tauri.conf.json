@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [{
-      "label": "main", "title": "GPT-Image Hub", "width": 1050, "height": 720,
+      "label": "main", "title": "GPT-Image Hub", "width": 1050, "height": 720, "visible": false,
       "minWidth": 800, "minHeight": 560, "center": true, "dragDropEnabled": false
     }],
     "security": {

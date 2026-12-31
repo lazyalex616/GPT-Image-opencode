@@ -1,21 +1,19 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { invoke } from "@tauri-apps/api/core"
 import {
-  ArrowUpRight,
   ArrowRight,
   CircleCheck,
   Download,
   KeyRound,
   Layers,
   LayoutDashboard,
-  Monitor,
-  Moon,
   PackageOpen,
   RefreshCw,
+  Search,
   Settings2,
   SlidersHorizontal,
-  Sun,
+  Trash2,
   Users,
   X,
   Activity,
@@ -24,7 +22,12 @@ import {
 } from "lucide-react"
 import {
   accountState,
+  agentActions,
   afterLanguageSave,
+  changedPreferences,
+  hasDraft,
+  legacyTheme,
+  matchAgent,
   periodLabel,
   refreshAfter,
   settle,
@@ -38,7 +41,18 @@ import {
   repairable,
   targets,
 } from "./state.ts"
-import type { Config, Language, Quota, Status, Target, TaskList } from "./state.ts"
+import type {
+  Config,
+  DesktopPreferences,
+  Operation,
+  Preferences,
+  Quota,
+  Release,
+  Status,
+  Target,
+  TaskList,
+} from "./state.ts"
+import { Settings, Switch, type UpdatePhase } from "./Settings.tsx"
 import "./style.css"
 
 type Platform = { os: string; arch: string; version: string }
@@ -50,6 +64,9 @@ type Action =
   | "quota"
   | "tasks"
   | "scan"
+  | "preferences"
+  | "savePreferences"
+  | "manage"
   | "settings"
   | "login"
   | "setKey"
@@ -59,12 +76,12 @@ type Action =
   | "capabilities"
   | "batch"
   | "update"
+  | "applyUpdate"
   | "uninstall"
   | "openRelease"
   | "export"
   | "models"
 const call = <T,>(action: Action, input: unknown = null) => invoke<T>("hub", { action, input })
-const themes = ["system", "light", "dark"] as const
 const fmt = (v?: number) => (v == null ? "—" : v.toLocaleString())
 const money = (v: number | null | undefined) => (v == null ? "—" : "$" + (v / 100).toFixed(2))
 function App() {
@@ -75,6 +92,7 @@ function App() {
     [status, setStatus] = useState<Status>()
   const [agents, setAgents] = useState<Target[]>(),
     [quota, setQuota] = useState<Quota>()
+  const [query, setQuery] = useState("")
   const [tasks, setTasks] = useState<TaskList | null>(),
     [taskIndex, setTaskIndex] = useState(0),
     [selected, setSelected] = useState<string[]>([])
@@ -83,22 +101,20 @@ function App() {
   const [notice, setNotice] = useState<{ msg: string; bad?: boolean }>()
   const [busy, setBusy] = useState(true),
     lock = useRef(false)
-  const [theme, setTheme] = useState(() => {
-    try {
-      return localStorage.getItem("hub-theme") || "system"
-    } catch {
-      return "system"
-    }
-  })
+  const [preferences, setPreferences] = useState<DesktopPreferences>()
+  const [systemLanguage, setSystemLanguage] = useState(navigator.language)
   const [now, setNow] = useState(Date.now() / 1000)
-  const [update, setUpdate] = useState<{ version: string; available: boolean }>()
+  const [update, setUpdate] = useState<Release>()
+  const [phase, setPhase] = useState<UpdatePhase>("idle")
+  const [loaded, setLoaded] = useState(false)
+  const updatePending = useRef(false)
   const keyField = useRef<HTMLInputElement>(null)
-  const zh = language(pref?.language ?? "system", navigator.language) === "zh"
+  const zh = language(preferences?.language ?? pref?.language ?? "system", systemLanguage) === "zh"
   const t = (cn: string, en: string) => (zh ? cn : en)
   const unknown = t("未知", "Unknown")
   const pages = [
     t("概览", "Overview"),
-    t("Agent 部署", "Agents"),
+    t("Agent 管理", "Agents"),
     t("账号连接", "Accounts"),
     t("生图设置", "Image defaults"),
     t("任务与用量", "Activity"),
@@ -114,20 +130,17 @@ function App() {
     document.documentElement.lang = zh ? "zh-CN" : "en-US"
   }, [zh])
   useEffect(() => {
-    document.documentElement.dataset.theme = theme
-    try {
-      localStorage.setItem("hub-theme", theme)
-    } catch {
-      /* Some private webviews only allow session preferences. */
-    }
-  }, [theme])
+    document.documentElement.dataset.theme = preferences?.theme ?? "system"
+  }, [preferences?.theme])
+  useEffect(() => {
+    const changed = () => setSystemLanguage(navigator.language)
+    window.addEventListener("languagechange", changed)
+    return () => window.removeEventListener("languagechange", changed)
+  }, [])
   function error(e: unknown) {
     const code = e instanceof Error ? e.message : String(e)
     const reason: Record<string, string> = {
-      CONFLICT: t(
-        "另一窗口已修改设置，请刷新后重试。",
-        "Settings changed in another window. Refresh before saving.",
-      ),
+      CONFLICT: t("另一窗口已修改设置，请刷新后重试。", "Settings changed in another window. Refresh before saving."),
       PRICE: t("设置预算前请先填写单次预估费用。", "Set an estimated unit cost before using a budget."),
       NO_CLI: t("找不到配套的命令行程序。", "The companion CLI is missing."),
       TIMEOUT: t("请求超时，请先刷新确认状态。", "Request timed out. Refresh to check the result."),
@@ -136,6 +149,8 @@ function App() {
         "Sign-in failed. Check terminal permissions and the official client, then retry.",
       ),
       INVALID_INPUT: t("请检查输入内容。", "Check the input values."),
+      PREFERENCES: t("设置未保存，请刷新后重试。", "Could not save preferences. Refresh and try again."),
+      MANAGE: t("未能更改 Agent 设置，请刷新后重试。", "Agent settings could not be changed. Refresh and try again."),
       FAILED: t("操作未完成，请检查命令行工具和账号状态。", "Operation failed. Check the CLI and account status."),
       EXPORT_FAILED: t("导出失败，请选择可写的空目录。", "Export failed. Choose a writable, empty directory."),
     }
@@ -167,12 +182,13 @@ function App() {
     setNotice({ msg })
   }
   async function scan() {
-    setSelected([])
     const data = await call<{ targets: Target[] }>("scan").catch((e) => {
       setAgents(undefined)
       throw e
     })
-    setAgents(targets(data.targets))
+    const clients = targets(data.targets)
+    setAgents(clients)
+    setSelected((old) => old.filter((id) => clients.some((a) => a.id === id && eligible(a))))
   }
   const taskView = taskPage(tasks, taskIndex)
   async function loadTasks() {
@@ -201,14 +217,44 @@ function App() {
     }
   }
   const read = { scan, status: loadStatus, quota: loadQuota, clearCatalog: () => setCatalog(undefined) }
+  async function loadPreferences() {
+    const data = await call<DesktopPreferences>("preferences")
+    let oldTheme = null
+    try {
+      oldTheme = localStorage.getItem("hub-theme")
+    } catch {
+      // The preferences service works even if the webview has no local storage.
+    }
+    const theme = legacyTheme(data, oldTheme)
+    if (!theme) return setPreferences(data)
+    setPreferences({ ...data, theme })
+    setPreferences(await call<DesktopPreferences>("savePreferences", changedPreferences(data, { theme })))
+  }
+  async function changePreferences(change: Partial<Preferences>) {
+    if (!preferences) return
+    const latest = await call<DesktopPreferences>("preferences")
+    for (const key of Object.keys(change) as (keyof Preferences)[]) {
+      if (latest[key] !== preferences[key] && latest[key] !== change[key]) throw Error("CONFLICT")
+    }
+    const next = changedPreferences(latest, change)
+    const saved = await call<DesktopPreferences>("savePreferences", next).catch(() => {
+      throw Error("PREFERENCES")
+    })
+    setPreferences(saved)
+    if (change.language && pref && draft) {
+      const state = afterLanguageSave(pref, draft, await call<Config>("settings"))
+      setPref(state.pref)
+      setDraft(state.draft)
+    }
+  }
   function refresh() {
     void run(async () => {
       setReceipts([])
       setCaps(undefined)
       setCatalog(undefined)
-      setUpdate(undefined)
       await settle([
         call<Platform>("platform").then(setHost),
+        loadPreferences(),
         call<Config>("settings").then((p) => {
           setPref(p)
           setDraft(p)
@@ -217,7 +263,7 @@ function App() {
         loadStatus(),
         loadTasks(),
         loadQuota(),
-      ])
+      ]).finally(() => setLoaded(true))
     })
   }
   useEffect(() => {
@@ -225,6 +271,69 @@ function App() {
     const timer = setInterval(() => setNow(Date.now() / 1000), 15000)
     return () => clearInterval(timer)
   }, [])
+  async function applyUpdate(quiet: boolean) {
+    await run(async () => {
+      updatePending.current = true
+      setPhase("installing")
+      try {
+        const installed = await call<Release>("applyUpdate", quiet ? { quiet: true } : null)
+        setUpdate(installed)
+        setPhase(installed.installed ? "installed" : installed.available ? "installFailed" : "idle")
+      } catch {
+        setPhase("installFailed")
+      } finally {
+        updatePending.current = false
+      }
+    })
+  }
+  async function checkUpdate() {
+    // A read can start while the switch's save is completing. Only serialize
+    // it with other update operations, not unrelated desktop commands.
+    if (updatePending.current) return
+    updatePending.current = true
+    setPhase("checking")
+    try {
+      const release = await call<Release>("update")
+      setUpdate(release)
+      setPhase("idle")
+      return release
+    } catch {
+      setUpdate(undefined)
+      setPhase("checkFailed")
+    } finally {
+      updatePending.current = false
+    }
+  }
+  // Re-read the current page and drafts after the network round trip. The
+  // installer exits the application, so leave a pending update in Settings
+  // if the user started editing while we were checking for a release.
+  const applyIfIdle = useEffectEvent(() => {
+    if (
+      preferences?.autoUpdate &&
+      preferences.canApplyUpdate &&
+      page === 0 &&
+      !confirm &&
+      !lock.current &&
+      !status?.loginPending &&
+      !selected.length &&
+      !hasDraft(pref, draft)
+    )
+      void applyUpdate(true)
+  })
+  useEffect(() => {
+    if (!loaded || !preferences?.autoUpdate) return
+    let active = true
+    const check = async () => {
+      const release = await checkUpdate()
+      if (active && release?.available) applyIfIdle()
+    }
+    void check()
+    const timer = setInterval(check, 24 * 60 * 60 * 1000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [loaded, preferences?.autoUpdate])
   const agentList = agents ?? [],
     detected = agentList.filter((a) => a.detected),
     installed = agentList.filter((a) => a.installed)
@@ -274,7 +383,10 @@ function App() {
         conflict: t("已有同名技能", "Existing skill"),
         unsafe: t("目录不可用", "Directory unavailable"),
         update: t("可更新", "Update ready"),
-        installed: t("已部署", "Installed"),
+        installed: t("已安装", "Installed"),
+        enabled: t("已开启", "Enabled"),
+        disabled: t("已关闭", "Disabled"),
+        uninstalled: t("已卸载", "Uninstalled"),
         link: t("可关联", "Ready to link"),
         install: t("可安装", "Ready to install"),
         current: t("已是最新", "Up to date"),
@@ -289,14 +401,29 @@ function App() {
     const ok = data.results.filter((r) => r.success).length
     setNotice({ bad: ok !== ids.length, msg: t("处理成功 ", "Completed ") + ok + " / " + ids.length })
   }
-  async function save(next: Config, langOnly = false) {
+  async function manage(id: string, operation: Operation) {
+    const result = await call<Report>("manage", { id, operation }).catch(() => {
+      throw Error("MANAGE")
+    })
+    setReceipts([result])
+    await refreshAfter("manage", read)
+    if (!result.success) throw Error("MANAGE")
+    if (operation === "install" || operation === "uninstall") {
+      const agent = agentList.find((a) => a.id === id)
+      done((agent ? name(agent) : id) + " · " + reason(result.reasonCode))
+    }
+  }
+  async function exportSkill() {
+    const d = await call<{ path?: string }>("export")
+    if (d.path) done(t("已导出到 ", "Exported to ") + d.path)
+  }
+  async function save(next: Config) {
     if (!pref) return
-    const merged = mergeSettings(pref, await call<Config>("settings"), next, langOnly)
+    const merged = mergeSettings(pref, await call<Config>("settings"), next, false)
     const saved = await call<Config>("saveSettings", merged)
-    const state = langOnly && draft ? afterLanguageSave(pref, draft, saved) : { pref: saved, draft: saved }
-    setPref(state.pref)
-    setDraft(state.draft)
-    if (!langOnly) done(t("已保存生图设置。", "Image defaults saved."))
+    setPref(saved)
+    setDraft(saved)
+    done(t("已保存生图设置。", "Image defaults saved."))
   }
   const go = (n: number) => {
     setPage(n)
@@ -322,43 +449,105 @@ function App() {
   const badge = (text: string, good = false) => <span className={good ? "tag ok" : "tag"}>{text}</span>
   const name = (a: Target) =>
     (
-      ({ doubao: t("豆包工作", "Doubao Work"), "trae-cn": t("TRAE 国内版", "TRAE China") }) as Record<
-        string,
-        string
-      >
+      ({
+        doubao: t("豆包工作", "Doubao Work"),
+        qwen: t("千问 · Qwen Code", "Qwen Code"),
+        "trae-cn": t("TRAE 国内版", "TRAE China"),
+      }) as Record<string, string>
     )[a.id] ?? a.name
+  const matches = agentList.filter((a) => matchAgent(a, name(a), query))
+  const totalEnabled = detected.filter((a) => a.installed && a.enabled).length
   const [catalog, setCatalog] = useState<string[]>()
   const agentRows = (list: Target[], editable: boolean) =>
     list.map((a) => {
       const result = receipts.find((r) => r.id === a.id)
-      const ok = !!a.installed && !a.update && a.runtimeOk !== false
+      const actions = agentActions(a)
+      const ok = !!a.installed && a.enabled && !a.update && a.runtimeOk !== false
+      const label = name(a)
+      const select = t("批量选择 ", "Select ") + label
+      const uninstall = t("卸载 ", "Uninstall ") + label + t(" 的技能", " skill")
       return (
-        <label className="row agent" key={a.id} title={[a.executable, a.path].filter(Boolean).join("\n")}>
-          {editable && (
-            <input
-              type="checkbox"
-              disabled={busy || !eligible(a)}
-              checked={eligibleIds.includes(a.id)}
-              onChange={(e) =>
-                setSelected(e.target.checked ? [...selected, a.id] : selected.filter((i) => i !== a.id))
-              }
-            />
-          )}
-          <span className="avatar">{name(a)[0]}</span>
-          <strong>{name(a)}</strong>
+        <div className="row agent" key={a.id} title={[a.executable, a.path].filter(Boolean).join("\n")}>
+          {editable &&
+            a.detected &&
+            (eligible(a) ? (
+              <input
+                type="checkbox"
+                aria-label={select}
+                title={select}
+                disabled={busy}
+                checked={eligibleIds.includes(a.id)}
+                onChange={(e) =>
+                  setSelected(e.target.checked ? [...selected, a.id] : selected.filter((i) => i !== a.id))
+                }
+              />
+            ) : (
+              <span className="check-space" />
+            ))}
+          <span className="avatar" aria-hidden="true">
+            {label[0]}
+          </span>
+          <div className="agent-name">
+            <strong>{label}</strong>
+            {a.detected && local && (
+              <small>
+                {fmt(local.agents?.[a.id] ?? 0)} {t("张", "saved")}
+              </small>
+            )}
+          </div>
           <span className="spacer" />
-          <small>
-            {fmt(local ? (local.agents?.[a.id] ?? 0) : undefined)} {t("张", "saved")}
-          </small>
           {badge(
             result && !result.success
               ? reason(result.reasonCode)
               : repairable(a)
                 ? t("需修复", "Repair needed")
-                : reason(a.reasonCode),
+                : a.installed && a.canManage && (!a.enabled || !a.update)
+                  ? reason(a.enabled ? "enabled" : "disabled")
+                  : reason(a.reasonCode),
             ok,
           )}
-        </label>
+          {editable && (
+            <div className="row agent-actions">
+              {actions.export && (
+                <button disabled={busy} onClick={() => run(exportSkill)}>
+                  <PackageOpen />
+                  {t("导出技能", "Export skill")}
+                </button>
+              )}
+              {actions.install && (
+                <button disabled={busy} onClick={() => run(() => manage(a.id, "install"))}>
+                  <Download />
+                  {t("安装", "Install")}
+                </button>
+              )}
+              {actions.update && (
+                <button disabled={busy} onClick={() => run(() => deploy("deploy", [a.id]))}>
+                  {t("更新", "Update")}
+                </button>
+              )}
+              {actions.toggle && (
+                <Switch
+                  label={label}
+                  value={a.enabled}
+                  disabled={busy}
+                  onChange={() => run(() => manage(a.id, a.enabled ? "disable" : "enable"))}
+                />
+              )}
+              {actions.uninstall && (
+                <button
+                  className="remove"
+                  disabled={busy}
+                  aria-label={uninstall}
+                  title={uninstall}
+                  onClick={() => run(() => manage(a.id, "uninstall"))}
+                >
+                  <Trash2 />
+                  {t("卸载", "Uninstall")}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       )
     })
   const costs = [
@@ -426,7 +615,7 @@ function App() {
   }
   return (
     <div className="app">
-      <aside>
+      <aside inert={phase === "installing"}>
         <div className="brand">
           <span>
             <Layers size={21} />
@@ -440,6 +629,9 @@ function App() {
               <button key={p} aria-current={page === i ? "page" : undefined} onClick={() => go(i)}>
                 <Icon />
                 {p}
+                {i === 5 && update?.available && phase !== "installed" && (
+                  <span className="update-dot" title={t("有可用更新", "Update available")} />
+                )}
               </button>
             )
           })}
@@ -456,7 +648,7 @@ function App() {
           <small>{host ? "v" + host.version + " · " + host.os + " " + host.arch : ""}</small>
         </div>
       </aside>
-      <main>
+      <main inert={phase === "installing"}>
         <div className="wrap">
           <header className="row">
             <h1>{pages[page]}</h1>
@@ -519,10 +711,7 @@ function App() {
               <section>
                 <div className="row">
                   <h2>Agents</h2>
-                  {badge(
-                    (agents ? detected.filter((a) => a.installed).length + " / " + detected.length : "—") +
-                      t(" 已部署", " installed"),
-                  )}
+                  {badge((agents ? totalEnabled + " / " + detected.length : "—") + t(" 已开启", " enabled"))}
                   <span className="spacer" />
                   <button className="link" onClick={() => go(1)}>
                     {t("管理部署", "Manage")}
@@ -536,7 +725,7 @@ function App() {
                     {busy
                       ? t("正在检测…", "Detecting…")
                       : t(
-                          "未检测到客户端，可在部署页导出技能包。",
+                          "未检测到客户端，可在 Agent 管理中导出技能。",
                           "No clients detected. Export a skill from Agents.",
                         )}
                   </p>
@@ -548,17 +737,18 @@ function App() {
             <>
               <section className="toolbar">
                 <div className="row">
-                  <h2>{t("可用客户端", "Local clients")}</h2>
+                  <label className="search">
+                    <Search size={16} />
+                    <input
+                      type="search"
+                      placeholder={t("搜索 Agent", "Search agents")}
+                      aria-label={t("搜索 Agent", "Search agents")}
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                    />
+                  </label>
                   <span className="spacer" />
-                  <button
-                    disabled={busy}
-                    onClick={() =>
-                      run(async () => {
-                        const d = await call<{ path?: string }>("export")
-                        if (d.path) done(t("已导出到 ", "Exported to ") + d.path)
-                      })
-                    }
-                  >
+                  <button disabled={busy} onClick={() => run(exportSkill)}>
                     <PackageOpen />
                     {t("导出技能", "Export skill")}
                   </button>
@@ -573,22 +763,42 @@ function App() {
                 </div>
                 <p>
                   {t(
-                    "选择要安装的 Agent。共用技能目录的客户端可能同时发现这个工具。",
-                    "Choose where to install the CLI and skill. Clients sharing a skill folder may also discover it.",
+                    "开关只控制该 Agent 的生图权限。共用目录的客户端仍可能看到技能。",
+                    "Each switch controls image access for one agent. Shared skills may still appear in other clients.",
                   )}
                 </p>
               </section>
-              <section>
-                {agentRows(detected, true)}
-                {!detected.length && <p>{t("没有检测到兼容客户端。", "No compatible clients detected.")}</p>}
-                {!!agentList.some((a) => !a.detected) && (
-                  <details>
-                    <summary>{t("其他客户端", "Other clients")}</summary>
-                    {agentRows(
-                      agentList.filter((a) => !a.detected),
-                      false,
+              <section className="clients">
+                <div className="row client-heading">
+                  <h2>{t("本机 Agent", "Local agents")}</h2>
+                  {agents && badge(totalEnabled + " / " + detected.length + t(" 已开启", " enabled"))}
+                </div>
+                {!agents ? (
+                  <p>
+                    {busy ? t("正在检测…", "Detecting…") : t("检测失败，请刷新。", "Scan failed. Refresh to retry.")}
+                  </p>
+                ) : query.trim() ? (
+                  matches.length ? (
+                    agentRows(matches, true)
+                  ) : (
+                    <p>{t("找不到匹配的 Agent。", "No matching agents.")}</p>
+                  )
+                ) : (
+                  <>
+                    {agentRows(detected, true)}
+                    {!detected.length && <p>{t("没有检测到兼容客户端。", "No compatible clients detected.")}</p>}
+                    {agentList.some((a) => !a.detected) && (
+                      <details>
+                        <summary>
+                          {t("其他客户端", "Other clients")} ({agentList.length - detected.length})
+                        </summary>
+                        {agentRows(
+                          agentList.filter((a) => !a.detected),
+                          true,
+                        )}
+                      </details>
                     )}
-                  </details>
+                  </>
                 )}
               </section>
             </>
@@ -636,8 +846,7 @@ function App() {
                     className="row"
                     onSubmit={(e) => {
                       e.preventDefault()
-                      if (status?.storedKey)
-                        ask(t("替换本机保存的 API 密钥？", "Replace the saved API key?"), saveKey)
+                      if (status?.storedKey) ask(t("替换本机保存的 API 密钥？", "Replace the saved API key?"), saveKey)
                       else void run(saveKey)
                     }}
                   >
@@ -676,9 +885,7 @@ function App() {
           )}
           {page === 3 && !draft && (
             <section>
-              {busy
-                ? t("读取中", "Working")
-                : t("无法读取设置，请刷新。", "Could not read settings. Please refresh.")}
+              {busy ? t("读取中", "Working") : t("无法读取设置，请刷新。", "Could not read settings. Please refresh.")}
             </section>
           )}
           {page === 3 && draft && (
@@ -770,10 +977,7 @@ function App() {
                     ].map(([label, id]) => [label, fmt(caps.subscription.observed?.[id])]),
                   )}
                   <p>
-                    {t(
-                      "历史记录无法保证下次的模型或尺寸。",
-                      "Past saves do not guarantee a particular model or size.",
-                    )}
+                    {t("历史记录无法保证下次的模型或尺寸。", "Past saves do not guarantee a particular model or size.")}
                   </p>
                 </section>
               )}
@@ -869,8 +1073,8 @@ function App() {
                     <div className="flow">
                       <strong>{job.id}</strong>
                       <small>
-                        {job.completed}/{job.total} · {t("待审", "Review")} {job.review} ·{" "}
-                        {t("需核对", "Uncertain")} {job.uncertain}
+                        {job.completed}/{job.total} · {t("待审", "Review")} {job.review} · {t("需核对", "Uncertain")}{" "}
+                        {job.uncertain}
                       </small>
                     </div>
                     <span className="spacer" />
@@ -907,120 +1111,97 @@ function App() {
           )}
           {page === 5 && (
             <>
-              <section>
-                <h2>{t("外观与语言", "Appearance and language")}</h2>
-                <div className="grid">
-                  <label>
-                    {t("语言", "Language")}
-                    <select
-                      value={pref?.language ?? "system"}
-                      disabled={!pref || busy}
-                      onChange={(e) => {
-                        const language = e.target.value as Language
-                        if (pref) void run(() => save({ ...pref, language }, true))
-                      }}
-                    >
-                      <option value="system">{t("跟随系统", "System")}</option>
-                      <option value="zh">简体中文</option>
-                      <option value="en">English</option>
-                    </select>
-                  </label>
-                  <div>
-                    <small>{t("主题", "Theme")}</small>
-                    <div className="row themes">
-                      {themes.map((value, i) => {
-                        const Icon = [Monitor, Sun, Moon][i]
-                        return (
-                          <button key={value} aria-pressed={theme === value} onClick={() => setTheme(value)}>
-                            <Icon />
-                            {[t("自动", "Auto"), t("浅色", "Light"), t("深色", "Dark")][i]}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                </div>
-              </section>
-              <section>
-                <h2>{t("安装维护", "Installation")}</h2>
-                <p>
-                  {t("引擎 ", "Engine ")}
-                  {status ? (status.engine ? ready : unavailable) : unknown} · {t("共享技能 ", "Shared skill ")}
-                  {status ? (status.skill ? ready : unavailable) : unknown}
-                </p>
+              <Settings
+                t={t}
+                preferences={preferences}
+                busy={busy}
+                phase={phase}
+                update={update}
+                version={host?.version}
+                onChange={(change) => run(() => changePreferences(change))}
+                onCheck={checkUpdate}
+                onApply={() => applyUpdate(false)}
+                onRelease={() =>
+                  run(async () => {
+                    await call("openRelease")
+                  })
+                }
+              />
+              <section className="preferences">
                 <div className="row">
-                  <button
-                    disabled={busy || !repairIds.length}
-                    onClick={() =>
-                      ask(t("修复以下客户端？", "Repair these clients?") + " " + repairIds.join(", "), () =>
-                        deploy("repair", repairIds),
-                      )
-                    }
-                  >
-                    {t("修复组件", "Repair")} ({repairIds.length})
-                  </button>
-                  <button
-                    className="danger"
-                    disabled={busy || !(installed.length || status?.skill || repairIds.length)}
-                    onClick={() =>
-                      ask(
-                        t(
-                          "移除所有客户端的共享技能？账号信息、成图和运行组件将保留。",
-                          "Remove the shared skill for all agents? Credentials, images and runtimes will remain.",
-                        ),
-                        async () => {
-                          const r = await call<{ removed: boolean }>("uninstall", { confirm: true })
-                          await refreshAfter("uninstall", read)
-                          done(
-                            r.removed
-                              ? t("已移除共享技能。", "Shared skill removed.")
-                              : t("没有受管技能可移除。", "No managed skill found."),
+                  <div className="flow">
+                    <h2>{t("Agent 管理", "Agents")}</h2>
+                    <small>
+                      {agents
+                        ? t(
+                            `检测到 ${detected.length} 个，已开启 ${totalEnabled} 个`,
+                            `${detected.length} detected · ${totalEnabled} enabled`,
                           )
-                        },
-                      )
-                    }
-                  >
-                    {t("移除共享技能", "Remove shared skill")}
-                  </button>
-                </div>
-              </section>
-              <section>
-                <div className="row">
-                  <h2>GPT-Image Hub {host?.version}</h2>
+                        : unknown}
+                    </small>
+                  </div>
                   <span className="spacer" />
-                  <button
-                    disabled={busy}
-                    onClick={() =>
-                      run(async () => setUpdate(await call<{ version: string; available: boolean }>("update")))
-                    }
-                  >
-                    {t("检查更新", "Check for updates")}
+                  <button onClick={() => go(1)}>
+                    {t("管理 Agent", "Manage agents")}
+                    <ArrowRight />
                   </button>
                 </div>
-                {update && (
+                <details className="maintenance">
+                  <summary>{t("安装维护", "Maintenance")}</summary>
                   <p>
-                    {update.available
-                      ? t("可用版本 ", "Update available ") + update.version
-                      : t("没有更新版本。", "No newer release available.")}
+                    {t("引擎 ", "Engine ")}
+                    {status ? (status.engine ? ready : unavailable) : unknown} · {t("共享技能 ", "Shared skill ")}
+                    {status ? (status.skill ? ready : unavailable) : unknown}
                   </p>
-                )}
-                <button
-                  className="link"
-                  disabled={busy}
-                  onClick={() =>
-                    run(async () => {
-                      await call("openRelease")
-                    })
-                  }
-                >
-                  GitHub Releases
-                  <ArrowUpRight />
-                </button>
+                  <div className="row">
+                    <button
+                      disabled={busy || !repairIds.length}
+                      onClick={() =>
+                        ask(t("修复以下客户端？", "Repair these clients?") + " " + repairIds.join(", "), () =>
+                          deploy("repair", repairIds),
+                        )
+                      }
+                    >
+                      {t("修复组件", "Repair")} ({repairIds.length})
+                    </button>
+                    <button
+                      className="danger"
+                      disabled={busy || !(installed.length || status?.skill || repairIds.length)}
+                      onClick={() =>
+                        ask(
+                          t(
+                            "移除所有客户端的共享技能？账号信息、成图和运行组件将保留。",
+                            "Remove the shared skill for all agents? Credentials, images and runtimes will remain.",
+                          ),
+                          async () => {
+                            const r = await call<{ removed: boolean }>("uninstall", { confirm: true })
+                            await refreshAfter("uninstall", read)
+                            done(
+                              r.removed
+                                ? t("已移除共享技能。", "Shared skill removed.")
+                                : t("没有受管技能可移除。", "No managed skill found."),
+                            )
+                          },
+                        )
+                      }
+                    >
+                      {t("移除共享技能", "Remove shared skill")}
+                    </button>
+                  </div>
+                </details>
               </section>
             </>
           )}
         </div>
       </main>
+      {phase === "installing" && (
+        <div className="installing" role="status">
+          <div className="row">
+            <RefreshCw className="spin" size={18} />
+            {t("正在下载并安装更新…", "Downloading and installing the update…")}
+          </div>
+        </div>
+      )}
       <dialog ref={modal} onCancel={() => setConfirm(undefined)} aria-label={t("确认操作", "Confirm action")}>
         <h2>{t("确认操作", "Confirm action")}</h2>
         <p>{confirm?.msg}</p>

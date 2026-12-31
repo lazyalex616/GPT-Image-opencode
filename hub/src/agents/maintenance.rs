@@ -74,8 +74,8 @@ impl Deployment {
         bail!("No undamaged runtime location is available.")
     }
     pub(super) fn restore(&self) -> Result<()> {
-        self.check(true)?;
-        if exists(&self.guide) && self.read_guide(true)?.is_none() {
+        let state = self.check(true)?;
+        if !state.custom_guide && exists(&self.guide) && self.read_guide(true)?.is_none() {
             let mut file = tempfile::NamedTempFile::new_in(&self.guide)?;
             file.write_all(skill::GUIDE.as_bytes())?;
             file.persist_noclobber(self.guide.join("SKILL.md"))?;
@@ -119,8 +119,13 @@ impl Deployment {
         } else {
             None
         };
+        let settings = self.store.join(management::FILE);
+        Choices::load(&self.home, true)?;
         let mut links = Vec::new();
-        for client in CLIENTS.iter().filter(|c| c.kind == Kind::Alias) {
+        for client in CLIENTS
+            .iter()
+            .filter(|c| matches!(c.kind, Kind::Alias | Kind::Private))
+        {
             let path = self.alias(client);
             let marker = self.link_marker(client);
             if !exists(&marker) {
@@ -130,15 +135,8 @@ impl Deployment {
                 );
                 continue;
             }
-            check_dirs(&self.home, path.parent().context("Missing link parent.")?)?;
-            ensure!(read_small(&marker)? == NAME, "Unknown alias owner.");
-            if exists(&path) {
-                ensure!(
-                    link(&fs::symlink_metadata(&path)?) && same_dir(&path, &self.guide),
-                    "Client link changed."
-                );
-            }
-            links.push((marker, path));
+            self.verify_destination(client)?;
+            links.push(client);
         }
         if let Some(change) = registration {
             change.commit()?;
@@ -146,23 +144,11 @@ impl Deployment {
         if exists(&owner) {
             fs::remove_file(&owner)?
         }
-        for (marker, path) in links {
-            if exists(&path) {
-                #[cfg(windows)]
-                {
-                    junction::delete(&path)?;
-                    if exists(&path) {
-                        ensure!(
-                            !link(&path.symlink_metadata()?),
-                            "Unexpected junction remnant."
-                        );
-                        fs::remove_dir(&path)?;
-                    }
-                }
-                #[cfg(unix)]
-                fs::remove_file(path)?;
-            }
-            fs::remove_file(marker)?;
+        for client in links {
+            self.disconnect(client)?;
+        }
+        if exists(&settings) {
+            fs::remove_file(settings)?;
         }
         // Never remove a live executable, credential, journal, user directory
         // or unmanaged registration. A running process can finish normally.

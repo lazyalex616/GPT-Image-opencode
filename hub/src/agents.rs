@@ -2,9 +2,12 @@
 //! chooses an executable, an arbitrary destination, a credential or a registry.
 mod discovery;
 mod maintenance;
+mod management;
 mod registry;
 use maintenance::verified_runtime;
-mod updates;
+use management::{Choices, Preference};
+pub use management::{manage, require_enabled};
+pub(crate) mod updates;
 use crate::{media, skill};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -48,6 +51,9 @@ fn reason_text(code: &str) -> &'static str {
         "unsafe" => ("专用目录不可用", "Client directory unavailable"),
         "update" => ("可更新", "Update available"),
         "installed" => ("已部署", "Installed"),
+        "enabled" => ("已启用", "Enabled"),
+        "disabled" => ("已关闭", "Disabled"),
+        "uninstalled" => ("已卸载", "Uninstalled"),
         "link" => ("可链接共享技能", "Can link to shared skill"),
         "install" => ("可部署共享技能", "Can install shared skill"),
         "current" => ("已是当前版本", "Already up to date"),
@@ -116,7 +122,7 @@ pub(crate) fn check_dirs(root: &Path, p: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("Missing destination")?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
@@ -130,6 +136,7 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct Client {
     id: &'static str,
     name: &'static str,
@@ -141,20 +148,22 @@ struct Client {
 enum Kind {
     Shared,
     Alias,
+    Private,
     Import,
 }
-const CLIENTS: &[Client] = &[
+include!("agents/catalog.rs");
+const CORE_CLIENTS: &[Client] = &[
     Client {
         id: "opencode",
         name: "OpenCode",
-        commands: &["opencode"],
+        commands: &["opencode", "opencode2"],
         private: ".config/opencode/skills",
         kind: Kind::Shared,
     },
     Client {
         id: "cursor",
         name: "Cursor",
-        commands: &["cursor", "cursor-agent"],
+        commands: &["cursor-agent", "cursor"],
         private: ".cursor/skills",
         kind: Kind::Shared,
     },
@@ -171,6 +180,34 @@ const CLIENTS: &[Client] = &[
         commands: &["claude"],
         private: ".claude/skills",
         kind: Kind::Alias,
+    },
+    Client {
+        id: "codex",
+        name: "Codex",
+        commands: &["codex"],
+        private: ".codex/skills",
+        kind: Kind::Private,
+    },
+    Client {
+        id: "antigravity",
+        name: "Antigravity IDE",
+        commands: &["antigravity"],
+        private: ".gemini/config/skills",
+        kind: Kind::Alias,
+    },
+    Client {
+        id: "antigravity-cli",
+        name: "Antigravity CLI",
+        commands: &["agy"],
+        private: ".gemini/antigravity-cli/skills",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "deepseek",
+        name: "DeepSeek Harness",
+        commands: &["dsh-tui", "dst", "dsh"],
+        private: ".dsh/skills",
+        kind: Kind::Shared,
     },
     Client {
         id: "qwen",
@@ -196,7 +233,7 @@ const CLIENTS: &[Client] = &[
     Client {
         id: "trae-cn",
         name: "TRAE 国内版",
-        commands: &["trae-cn"],
+        commands: &["traecli", "trae-cn"],
         private: ".trae-cn/skills",
         kind: Kind::Alias,
     },
@@ -210,7 +247,79 @@ const CLIENTS: &[Client] = &[
     Client {
         id: "doubao",
         name: "豆包工作",
-        commands: &["doubao-work"],
+        commands: &["doubao-work", "doubao"],
+        private: "",
+        kind: Kind::Import,
+    },
+    // Additional local integrations from Orca's TUI and skill-install catalogs
+    // and T3 Code's built-in drivers, beyond the shared skills directory table.
+    Client {
+        id: "openclaude",
+        name: "OpenClaude",
+        commands: &["openclaude"],
+        private: ".openclaude/skills",
+        kind: Kind::Alias,
+    },
+    Client {
+        id: "muse",
+        name: "Muse",
+        commands: &["muse"],
+        private: "",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "mimo-code",
+        name: "MiMo Code",
+        commands: &["mimo"],
+        private: "",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "omp",
+        name: "Oh My Pi",
+        commands: &["omp"],
+        private: "",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "prime-agent",
+        name: "Prime Agent",
+        commands: &["prime-agent"],
+        private: "",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "ante",
+        name: "Ante",
+        commands: &["ante"],
+        private: "",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "codebuff",
+        name: "Codebuff",
+        commands: &["codebuff"],
+        private: "",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "freebuff",
+        name: "Freebuff",
+        commands: &["freebuff"],
+        private: "",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "jcode",
+        name: "Jcode",
+        commands: &["jcode"],
+        private: "",
+        kind: Kind::Shared,
+    },
+    Client {
+        id: "aider",
+        name: "Aider",
+        commands: &["aider"],
         private: "",
         kind: Kind::Import,
     },
@@ -278,6 +387,38 @@ fn owned(dir: &Path) -> Result<Option<String>> {
     );
     Ok(Some(normalized))
 }
+// A customized guide may keep using the local runtime. It does not become
+// installer-owned again. Retain the original receipt and user bytes verbatim.
+fn customized(dir: &Path) -> bool {
+    let Ok(marker) = read_small(&dir.join(MARKER)) else {
+        return false;
+    };
+    let Ok(guide) = read_small(&dir.join("SKILL.md")) else {
+        return false;
+    };
+    let known = matches!(
+        marker.as_str(),
+        // The two manager guides shipped before 1.2.
+        "hub-v1:44be41902181f98668aa7bc7d982bbf650a1d17657748cdae23fba764767e49c"
+            | "hub-v1:cace9c7368be2925c74aecc5067c8cd99eec46d121ef5b9422f1cf792631543f"
+    ) || marker
+        == format!(
+            "hub-v1:{}",
+            fingerprint(canonical_guide(skill::GUIDE).as_bytes())
+        );
+    let text = canonical_guide(&guide);
+    known
+        && text
+            .trim_start_matches('\u{feff}')
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n"))
+            .is_some_and(|(metadata, body)| {
+                metadata
+                    .lines()
+                    .any(|line| line.trim() == "name: gpt-image-hub")
+                    && body.contains(".local/share/gpt-image-hub/active.txt")
+            })
+}
 fn bundle(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut names = vec![
         format!("{NAME}{}", env::consts::EXE_SUFFIX),
@@ -304,7 +445,8 @@ pub fn installed() -> bool {
         };
         valid_id(&id)
             && check_dirs(&home, &home.join(SKILLS).join(NAME)).is_ok()
-            && owned(&home.join(SKILLS).join(NAME)).is_ok_and(|v| v.is_some())
+            && (owned(&home.join(SKILLS).join(NAME)).is_ok_and(|v| v.is_some())
+                || customized(&home.join(SKILLS).join(NAME)))
             && verified_runtime(&home, &id)
     })
 }
@@ -359,7 +501,6 @@ impl Deployment {
         check_dirs(&self.home, &self.store.join("runtime"))?;
         check_dirs(&self.home, &self.guide)?;
         check_dirs(&self.home, &self.home.join(SKILLS).join("skill-registry"))?;
-        let guide = self.read_guide(repair)?;
         let file = self.store.join("active.txt");
         let active = if exists(&file) {
             Some(read_small(&file)?)
@@ -371,10 +512,18 @@ impl Deployment {
             check_dirs(&self.home, &self.store.join("runtime").join(value))?;
             self.guard_version(value)?;
         }
-        let installed = guide.is_some()
-            && active
-                .as_ref()
-                .is_some_and(|id| verified_runtime(&self.home, id));
+        let runtime_ok = active
+            .as_ref()
+            .is_some_and(|id| verified_runtime(&self.home, id));
+        let (installed, guide_current, custom_guide) = match self.read_guide(repair) {
+            Ok(guide) => (
+                runtime_ok && guide.is_some(),
+                guide.as_deref() == Some(canonical_guide(skill::GUIDE).as_str()),
+                false,
+            ),
+            Err(_) if runtime_ok && customized(&self.guide) => (true, true, true),
+            Err(err) => return Err(err),
+        };
         let owner = self.store.join("registry.owner");
         let can_migrate = if exists(&owner) {
             ensure!(
@@ -390,7 +539,7 @@ impl Deployment {
         let registration = registry::prepare(&self.registry(), &self.machine, can_migrate)?;
         let visibility = crate::codex_visibility::prepare(&self.home)?;
         let current = installed
-            && guide.as_deref() == Some(canonical_guide(skill::GUIDE).as_str())
+            && guide_current
             && active
                 .as_deref()
                 .is_some_and(|slot| maintenance::matches_slot(slot, &self.id))
@@ -401,42 +550,75 @@ impl Deployment {
             current,
             registration,
             visibility,
+            custom_guide,
+            choices: Choices::load(&self.home, active.is_some())?,
         })
     }
     fn alias(&self, c: &Client) -> PathBuf {
+        if let Some(dir) = discovery::custom_home(c) {
+            return dir.join("skills").join(NAME);
+        }
         self.home.join(c.private).join(NAME)
     }
-    fn row(&self, c: &Client, found: bool, state: Option<&State>) -> Value {
+    fn row(&self, c: &Client, channel: Option<&str>, state: Option<&State>) -> Value {
+        let found = channel.is_some();
         let alt = self.alias(c);
-        let alias = c.kind == Kind::Alias;
-        let path = if alias { &alt } else { &self.guide };
-        let linked = exists(&alt) && same_dir(&alt, &self.guide);
-        let active = found
-            && state.is_some_and(|s| s.installed)
-            && (!alias || linked)
-            && c.kind != Kind::Import
-            && (!exists(&alt) || linked);
-        let update = active && state.is_some_and(|s| !s.current);
-        let (can, reason) = if c.kind == Kind::Import {
-            (false, "import")
-        } else if !found {
-            (false, "missing")
-        } else if state.is_none() {
-            (false, "protected")
-        } else if exists(&alt) && !linked {
-            (false, "conflict")
-        } else if alias && check_dirs(&self.home, alt.parent().unwrap()).is_err() {
-            (false, "unsafe")
-        } else if update {
-            (true, "update")
-        } else if active {
-            (false, "installed")
-        } else if alias {
-            (true, "link")
+        let path = if matches!(c.kind, Kind::Alias | Kind::Private) {
+            &alt
         } else {
-            (true, "install")
+            &self.guide
         };
-        json!({"id":c.id,"name":c.name,"detected":found,"installed":active,"canInstall":can,"update":update,"path":if c.kind==Kind::Import{String::new()}else{path.components().collect::<PathBuf>().to_string_lossy().to_string()},"reasonCode":reason,"reason":reason_text(reason)})
+        let blocked = if c.kind == Kind::Import {
+            Some("import")
+        } else if !found {
+            Some("missing")
+        } else if state.is_none() {
+            Some("protected")
+        } else if !c.private.is_empty() && check_dirs(&self.home, alt.parent().unwrap()).is_err() {
+            Some("unsafe")
+        } else if self.verify_destination(c).is_err() {
+            Some("conflict")
+        } else {
+            None
+        };
+        let preference = state.and_then(|s| {
+            if channel == Some("config") && c.kind == Kind::Shared {
+                s.choices.explicit(c)
+            } else {
+                s.choices.get(c)
+            }
+        });
+        let disabled = preference == Some(Preference::Disabled);
+        let installed = blocked.is_none()
+            && state.is_some_and(|s| s.installed)
+            && (disabled
+                || (preference == Some(Preference::Enabled)
+                    && (c.kind == Kind::Shared || exists(&alt))));
+        let update = installed
+            && (state.is_some_and(|s| !s.current)
+                || (!disabled
+                    && c.kind == Kind::Private
+                    && owned(&alt).ok().flatten().as_deref()
+                        != Some(canonical_guide(skill::GUIDE).as_str())));
+        let can_install = blocked.is_none() && (!installed || update);
+        let reason = blocked.unwrap_or(if update {
+            "update"
+        } else if disabled {
+            "disabled"
+        } else if installed {
+            "installed"
+        } else if c.kind == Kind::Alias {
+            "link"
+        } else {
+            "install"
+        });
+        json!({
+            "id":c.id,"name":c.name,"detected":found,"installed":installed,
+            "enabled":installed && !disabled,"canManage":blocked.is_none(),
+            "canInstall":can_install,"update":update,
+            "path":if c.kind==Kind::Import { String::new() } else {path.components().collect::<PathBuf>().to_string_lossy().to_string()},
+            "reasonCode":reason,"reason":reason_text(reason)
+        })
     }
     fn prepare_bundle(&self) -> Result<String> {
         let root = self.store.join("runtime");
@@ -483,18 +665,20 @@ impl Deployment {
             }
         }
         // Create in place for inherited permissions. Only change verified Hub files.
-        let content = owned(&self.guide)?;
-        let marker = format!(
-            "hub-v1:{}",
-            fingerprint(canonical_guide(skill::GUIDE).as_bytes())
-        );
-        if content.is_none() {
-            fs::create_dir_all(self.home.join(SKILLS))?;
-            fs::create_dir(&self.guide)?;
-        }
-        if content.as_deref() != Some(canonical_guide(skill::GUIDE).as_str()) {
-            atomic(&self.guide.join("SKILL.md"), skill::GUIDE.as_bytes())?;
-            atomic(&self.guide.join(MARKER), marker.as_bytes())?;
+        if !state.custom_guide {
+            let content = owned(&self.guide)?;
+            let marker = format!(
+                "hub-v1:{}",
+                fingerprint(canonical_guide(skill::GUIDE).as_bytes())
+            );
+            if content.is_none() {
+                fs::create_dir_all(self.home.join(SKILLS))?;
+                fs::create_dir(&self.guide)?;
+            }
+            if content.as_deref() != Some(canonical_guide(skill::GUIDE).as_str()) {
+                atomic(&self.guide.join("SKILL.md"), skill::GUIDE.as_bytes())?;
+                atomic(&self.guide.join(MARKER), marker.as_bytes())?;
+            }
         }
         atomic(
             &self.store.join("runtime").join(&slot).join(".version"),
@@ -505,6 +689,10 @@ impl Deployment {
         Ok(())
     }
     fn connect(&self, c: &Client) -> Result<()> {
+        self.verify_destination(c)?;
+        if c.kind == Kind::Private {
+            return self.write_private(c);
+        }
         if c.kind == Kind::Alias {
             let alt = self.alias(c);
             if !exists(&alt) {
@@ -524,12 +712,15 @@ impl Deployment {
 struct State {
     installed: bool,
     current: bool,
+    custom_guide: bool,
     registration: Option<registry::Registration>,
     visibility: Option<crate::codex_visibility::Change>,
+    choices: Choices,
 }
 
 pub fn scan() -> Result<Value> {
     let deploy = Deployment::local()?;
+    let inventory = discovery::Inventory::new();
     let state = deploy.preflight().ok();
     let restored = if state.is_none() {
         deploy.check(true).ok()
@@ -541,22 +732,28 @@ pub fn scan() -> Result<Value> {
     let mut rows: Vec<_> = CLIENTS
         .iter()
         .map(|c| {
-            let info = discovery::find(c);
-            let mut row = deploy.row(c, info.is_some(), state.as_ref());
-            let candidate = deploy.row(c, info.is_some(), repair);
+            let info = inventory.find(c);
+            let channel = info.as_ref().map(|i| i.channel);
+            let mut row = deploy.row(c, channel, state.as_ref());
+            let restored_row = restored.as_ref().map(|s| deploy.row(c, channel, Some(s)));
             row["runtimeOk"] = json!(state.as_ref().is_some_and(|s| s.installed));
-            row["repairable"] = json!(
-                candidate["canInstall"] == true
-                    && candidate["installed"] != true
-                    && (exists(&deploy.guide) || exists(&deploy.store.join("active.txt")))
-                    && (c.kind == Kind::Shared || exists(&deploy.link_marker(c)))
-            );
+            let candidate = restored_row.as_ref().unwrap_or(&row);
+            let repairable = candidate["canInstall"] == true
+                && candidate["installed"] != true
+                && (exists(&deploy.guide) || exists(&deploy.store.join("active.txt")))
+                && (repair.is_some_and(|s| {
+                    s.choices.selected(c)
+                        && (channel != Some("config") || s.choices.explicit(c).is_some())
+                }) || exists(&deploy.link_marker(c)));
+            row["repairable"] = json!(repairable);
             discovery::annotate(&mut row, c, info, &usage);
             row
         })
         .collect();
     rows.sort_by_key(|r| r["detected"] != true);
-    Ok(json!({"targets":rows,"managed":exists(&deploy.registry())}))
+    Ok(
+        json!({"targets":rows,"managed":exists(&deploy.registry()),"customGuide":state.as_ref().is_some_and(|s|s.custom_guide)}),
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -597,15 +794,20 @@ fn deploy_selected(input: &str, repair: bool) -> Result<Value> {
     media::require_gif_support(&engine)?;
     let _lock = d.lock()?;
     let state = d.check(repair).ok();
+    let mut choices = state.as_ref().map(|s| s.choices.clone());
     let mut results = Vec::new();
+    let inventory = discovery::Inventory::new();
     let mut initialized = None;
     for client in selected {
-        let row = d.row(client, discovery::find(client).is_some(), state.as_ref());
+        let row = d.row(
+            client,
+            inventory.find(client).map(|i| i.channel),
+            state.as_ref(),
+        );
         let (success, reason) = if repair
             && (!exists(&d.guide) && !exists(&d.store.join("active.txt"))
-                || (client.kind == Kind::Alias
-                    && !exists(&d.link_marker(client))
-                    && !exists(&d.alias(client))))
+                || (!choices.as_ref().is_some_and(|prefs| prefs.selected(client))
+                    && !exists(&d.link_marker(client))))
         {
             (false, "protected")
         } else if row["detected"] == true && row["installed"] == true && row["update"] == false {
@@ -620,7 +822,14 @@ fn deploy_selected(input: &str, repair: bool) -> Result<Value> {
             }
         }) {
             (false, "runtimeFailed")
-        } else if d.connect(client).is_err() {
+        } else if d
+            .install_target(
+                client,
+                choices.as_mut().context("Unavailable settings.")?,
+                false,
+            )
+            .is_err()
+        {
             (false, "linkFailed")
         } else {
             (true, "installed")

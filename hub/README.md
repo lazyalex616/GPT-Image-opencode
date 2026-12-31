@@ -21,6 +21,12 @@ Set `agent` to a supported client ID to label successful saves. Local counters c
 
 ## Deployment
 
+List profiles with `agents scan`. A command, an application and a configuration directory are distinct signals. A configuration directory alone cannot launch a command. Discovery uses the bundled global skills table from [Vercel Skills](https://github.com/vercel-labs/skills), with CLI aliases and lookup paths informed by [Orca](https://github.com/stablyai/orca) and [T3 Code](https://github.com/pingdotgg/t3code). To refresh the table, update the pinned source in `scripts/sync-agents.mjs` and run it with Node after installing desktop dependencies.
+
+Pipe `{"id":"claude","operation":"disable"}` to `gpt-image-hub agents manage --stdin`. Operations are `install`, `enable`, `disable` and `uninstall`. These manage the Hub integration for that agent. Some applications share a skills directory, so disabled clients may still show the guide. The CLI checks the agent ID on labeled image jobs. The agent application itself stays installed.
+
+Read desktop preferences with `desktop preferences`. To save, pass `language`, `theme`, `autoStart`, `silent` and `autoUpdate` to `desktop save --stdin`. Language is shared with the CLI. Other image defaults are preserved.
+
 Use `agents repair --stdin` with selected targets to restore managed files. `agents update` checks GitHub. On Windows use `agents update --apply` to activate a verified build alongside the old one. `agents uninstall --confirm` removes owned skill files and managed registrations where applicable. Account data, user files, externally managed registry entries and immutable runtimes remain available.
 
 [WorkBuddy](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market) supports importing skill packages. For WorkBuddy and Doubao Work, export and import a skill in a compatible local client. Check local executable support separately. Discovery alone cannot verify an account or permission to run commands.
@@ -32,9 +38,9 @@ Run `gpt-image-hub agents scan` for a read-only inventory. For example, pipe `{"
 
 ### Upgrading from 1.0.1 or earlier
 
-Codex and ChatGPT are excluded from deployment and repair. The official Codex client still handles subscription sign-in and image requests for supported agents. Hub retains your account, generated images and batch history.
+Codex is off by default. Starting with 1.2.0, you can install a private Codex guide explicitly. ChatGPT remains outside the deployment list. The official Codex client still handles subscription sign-in and image requests for supported agents. Hub retains your account, generated images and batch history.
 
-An older manager may include Codex in its automatic update request. If that update fails, extract the 1.0.2 Hub archive, open the new manager, and select the supported agents again. Keep the shared skill directory in place for clients that use it. Existing sessions may retain the previous skill until a new chat starts.
+An older manager may include Codex in its automatic update request. If that update fails, extract the latest Hub archive, open the new manager, and select the supported agents again. Keep the shared skill directory in place for clients that use it. Existing sessions may retain the previous skill until a new chat starts.
 
 - With a compatible version-1 registry, Hub registers the skill for OpenCode on this machine. The visibility engine excludes Codex. Hub can migrate its own unmodified single-machine registration. It leaves custom entries alone.
 - Without a registry, Hub checks for an existing Codex profile in `CODEX_HOME` or `~/.codex`. It disables only the absolute path to the shared Hub `SKILL.md` in that profile. A conflicting entry, including an explicit manual enablement, stops deployment. Hub does not create a Codex profile.

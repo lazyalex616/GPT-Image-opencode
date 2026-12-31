@@ -255,6 +255,9 @@ dialog {
   color: var(--green);
   font-size: 13px;
   overflow-wrap: anywhere;
+  position: sticky;
+  top: 8px;
+  z-index: 1;
 }
 .notice button {
   border: none;
@@ -420,6 +423,65 @@ p:last-child {
   margin: 0 6px 0 0;
   accent-color: var(--accent);
 }
+.check-space {
+  width: 22px;
+  flex: none;
+}
+.agent-name {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+.agent-name strong {
+  overflow-wrap: anywhere;
+}
+.agent-actions {
+  gap: 16px;
+}
+.agent-actions:not(:has(button)) {
+  display: none;
+}
+.agent-actions button:not(.switch) {
+  padding: 6px 10px;
+}
+.agent-actions .remove {
+  color: var(--muted);
+  border-color: transparent;
+}
+.agent-actions .remove:hover:enabled {
+  color: var(--red);
+  border-color: var(--line);
+}
+.client-heading {
+  margin-bottom: 14px;
+}
+.clients .agent {
+  min-height: 61px;
+}
+.clients details {
+  margin-top: 5px;
+  border-top: 1px solid var(--line);
+}
+.search {
+  display: flex;
+  position: relative;
+  align-items: center;
+  flex: 0 1 295px;
+  min-width: 0;
+}
+.search svg {
+  position: absolute;
+  left: 12px;
+  pointer-events: none;
+  color: var(--muted);
+}
+.search input {
+  padding: 8px 10px 8px 36px;
+  font-size: 13px;
+}
+.search input::placeholder {
+  color: var(--muted);
+}
 .agent input:enabled {
   cursor: pointer;
 }
@@ -482,6 +544,107 @@ button[aria-pressed] {
 .themes {
   gap: 4px;
 }
+.preferences .grid {
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 1.2fr);
+}
+.preferences .grid label,
+.preferences .grid small {
+  font-size: 13px;
+}
+.preferences select {
+  display: block;
+}
+.themes button {
+  min-height: 39px;
+}
+.preferences .preference,
+.maintenance {
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+}
+.preference {
+  padding-top: 16px;
+  justify-content: space-between;
+}
+.preferences .nested {
+  border-top: none;
+  margin-top: 0;
+  padding-left: 20px;
+}
+.nested strong {
+  font-weight: 500;
+}
+.switch {
+  position: relative;
+  width: 40px;
+  height: 24px;
+  border-radius: 14px;
+  border: none;
+  background: var(--muted);
+  flex: none;
+}
+.switch[aria-checked="true"] {
+  background: #3d5fd7;
+}
+.switch:hover:enabled {
+  background: var(--muted);
+  box-shadow: 0 0 0 4px var(--soft);
+}
+.switch[aria-checked="true"]:hover:enabled {
+  background: #304cb7;
+  box-shadow: 0 0 0 4px var(--tint);
+}
+.switch::after {
+  content: "";
+  width: 18px;
+  height: 18px;
+  background: white;
+  border-radius: 50%;
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  box-shadow: 0 1px 2px #10193245;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .switch::after {
+    transition: transform 0.16s ease;
+  }
+}
+.switch[aria-checked="true"]::after {
+  transform: translateX(16px);
+}
+.update-dot {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.update-result {
+  justify-content: space-between;
+  margin-top: 14px;
+  padding: 9px 13px;
+  font-size: 13px;
+  background: var(--soft);
+  color: var(--accent);
+  border-radius: 9px;
+}
+.update-result.failed {
+  color: var(--red);
+}
+.installing {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  z-index: 2;
+  background: #10193270;
+}
+.installing .row {
+  background: var(--paper);
+  padding: 20px 28px;
+  border-radius: 12px;
+}
 form.row {
   margin-bottom: 12px;
 }
@@ -543,8 +706,22 @@ dialog::backdrop {
   .grid {
     gap: 14px;
   }
-  .themes svg {
+  .themes svg,
+  .remove svg {
     display: none;
+  }
+  .preferences .grid {
+    grid-template-columns: minmax(0, 1fr) minmax(235px, 1.25fr);
+  }
+  .clients .agent-name {
+    display: grid;
+    gap: 1px;
+  }
+  .agent-actions {
+    gap: 8px;
+  }
+  .agent-actions button:not(.switch) {
+    padding: 6px 7px;
   }
   .hero p {
     max-width: 64%;

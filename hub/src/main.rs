@@ -4,6 +4,7 @@ mod batch;
 mod codex;
 mod codex_visibility;
 mod credentials;
+mod desktop;
 mod media;
 mod settings;
 mod skill;
@@ -40,6 +41,11 @@ enum Action {
     Settings {
         #[arg(long)]
         stdin: bool,
+    },
+    /// Preferences shared by the installed and portable desktop managers.
+    Desktop {
+        #[command(subcommand)]
+        command: Desktop,
     },
     /// List local batch summaries without prompts.
     Tasks,
@@ -81,9 +87,28 @@ enum Action {
     },
 }
 #[derive(Subcommand)]
+enum Desktop {
+    Preferences,
+    Save {
+        #[arg(long, required = true)]
+        stdin: bool,
+    },
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Management {
+    id: String,
+    operation: String,
+}
+#[derive(Subcommand)]
 enum Agents {
     /// Read-only detection of local clients and existing installations.
     Scan,
+    /// Manage the integration for one agent.
+    Manage {
+        #[arg(long, required = true)]
+        stdin: bool,
+    },
     /// Restore manager-owned files for selected agents.
     Repair {
         #[arg(long, required = true)]
@@ -98,6 +123,10 @@ enum Agents {
     Update {
         #[arg(long)]
         apply: bool,
+        #[arg(long, requires = "apply")]
+        quiet: bool,
+        #[arg(long, requires = "apply")]
+        desktop: bool,
     },
     /// Install selected agent IDs from one JSON object on stdin.
     Deploy {
@@ -170,6 +199,7 @@ impl Input {
             )
         })?;
         let explicit = serde_json::from_str::<Value>(&buf)?.get("mode").is_some();
+        agents::require_enabled(job.agent.as_deref())?;
         settings::apply(&mut job, &settings::load()?, explicit)?;
         media::validate_paths(&job)?;
         Ok(job)
@@ -183,6 +213,7 @@ fn generate_guarded(
     let cfg = settings::load()?;
     let mut submitted = false;
     let outcome = submit(&job, allow_api, &cfg, || {
+        agents::require_enabled(job.agent.as_deref())?;
         before()?;
         submitted = true;
         Ok(())
@@ -260,6 +291,10 @@ fn run(cmd: Action) -> Result<Value> {
         }
         Action::Settings { stdin: true } => settings::save(&bounded(io::stdin().lock(), 4096)?)?,
         Action::Settings { stdin: false } => serde_json::to_value(settings::load()?)?,
+        Action::Desktop { command } => match command {
+            Desktop::Preferences => desktop::preferences()?,
+            Desktop::Save { .. } => desktop::save(&bounded(io::stdin().lock(), 4096)?)?,
+        },
         Action::Batch { input, allow_api } => {
             batch::run(&input.text(32 * 1024 * 1024)?, allow_api)?
         }
@@ -289,12 +324,20 @@ fn run(cmd: Action) -> Result<Value> {
         }
         Action::Agents { command } => match command {
             Agents::Scan => agents::scan()?,
+            Agents::Manage { .. } => {
+                let entry: Management = serde_json::from_str(&bounded(io::stdin().lock(), 4096)?)?;
+                agents::manage(&entry.id, &entry.operation)?
+            }
             Agents::Repair { .. } => agents::repair(&bounded(io::stdin().lock(), 4096)?)?,
             Agents::Uninstall { confirm } => {
                 ensure!(confirm, "Explicit confirmation required.");
                 agents::uninstall()?
             }
-            Agents::Update { apply } => agents::update(apply)?,
+            Agents::Update {
+                apply,
+                quiet,
+                desktop,
+            } => agents::update(apply, quiet, desktop)?,
             Agents::Deploy { .. } => agents::deploy(&bounded(io::stdin().lock(), 4096)?)?,
         },
         Action::Login => {

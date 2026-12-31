@@ -1,5 +1,5 @@
-//! Stable updates are fetched only on request. There is no background updater,
-//! caller-provided URL, shell interpolation of paths, or in-place replacement.
+//! Stable updates for the desktop managers. The desktop schedules checks;
+//! this CLI verifies the release and activates its already enabled integrations.
 use super::*;
 use std::time::Duration;
 const ENDPOINT: &str =
@@ -36,7 +36,7 @@ fn download(url: &str, limit: u64) -> Result<Vec<u8>> {
         .https_only(true)
         .max_redirects(3)
         .user_agent(concat!("GPT-Image-Hub/", env!("CARGO_PKG_VERSION")))
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(45)))
         .timeout_connect(Some(Duration::from_secs(10)))
         .build()
         .into();
@@ -102,6 +102,11 @@ mod windows {
         "README.md",
         "THIRD-PARTY.txt",
     ];
+    const ARCH: &str = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
 
     // Extract only known basenames, never an archive path. The archive and the
     // checksum manifest were already checked against GitHub's asset digests.
@@ -112,7 +117,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $z=[IO.Compression.ZipFile]::OpenRead($env:HUB_ZIP)
 try {
- $prefix='GPT-Image-Hub-Windows-x64/'
+ $prefix=$env:HUB_PREFIX
  $names=$env:HUB_NAMES.Split('|')
  foreach ($item in $z.Entries) {
    $name=$item.Name
@@ -140,6 +145,7 @@ try {
             .env("TMP", out)
             .env("HUB_ZIP", zip)
             .env("HUB_DIR", out)
+            .env("HUB_PREFIX", format!("GPT-Image-Hub-Windows-{ARCH}/"))
             .env("HUB_NAMES", FILES.join("|"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -173,7 +179,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $z=[IO.Compression.ZipFile]::Open($env:HUB_ZIP, [IO.Compression.ZipArchiveMode]::Create)
 try {
  foreach ($name in $env:HUB_NAMES.Split('|')) {
-   $s=$z.CreateEntry('GPT-Image-Hub-Windows-x64/'+$name).Open()
+   $s=$z.CreateEntry($env:HUB_PREFIX+$name).Open()
    try { $s.WriteByte(65) } finally { $s.Dispose() }
  }
 } finally { $z.Dispose() }
@@ -190,6 +196,7 @@ try {
             ])
             .current_dir(root.path())
             .env("HUB_ZIP", &zip)
+            .env("HUB_PREFIX", format!("GPT-Image-Hub-Windows-{ARCH}/"))
             .env("HUB_NAMES", FILES.join("|"))
             .creation_flags(0x08000000)
             .status()
@@ -233,26 +240,30 @@ try {
         );
         Ok(())
     }
-    pub(super) fn apply(info: &Value, tag: &str) -> Result<PathBuf> {
-        ensure!(cfg!(target_arch = "x86_64"), "Windows x64 is required.");
+    fn asset(info: &Value, tag: &str, manifest: &[u8], suffix: &str) -> Result<Vec<u8>> {
+        let file = format!("gpt-image-hub-{tag}-win32-{ARCH}{suffix}");
+        verify_manifest(info, manifest, &file)?;
+        let bytes = download(
+            &format!("{RELEASES}/download/v{tag}/{file}"),
+            128 * 1024 * 1024,
+        )?;
+        ensure!(
+            fingerprint(&bytes) == digest(info, &file)?,
+            "Downloaded release checksum mismatch."
+        );
+        Ok(bytes)
+    }
+
+    fn stage(tag: &str, bytes: &[u8]) -> Result<PathBuf> {
         let root = home()?;
         let releases = root.join(STORE).join("releases");
         let target = releases.join(tag);
         check_dirs(&root, &target)?;
-        let file = format!("gpt-image-hub-{tag}-win32-x64.zip");
-        let url = format!("{RELEASES}/download/v{tag}");
-        let manifest = download(&format!("{url}/SHA256SUMS"), 64 * 1024)?;
-        verify_manifest(info, &manifest, &file)?;
-        let bytes = download(&format!("{url}/{file}"), 64 * 1024 * 1024)?;
-        ensure!(
-            fingerprint(&bytes) == digest(info, &file)?,
-            "ZIP checksum mismatch."
-        );
         fs::create_dir_all(&releases)?;
         let mut zip = tempfile::Builder::new()
             .suffix(".zip")
             .tempfile_in(&releases)?;
-        zip.write_all(&bytes)?;
+        zip.write_all(bytes)?;
         zip.as_file().sync_all()?;
         let zip = zip.into_temp_path();
         let staged = tempfile::tempdir_in(&releases)?;
@@ -269,19 +280,142 @@ try {
             package_id(&target)? == id,
             "Installed package differs from the verified release."
         );
+        Ok(target)
+    }
+
+    fn powershell(script: &str) -> Result<Command> {
+        let root = PathBuf::from(env::var_os("SystemRoot").context("Missing system directory.")?);
+        let mut command = Command::new(root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+        command
+            .creation_flags(0x08000000)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(command)
+    }
+
+    fn portable(manager: &Path, quiet: bool) -> Result<()> {
+        crate::desktop::refresh_startup(manager)?;
+        let previous = env::current_exe()?.with_file_name(FILES[0]);
+        let script = r#"
+$ErrorActionPreference='Stop'
+$ws=New-Object -ComObject WScript.Shell
+foreach ($place in 'Programs','DesktopDirectory') {
+    $folder=[Environment]::GetFolderPath($place)
+    if (!$folder) {continue}
+    $path=Join-Path $folder 'GPT-Image Hub.lnk'
+    if ($place -ne 'Programs' -and !(Test-Path -LiteralPath $path)) {continue}
+    $link=$ws.CreateShortcut($path)
+    if (!$link.TargetPath -or $link.TargetPath -eq $env:HUB_PREVIOUS) {
+        $link.TargetPath=$env:HUB_NEW
+        $link.WorkingDirectory=[IO.Path]::GetDirectoryName($env:HUB_NEW)
+        $link.IconLocation=$env:HUB_NEW+',0'
+        $link.Save()
+    }
+}
+"#;
+        let status = powershell(script)?
+            .env("HUB_PREVIOUS", previous)
+            .env("HUB_NEW", manager)
+            .status()?;
+        ensure!(status.success(), "Unable to update the desktop shortcut.");
+        let mut command = Command::new(manager);
+        if quiet {
+            command.arg("--silent");
+        }
+        command
+            .current_dir(manager.parent().context("Missing release folder.")?)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+
+    fn installer(manager: &Path, quiet: bool, bytes: &[u8]) -> Result<()> {
+        let pid = env::var("GPT_IMAGE_MANAGER_PID")?.parse::<u32>()?;
+        let dir = tempfile::tempdir()?;
+        let setup = dir.path().join("HubSetup.exe");
+        fs::write(&setup, bytes)?;
+        // Meet the installer only after the calling Hub and its CLI have exited.
+        let script = r#"
+$ErrorActionPreference='Stop'
+try {
+    foreach ($id in @($env:HUB_MANAGER_PID,$env:HUB_CLI_PID)) {
+        $app=Get-Process -Id $id -ErrorAction SilentlyContinue
+        if ($app -and !$app.WaitForExit(60000)) {throw 'Hub did not exit'}
+    }
+    if ((Get-FileHash -LiteralPath $env:HUB_SETUP -Algorithm SHA256).Hash -ne $env:HUB_DIGEST) {throw 'Checksum mismatch'}
+    $dest=[IO.Path]::GetDirectoryName($env:HUB_MANAGER)
+    $p=Start-Process -FilePath $env:HUB_SETUP -ArgumentList ('/S /UPDATE /D='+$dest) -PassThru -Wait
+    if ($p.ExitCode -ne 0) {throw 'Installer failed'}
+    if ($env:HUB_QUIET -eq '1') {Start-Process -FilePath $env:HUB_MANAGER -ArgumentList '--silent'}
+    else {Start-Process -FilePath $env:HUB_MANAGER}
+} catch {
+    if ($env:HUB_QUIET -ne '1') {Start-Process 'https://github.com/lazyalex616/GPT-Image-opencode/releases/latest'}
+} finally {
+    Remove-Item -LiteralPath $env:HUB_SETUP -Force
+    [IO.Directory]::Delete([IO.Path]::GetDirectoryName($env:HUB_SETUP))
+}
+"#;
+        powershell(script)?
+            .env("HUB_MANAGER_PID", pid.to_string())
+            .env("HUB_CLI_PID", std::process::id().to_string())
+            .env("HUB_MANAGER", manager)
+            .env("HUB_SETUP", setup)
+            .env("HUB_DIGEST", fingerprint(bytes))
+            .env("HUB_QUIET", if quiet { "1" } else { "0" })
+            .current_dir(env::temp_dir())
+            .spawn()?;
+        let _ = dir.keep();
+        Ok(())
+    }
+
+    pub(super) fn apply(info: &Value, tag: &str, quiet: bool, desktop: bool) -> Result<PathBuf> {
+        let manifest = download(&format!("{RELEASES}/download/v{tag}/SHA256SUMS"), 64 * 1024)?;
         let targets: Vec<_> = super::super::scan()?["targets"]
             .as_array()
             .context("Unable to detect current agents.")?
             .iter()
-            .filter(|row| row["installed"] == true)
+            .filter(|row| row["installed"] == true && row["enabled"] == true)
             .filter_map(|row| row["id"].as_str().map(str::to_owned))
             .collect();
-        activate(&target, &targets)?;
-        Ok(target.join(FILES[0]))
+        let installed = env::current_exe()?.with_file_name("gpt-image-hub-desktop.exe");
+        let setup = if desktop {
+            ensure!(
+                installed.is_file()
+                    && installed.with_file_name("uninstall.exe").is_file()
+                    && env::var("GPT_IMAGE_MANAGER_PID").is_ok(),
+                "Start the installed manager first."
+            );
+            Some(asset(info, tag, &manifest, "-setup.exe")?)
+        } else {
+            None
+        };
+        if !desktop || !targets.is_empty() {
+            let target = stage(tag, &asset(info, tag, &manifest, ".zip")?)?;
+            activate(&target, &targets)?;
+            if !desktop {
+                let manager = target.join(FILES[0]);
+                portable(&manager, quiet)?;
+                return Ok(manager);
+            }
+        }
+        installer(&installed, quiet, &setup.context("Missing installer.")?)?;
+        Ok(installed)
     }
 }
 
-pub fn update(apply: bool) -> Result<Value> {
+pub fn update(apply: bool, quiet: bool, desktop: bool) -> Result<Value> {
+    #[cfg(not(windows))]
+    let _ = (quiet, desktop);
     let info: Value = serde_json::from_slice(&download(ENDPOINT, 1024 * 1024)?)?;
     let tag = latest(&info)?;
     let current = env!("CARGO_PKG_VERSION");
@@ -289,7 +423,7 @@ pub fn update(apply: bool) -> Result<Value> {
     let path: Option<PathBuf> = if apply && available {
         #[cfg(windows)]
         {
-            Some(windows::apply(&info, tag)?)
+            Some(windows::apply(&info, tag, quiet, desktop)?)
         }
         #[cfg(not(windows))]
         bail!("Download the archive for your platform from {RELEASES}/tag/v{tag}.")

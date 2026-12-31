@@ -17,6 +17,10 @@ pub enum Action {
     Models,
     Capabilities,
     Settings,
+    Preferences,
+    SavePreferences,
+    Manage,
+    ApplyUpdate,
     SaveSettings,
     SetKey,
     Login,
@@ -48,11 +52,18 @@ fn valid_id(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
 }
 
+// The bundled CLI owns the agent catalog and resolves all destinations.
+fn agent_id(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|id| id != "chatgpt" && valid_id(id))
+}
+
 pub fn prepare(action: Action, input: Value) -> Result<Request> {
     use Action::*;
     let mut stdin = None;
     let args: &'static [&str] = match action {
-        SaveSettings | Deploy | Repair | Batch => {
+        SaveSettings | SavePreferences | Manage | Deploy | Repair | Batch => {
             let fields = input.as_object().ok_or(INVALID)?;
             let bytes = serde_json::to_vec(&input).map_err(|_| INVALID)?;
             if bytes.len() > 4096 {
@@ -61,6 +72,19 @@ pub fn prepare(action: Action, input: Value) -> Result<Request> {
             stdin = Some(Zeroizing::new(bytes));
             match action {
                 SaveSettings => &["settings", "--stdin"], // CLI validates the complete settings schema.
+                SavePreferences => &["desktop", "save", "--stdin"],
+                Manage => {
+                    if fields.len() != 2
+                        || !agent_id(&input["id"])
+                        || !matches!(
+                            input["operation"].as_str(),
+                            Some("install" | "uninstall" | "enable" | "disable")
+                        )
+                    {
+                        return Err(INVALID);
+                    }
+                    &["agents", "manage", "--stdin"]
+                }
                 Batch => {
                     if fields.len() != 2
                         || !input["id"].as_str().is_some_and(valid_id)
@@ -72,24 +96,7 @@ pub fn prepare(action: Action, input: Value) -> Result<Request> {
                 }
                 _ => {
                     let ids = input["targets"].as_array().ok_or(INVALID)?;
-                    if fields.len() != 1
-                        || ids.is_empty()
-                        || ids.iter().any(|id| {
-                            !matches!(
-                                id.as_str(),
-                                Some(
-                                    "opencode"
-                                        | "cursor"
-                                        | "grok"
-                                        | "claude"
-                                        | "qwen"
-                                        | "gemini"
-                                        | "copilot"
-                                        | "trae-cn"
-                                )
-                            )
-                        })
-                    {
+                    if fields.len() != 1 || ids.is_empty() || !ids.iter().all(agent_id) {
                         return Err(INVALID);
                     }
                     if action == Deploy {
@@ -120,6 +127,9 @@ pub fn prepare(action: Action, input: Value) -> Result<Request> {
             }
         }
         Uninstall if input == json!({"confirm":true}) => &["agents", "uninstall", "--confirm"],
+        ApplyUpdate if input == json!({"quiet":true}) => {
+            &["agents", "update", "--apply", "--desktop", "--quiet"]
+        }
         _ if !input.is_null() => return Err(INVALID),
         Status => &["status"],
         Quota => &["quota"],
@@ -127,6 +137,8 @@ pub fn prepare(action: Action, input: Value) -> Result<Request> {
         Models => &["models"],
         Capabilities => &["capabilities"],
         Settings => &["settings"],
+        Preferences => &["desktop", "preferences"],
+        ApplyUpdate => &["agents", "update", "--apply", "--desktop"],
         Scan => &["agents", "scan"],
         Update => &["agents", "update"],
         Export => &["skill", "export", "--dir"],
@@ -154,9 +166,9 @@ mod tests {
     fn explicit_supported_targets_only() {
         for ids in [
             json!([]),
-            json!(["codex"]),
+            json!(["../codex"]),
             json!(["chatgpt"]),
-            json!(["cursor", "codex"]),
+            json!(["cursor", ""]),
         ] {
             assert!(prepare(Action::Deploy, json!({"targets":ids})).is_err());
         }
@@ -167,6 +179,16 @@ mod tests {
         .unwrap();
         assert_eq!(req.args, &["agents", "repair", "--stdin"]);
         assert!(req.stdin.is_some());
+        assert!(prepare(Action::Manage, json!({"id":"codex","operation":"enable"})).is_ok());
+        assert!(prepare(Action::Manage, json!({"id":"claude","operation":"run"})).is_err());
+        assert!(prepare(Action::ApplyUpdate, json!({"url":"file:///"})).is_err());
+        assert_eq!(
+            prepare(Action::ApplyUpdate, json!({"quiet":true}))
+                .unwrap()
+                .args
+                .last(),
+            Some(&"--quiet")
+        );
     }
 
     #[test]

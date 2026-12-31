@@ -17,7 +17,7 @@ using Json = System.Collections.Generic.Dictionary<string, object>;
 
 [assembly: System.Reflection.AssemblyTitle("GPT-Image Hub")]
 [assembly: System.Reflection.AssemblyProduct("GPT-Image Hub")]
-[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
 
 namespace GptImageHub
 {
@@ -41,14 +41,19 @@ namespace GptImageHub
             try { return Preview.Run(args[0]); }
             catch (Exception ex) { Console.Error.WriteLine(ex.GetType().Name + " " + ex.Message); return 1; }
 #else
-            // Reopen only our management window for a language change. Agents are independent.
+            bool silent=args.Contains("--silent");
             do {
+                bool returnToSettings=Reopen;
                 Reopen = false;
-                Json preferences = null;
+                Json preferences = null, desktop = null;
+                try { desktop = Hub.Call("desktop preferences",null,true).GetAwaiter().GetResult(); }
+                catch (Exception) { /* A legacy CLI can still supply the display language. */ }
                 try { preferences = Hub.Call("settings",null,true).GetAwaiter().GetResult(); }
                 catch (Exception) { /* Keep deployment and login accessible if the CLI is missing. */ }
-                Ui.Language = preferences == null ? "system" : Hub.Field(preferences,"language");
-                using (var form = new HubForm(0,preferences)) Application.Run(form);
+                Ui.Language = Hub.Field(desktop ?? preferences ?? new Json(),"language");
+                Ink.Dark = Ink.IsDark(Hub.Field(desktop ?? new Json(),"theme"));
+                using (var form = new HubForm(0,preferences,desktop,silent,returnToSettings)) Application.Run(form);
+                silent=false;
             } while (Reopen);
             return 0;
 #endif
@@ -97,6 +102,7 @@ namespace GptImageHub
             switch (Hub.Field(target,"id"))
             {
                 case "doubao": return T("豆包工作","Doubao Work");
+                case "qwen": return T("千问 Qwen Code","Qwen Code");
                 case "trae-cn": return T("TRAE 国内版","TRAE China");
                 default: return Hub.Field(target,"name");
             }
@@ -105,6 +111,8 @@ namespace GptImageHub
         // Current CLIs send reasonCode. Earlier previews sent only the Chinese description.
         internal static readonly Dictionary<string,string[]> Reasons = new Dictionary<string,string[]> {
             {"import",new [] {"需导出后按客户端要求导入","Export the skill and import it in the app."}},
+            {"disabled",new [] {"已关闭","Disabled"}},
+            {"enabled",new [] {"已启用","Enabled"}},
             {"missing",new [] {"未检测到客户端","App not detected."}},
             {"protected",new [] {"存在同名文件或登记限制，已保护","An existing file or registry rule prevents installation."}},
             {"conflict",new [] {"专用目录已有同名技能","This agent already has a skill with the same name."}},
@@ -138,6 +146,9 @@ namespace GptImageHub
 
     static class Hub
     {
+#if OFFLINE
+        internal static Func<string,string,Json> Fixture;
+#endif
         // Never launch the Hub by searching a project directory or PATH.
         internal static readonly string Exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gpt-image-hub.exe");
         internal static bool Installed { get { return File.Exists(Exe); } }
@@ -179,6 +190,11 @@ namespace GptImageHub
                 (!Flag(target,"installed") || Flag(target,"update"));
         }
 
+        internal static bool Enabled(Json target)
+        {
+            return target.ContainsKey("enabled") ? Flag(target,"enabled") : Flag(target,"installed");
+        }
+
         internal static bool IsLocal(string path)
         {
             if (String.IsNullOrEmpty(path) || path.Length < 3 || path[1] != ':' ||
@@ -211,6 +227,7 @@ namespace GptImageHub
             if (command.StartsWith("skill ", StringComparison.Ordinal))
                 return new Failure(Ui.T("导出失败，请检查目录权限和同名文件。","Export failed. Check folder permissions and existing files."));
             if (command == "agents scan") return new Failure(Ui.T("扫描失败，请重新扫描或导出技能包。","Scan failed. Scan again or export the skill."));
+            if (command.StartsWith("desktop ", StringComparison.Ordinal)) return new Failure(Ui.T("未能确认桌面设置，请检查启动项和配套 CLI，再重试。","Could not confirm desktop settings. Check startup permissions and the companion CLI, then retry."));
             if (command == "agents deploy --stdin") return new Failure(Ui.T("部署结果未知，请重新扫描，确认当前安装状态。","Could not verify installation. Scan again to check."));
             if (command.StartsWith("settings",StringComparison.Ordinal)) return new Failure(Ui.T("无法确认偏好设置，请检查额度限制和本机设置文件。","Could not verify preferences. Check your limits and the local settings file."));
             if (command.StartsWith("agents update",StringComparison.Ordinal)) return new Failure(Ui.T("更新未确认，请检查网络、版本或下载文件校验。","Update unconfirmed. Check connectivity, release availability and file integrity."));
@@ -243,6 +260,9 @@ namespace GptImageHub
 
         internal static Task<Json> Call(string command, string input, bool requireJson)
         {
+#if OFFLINE
+            if (Fixture!=null) return Task.FromResult(Fixture(command,input));
+#endif
             return Task.Run(delegate {
 #if OFFLINE
                 if (command != "--pipe-test") throw new InvalidOperationException("No CLI calls in preview mode");
@@ -278,7 +298,9 @@ namespace GptImageHub
                         child.StandardInput.BaseStream.Close();
                     }
                     // Bound the wait without killing an update or an active agent.
-                    if (!child.WaitForExit(command.StartsWith("agents update",StringComparison.Ordinal) ? 120000 : 60000))
+                    int timeout=command.StartsWith("agents update --apply",StringComparison.Ordinal) ? 300000 :
+                        command.StartsWith("agents update",StringComparison.Ordinal) ? 120000 : 60000;
+                    if (!child.WaitForExit(timeout))
                         throw new Failure(Ui.T("等待超时。请刷新核对状态，勿重复操作。","Timed out. Refresh status before trying again."));
                     Task.WaitAll(stdout, stderr);
 #if OFFLINE
@@ -297,15 +319,31 @@ namespace GptImageHub
 
     static class Ink
     {
-        public static readonly Color Navy = Color.FromArgb(20, 32, 55);
-        public static readonly Color Body = Color.FromArgb(28, 43, 70);
-        public static readonly Color Muted = Color.FromArgb(85, 100, 126);
+        internal static bool Dark;
+        internal static bool IsDark(string theme)
+        {
+            if (theme == "dark" || theme == "light") return theme=="dark";
+            try {
+                object value=Microsoft.Win32.Registry.GetValue(
+                    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1);
+                return value is int && (int)value==0;
+            }
+            catch (Exception) { return false; }
+        }
+
+        public static Color Surface { get { return Dark ? Color.FromArgb(27, 32, 43) : Color.White; } }
+        public static Color Navy { get { return Dark ? Color.FromArgb(17, 22, 33) : Color.FromArgb(20, 32, 55); } }
+        public static Color Body { get { return Dark ? Color.FromArgb(239, 243, 252) : Color.FromArgb(28, 43, 70); } }
+        public static Color Muted { get { return Dark ? Color.FromArgb(180, 192, 211) : Color.FromArgb(85, 100, 126); } }
         public static readonly Color Pale = Color.FromArgb(172, 191, 218);
-        public static readonly Color Line = Color.FromArgb(215, 222, 233);
-        public static readonly Color Fog = Color.FromArgb(244, 247, 251);
-        public static readonly Color Accent = Color.FromArgb(44, 94, 225);
-        public static readonly Color Good = Color.FromArgb(0, 116, 90);
-        public static readonly Color Error = Color.FromArgb(169, 62, 38);
+        public static Color Line { get { return Dark ? Color.FromArgb(65, 77, 100) : Color.FromArgb(215, 222, 233); } }
+        public static Color Fog { get { return Dark ? Color.FromArgb(40, 48, 64) : Color.FromArgb(244, 247, 251); } }
+        public static Color Tint { get { return Dark ? Color.FromArgb(38, 57, 90) : Color.FromArgb(232, 240, 255); } }
+        public static Color Accent { get { return Dark ? Color.FromArgb(132, 178, 255) : Primary; } }
+        public static readonly Color Primary = Color.FromArgb(44, 94, 225);
+        public static Color Good { get { return Dark ? Color.FromArgb(103, 221, 186) : Color.FromArgb(0, 116, 90); } }
+        public static Color Error { get { return Dark ? Color.FromArgb(255, 150, 132) : Color.FromArgb(169, 62, 38); } }
+        internal static Color[] Palette { get { return new [] { Surface, Navy, Body, Muted, Line, Fog, Tint, Accent, Good, Error }; } }
 
         public static GraphicsPath Round(Rectangle r, int radius)
         {
@@ -352,7 +390,7 @@ namespace GptImageHub
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Color fill = Primary ? Ink.Accent : Color.White;
+            Color fill = Primary ? Ink.Primary : Ink.Surface;
             Color text = Primary ? Color.White : Ink.Body;
             if (Nav)
             {
@@ -430,6 +468,30 @@ namespace GptImageHub
         }
     }
 
+    // Keep native check box focus, screen reader state and keyboard handling.
+    sealed class Toggle : CheckBox
+    {
+        internal Toggle()
+        {
+            Cursor=Cursors.Hand;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            int height=(int)(Height*.65), width=height*2-2, margin=Math.Max(2,height/7);
+            var track=new Rectangle((Width-width)/2,(Height-height)/2,width,height);
+            var fill=!Enabled ? Ink.Line : Checked ? Ink.Primary : Color.FromArgb(111,126,149);
+            using (var path=Ink.Round(track,height/2))
+            using (var brush=new SolidBrush(fill)) g.FillPath(brush,path);
+            int size=height-2*margin;
+            g.FillEllipse(Brushes.White, Checked ? track.Right-margin-size : track.X+margin,track.Y+margin,size,size);
+            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle, Ink.Body, BackColor);
+        }
+    }
+
     sealed class Entry : Panel
     {
         public TextBox Box;
@@ -437,8 +499,8 @@ namespace GptImageHub
         public Entry(int pad)
         {
             edge = pad;
-            BackColor = Color.White;
-            Box = new TextBox { BorderStyle = BorderStyle.None };
+            BackColor = Ink.Surface;
+            Box = new TextBox { BorderStyle = BorderStyle.None, BackColor=Ink.Surface, ForeColor=Ink.Body };
             Controls.Add(Box);
             Box.GotFocus += delegate { Invalidate(); };
             Box.LostFocus += delegate { Invalidate(); };
@@ -478,21 +540,30 @@ namespace GptImageHub
         readonly Label[] totals = new Label[4];
         Label subInfo, apiInfo, accountHint, storageInfo, notice, summary, guidance;
         Label plan, remainingTitle, resetTitle, imageRemaining, imageReset, usageHint, stamp;
-        Entry secret;
+        Entry secret, search;
+        Label noResults;
+        ActionButton showCatalog;
+        bool allAgents;
         ActionButton login, keyButton, install;
         Json[] agents = new Json[0];
         bool signedIn, storedKey, fromEnv, statusKnown, busy, quotaRead, scanned, readingStatus, engineReady;
         const int Home = 3, Defaults = 4, Settings = 5, Usage = 2;
         readonly string[] modes = { "subscription", "auto", "api" };
         readonly string[] languages = { "system", "en", "zh" };
+        readonly string[] themes = { "system", "light", "dark" };
         readonly string[] models = { "gpt-image-2.6-sunburst","gpt-image-2.6-flare","gpt-image-2.5-sunburst","gpt-image-2.5-flare","gpt-image-2" };
         readonly Dictionary<string,NumericUpDown> numbers = new Dictionary<string,NumericUpDown>();
-        ComboBox language, route, model;
+        ComboBox language, theme, route, model;
+        Toggle autoStart, silentStart, autoUpdate;
+        Label silentLabel;
+        NotifyIcon tray;
+        bool startHidden, updating;
+        DateTime nextUpdate=DateTime.MinValue;
         Label accountLine, homeAgents, homeLeft, homeTime, homeMode, homeCount, homeAdvice, healthLine, versionLine;
         Label extra, estimate, byAgent, queueStatus, capHint;
-        ActionButton fix, remove, applyUpdate, saveLanguage, saveDefaults;
+        ActionButton fix, remove, applyUpdate, checkUpdate, saveDesktop, saveDefaults;
         Panel queue, taskRows;
-        Json preferences, lastQuota = new Json();
+        Json preferences, desktop, lastQuota = new Json();
         readonly Timer clock = new Timer {Interval=30000};
         int page;
         bool showingTasks;
@@ -555,10 +626,14 @@ namespace GptImageHub
             }
         }
 
-        internal HubForm(float previewScale = 0, Json initial = null)
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        internal HubForm(float previewScale = 0, Json initial = null, Json options = null, bool silent = false, bool settings = false)
         {
             AutoScaleMode = AutoScaleMode.None;
             using (Graphics g = CreateGraphics()) scale = previewScale > 0 ? previewScale : g.DpiX / 96f;
+            startHidden=silent;
             if (previewScale == 0)
             {
                 Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
@@ -572,7 +647,7 @@ namespace GptImageHub
             ClientSize = new Size(S(684), S(558));
             Text = "GPT-Image Hub";
             Icon = WindowIcon();
-            BackColor = Color.White;
+            BackColor = Ink.Surface;
             ForeColor = Ink.Body;
             Font = Face(13, false);
             DoubleBuffered = true;
@@ -588,7 +663,7 @@ namespace GptImageHub
                 int n = order[i];
                 tabs[n] = ButtonFor(side, nav[n], 11, 84+i*47, 132, 41, false, delegate { Switch(n); });
                 tabs[n].NavIcon = n;
-                pages[n] = Place(this, new Panel { BackColor = Color.White, Visible = false }, 178, 18, PageWidth, 455);
+                pages[n] = Place(this, new Panel { BackColor = Ink.Surface, Visible = false }, 178, 18, PageWidth, 455);
             }
             Copy(side, "v"+AppVersion, 18, 382, 121, 19, 12, Ink.Pale, false);
             Place(side, new Panel { BackColor = Color.FromArgb(56, 72, 100) }, 18, 417, 118, 1);
@@ -604,18 +679,33 @@ namespace GptImageHub
             BuildDefaults(pages[Defaults]);
             BuildSettings(pages[Settings]);
             DisplaySettings(initial);
+            DisplayDesktop(options);
             clock.Tick += delegate { UpdateHome(); };
             Place(this, new Panel { BackColor = Ink.Line }, 178, 478, PageWidth, 1);
             notice = Copy(this, "", 178, 489, PageWidth, 54, 12, Ink.Muted, false);
             install = ButtonFor(this, Ui.T("安装所选","Install"), 512, 496, 148, 41, true, Deploy);
             install.Enabled = false;
-            Switch(Home);
+            Switch(settings ? Settings : Home);
             ResumeLayout();
 #if !OFFLINE
+            ApplyTitleTheme();
+            clock.Tick += delegate { CheckAutomaticUpdate(); };
+            clock.Start();
             Shown += async delegate {
-                clock.Start();
                 await RefreshHome();
+                CheckAutomaticUpdate();
             };
+            if (startHidden)
+            {
+                var menu=new ContextMenu();
+                menu.MenuItems.Add(Ui.T("打开 GPT-Image Hub","Open GPT-Image Hub"),delegate { RestoreFromTray(); });
+                menu.MenuItems.Add(Ui.T("退出","Quit"),delegate { Close(); });
+                tray=new NotifyIcon {Icon=Icon,Text=Text,ContextMenu=menu,Visible=true};
+                tray.MouseClick+=delegate(object sender,MouseEventArgs e) {
+                    if (e.Button==MouseButtons.Left) RestoreFromTray();
+                };
+                BeginInvoke((Action)CheckAutomaticUpdate);
+            }
 #endif
             FormClosing += delegate(object o, FormClosingEventArgs e) {
                 if (busy && e.CloseReason == CloseReason.UserClosing)
@@ -626,10 +716,69 @@ namespace GptImageHub
             };
         }
 
+        // A silent launch must not create a visible window before reaching the tray.
+        protected override void SetVisibleCore(bool value)
+        {
+            if (startHidden && value) return;
+            base.SetVisibleCore(value);
+        }
+
+        void RestoreFromTray()
+        {
+            startHidden=false;
+            if (tray!=null) tray.Visible=false;
+            WindowState=FormWindowState.Normal;
+            Show();
+#if !OFFLINE
+            Activate();
+#endif
+        }
+
+        void ApplyTitleTheme()
+        {
+            int dark=Ink.Dark ? 1 : 0;
+            // Older Windows versions use the previous immersive-title attribute.
+            if (DwmSetWindowAttribute(Handle,20,ref dark,sizeof(int))!=0)
+                DwmSetWindowAttribute(Handle,19,ref dark,sizeof(int));
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            base.WndProc(ref message);
+            if (message.Msg==0x001A && desktop!=null && Hub.Field(desktop,"theme")=="system")
+                ApplyTheme(Ink.IsDark("system"));
+        }
+
+        void ApplyTheme(bool dark)
+        {
+            if (Ink.Dark==dark) return;
+            var old=Ink.Palette;
+            Ink.Dark=dark;
+            Recolor(this,old,Ink.Palette);
+            ApplyTitleTheme();
+            Invalidate(true);
+        }
+
+        void Recolor(Control host,Color[] previous,Color[] next)
+        {
+            int bg=Array.IndexOf(previous,host.BackColor);
+            int fg=Array.IndexOf(previous,host.ForeColor);
+            if (bg>=0) host.BackColor=next[bg];
+            if (fg>=0 && host.Parent!=side) host.ForeColor=next[fg];
+            foreach (Control item in host.Controls) Recolor(item,previous,next);
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                if (tray!=null)
+                {
+                    tray.Visible=false;
+                    tray.ContextMenu.Dispose();
+                    tray.Dispose();
+                    tray=null;
+                }
                 if (Icon != null) Icon.Dispose();
                 clock.Dispose();
                 help.Dispose();
@@ -643,7 +792,7 @@ namespace GptImageHub
             Copy(p,Ui.T("首页","Overview"),0,0,337,38,23,Ink.Body,true);
             ButtonFor(p,Ui.T("刷新","Refresh"),375,1,107,35,false,async delegate { await RefreshHome(); });
             accountLine = Copy(p,Ui.T("正在检查 ChatGPT 连接…","Checking ChatGPT…"),0,39,PageWidth,26,13,Ink.Muted,false);
-            var hero = Place(p,new Panel {BackColor=Color.FromArgb(232,240,255)},0,78,PageWidth,116);
+            var hero = Place(p,new Panel {BackColor=Ink.Tint},0,78,PageWidth,116);
             homeLeft = Copy(hero,Absent,16,13,375,37,22,Ink.Body,true);
             homeTime = Copy(hero,"",16,53,448,23,13,Ink.Body,false);
             homeAdvice = Copy(hero,"",16,79,446,24,12,Ink.Muted,false);
@@ -713,7 +862,18 @@ namespace GptImageHub
         {
             Caption(p,caption,x,y,w);
             var control = Place(p,new ComboBox { AccessibleName=caption, Font=Face(14,false),
-                DropDownStyle=ComboBoxStyle.DropDownList,FlatStyle=FlatStyle.Standard },x,y+27,w,32);
+                DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=S(22),
+                DropDownStyle=ComboBoxStyle.DropDownList,FlatStyle=FlatStyle.Flat,
+                BackColor=Ink.Fog,ForeColor=Ink.Body },x,y+27,w,32);
+            control.DrawItem+=delegate(object sender,DrawItemEventArgs e) {
+                bool selected=(e.State & DrawItemState.Selected)!=0;
+                using (var brush=new SolidBrush(selected ? Ink.Primary : Ink.Fog))
+                    e.Graphics.FillRectangle(brush,e.Bounds);
+                if (e.Index>=0)
+                    TextRenderer.DrawText(e.Graphics,control.Items[e.Index].ToString(),control.Font,e.Bounds,
+                        selected ? Color.White : Ink.Body,TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis);
+                e.DrawFocusRectangle();
+            };
             control.Items.AddRange(options);
             control.SelectedIndex=0;
             return control;
@@ -723,7 +883,8 @@ namespace GptImageHub
         {
             Caption(p,caption,x,y,width);
             var number = Place(p,new NumericUpDown {AccessibleName=caption,Font=Face(15,false),
-                Minimum=min,Maximum=max,ThousandsSeparator=false,TextAlign=HorizontalAlignment.Left},x,y+28,width,32);
+                Minimum=min,Maximum=max,ThousandsSeparator=false,TextAlign=HorizontalAlignment.Left,
+                BackColor=Ink.Fog,ForeColor=Ink.Body,BorderStyle=BorderStyle.FixedSingle},x,y+28,width,32);
             numbers.Add(key,number);
         }
 
@@ -744,7 +905,7 @@ namespace GptImageHub
                 "Zero paid calls disables paid use. A zero budget uses request limits only.\nBudget checks use estimates. OpenAI reports the actual charge."),0,318,PageWidth,59,12,Ink.Muted,false);
             capHint=Copy(p,"",0,402,320,50,12,Ink.Muted,false);
             foreach (var field in numbers.Values) field.ValueChanged+=delegate { EstimateBudget(); };
-            saveDefaults = ButtonFor(p,Ui.T("保存偏好","Save defaults"),334,409,148,39,true,async delegate { await SaveSettings(false); });
+            saveDefaults = ButtonFor(p,Ui.T("保存偏好","Save defaults"),334,409,148,39,true,async delegate { await SaveSettings(); });
         }
 
         void EstimateBudget()
@@ -786,10 +947,9 @@ namespace GptImageHub
 
         void DisplaySettings(Json data)
         {
-            string lang = data == null ? "system" : Hub.Field(data,"language");
-            int l=Array.IndexOf(languages,lang), r=data == null ? -1 : Array.IndexOf(modes,Hub.Field(data,"mode")),
+            int r=data == null ? -1 : Array.IndexOf(modes,Hub.Field(data,"mode")),
                 m=data==null ? -1 : Array.IndexOf(models,Hub.Field(data,"model"));
-            bool valid = l>=0 && r>=0 && m>=0;
+            bool valid = r>=0 && m>=0;
             foreach (var pair in numbers)
             {
                 decimal? n=data==null ? null : Measure(data,pair.Key);
@@ -797,120 +957,217 @@ namespace GptImageHub
                     valid=false;
                 else pair.Value.Value=n.Value;
             }
-            language.SelectedIndex=Math.Max(l,0);
             route.SelectedIndex=Math.Max(r,0);
             model.SelectedIndex=Math.Max(m,0);
             preferences = valid ? data : null;
-            saveLanguage.Enabled=saveDefaults.Enabled=valid;
-            language.Enabled=route.Enabled=model.Enabled=valid;
+            saveDefaults.Enabled=route.Enabled=model.Enabled=valid;
             foreach (var field in numbers.Values) field.Enabled=valid;
             EstimateBudget();
             UpdateHome();
         }
 
-        string PreferenceInput(Json latest, bool languageOnly)
+        string PreferenceInput(Json latest)
         {
             if (preferences==null || latest==null) throw new Hub.Failure(Ui.T("请先重新读取设置。","Reload your settings first."));
-            var fields = languageOnly ? new [] {"language"} : numbers.Keys.Concat(new [] {"mode","model"}).ToArray();
+            var fields = numbers.Keys.Concat(new [] {"mode","model"});
             if (fields.Any(k=>Hub.Field(latest,k)!=Hub.Field(preferences,k)))
                 throw new Hub.Failure(Ui.T("设置已被其他窗口修改，请重新读取。","Settings changed in another window. Reload before saving."));
             var next = new Json(latest);
-            if (languageOnly) next["language"]=languages[language.SelectedIndex];
-            else
-            {
-                foreach (var pair in numbers) next[pair.Key]=Decimal.ToInt32(pair.Value.Value);
-                if ((int)next["unitCents"]==0 && (int)next["budgetCents"]>0)
-                    throw new Hub.Failure(Ui.T("请提供单次预估费用，再设置预算。","Enter a per-call estimate to use a budget."));
-                next["mode"]=modes[route.SelectedIndex];
-                next["model"]=models[model.SelectedIndex];
-            }
+            foreach (var pair in numbers) next[pair.Key]=Decimal.ToInt32(pair.Value.Value);
+            if ((int)next["unitCents"]==0 && (int)next["budgetCents"]>0)
+                throw new Hub.Failure(Ui.T("请提供单次预估费用，再设置预算。","Enter a per-call estimate to use a budget."));
+            next["mode"]=modes[route.SelectedIndex];
+            next["model"]=models[model.SelectedIndex];
             return new JavaScriptSerializer().Serialize(next);
         }
 
-        Task SaveSettings(bool languageOnly)
+        Task SaveSettings()
         {
             return Guard(Ui.T("正在保存…","Saving…"),async delegate {
-                string payload=PreferenceInput(await Hub.Call("settings",null,true),languageOnly);
+                string payload=PreferenceInput(await Hub.Call("settings",null,true));
                 Json saved=await Hub.Call("settings --stdin",payload,true);
-                var requested=new JavaScriptSerializer().Deserialize<Json>(payload);
-                if (requested.Keys.Any(k=>Hub.Field(saved,k)!=Hub.Field(requested,k)))
-                    throw new Hub.Failure(Ui.T("保存结果未确认，请重新读取。","Save unconfirmed. Reload settings."));
+                VerifySaved(new JavaScriptSerializer().Deserialize<Json>(payload),saved);
                 DisplaySettings(saved);
                 SetNote(Ui.T("已保存。新任务将使用更新后的偏好。","Saved. New jobs will use the updated settings."),Ink.Good);
-                if (languageOnly && Ui.Language != Hub.Field(saved,"language"))
-                {
-                    Program.Reopen=true;
-                }
             });
+        }
+
+        static void VerifySaved(Json requested,Json saved)
+        {
+            if (requested.Keys.Any(k=>!saved.ContainsKey(k) || !Object.Equals(requested[k],saved[k])))
+                throw new Hub.Failure(Ui.T("保存结果未确认，请重新读取。","Save unconfirmed. Reload settings."));
+        }
+
+        void DisplayDesktop(Json data)
+        {
+            int l=data==null ? -1 : Array.IndexOf(languages,Hub.Field(data,"language"));
+            int t=data==null ? -1 : Array.IndexOf(themes,Hub.Field(data,"theme"));
+            bool valid=l>=0 && t>=0 && new [] {"autoStart","silent","autoUpdate"}.All(k=>data.ContainsKey(k) && data[k] is bool);
+            desktop=valid ? data : null;
+            language.SelectedIndex=Math.Max(0,l);
+            theme.SelectedIndex=Math.Max(0,t);
+            autoStart.Checked=valid && Hub.Flag(data,"autoStart");
+            silentStart.Checked=autoStart.Checked && Hub.Flag(data,"silent");
+            autoUpdate.Checked=valid && Hub.Flag(data,"autoUpdate");
+            language.Enabled=theme.Enabled=autoStart.Enabled=silentStart.Enabled=autoUpdate.Enabled=valid;
+            DesktopChanged();
+        }
+
+        Json DesktopInput()
+        {
+            return new Json {
+                {"language",languages[language.SelectedIndex]}, {"theme",themes[theme.SelectedIndex]},
+                {"autoStart",autoStart.Checked},{"silent",autoStart.Checked && silentStart.Checked},{"autoUpdate",autoUpdate.Checked}
+            };
+        }
+
+        bool DesktopDirty()
+        {
+            return desktop!=null && DesktopInput().Any(item=>!Object.Equals(desktop[item.Key],item.Value));
+        }
+
+        void DesktopChanged()
+        {
+            silentLabel.Visible=silentStart.Visible=autoStart.Checked;
+            saveDesktop.Enabled=DesktopDirty();
+        }
+
+        Task SaveDesktop()
+        {
+            return Guard(Ui.T("正在保存…","Saving…"),async delegate {
+                Json requested=DesktopInput();
+                Json current=await Hub.Call("desktop preferences",null,true);
+                if (desktop==null || requested.Keys.Any(k=>!current.ContainsKey(k) || !Object.Equals(desktop[k],current[k])))
+                    throw new Hub.Failure(Ui.T("设置已改变。请运行诊断来重新读取。","Settings changed. Run Diagnostics to reload."));
+                Json saved=await Hub.Call("desktop save --stdin",new JavaScriptSerializer().Serialize(requested),true);
+                VerifySaved(requested,saved);
+                if (Hub.Flag(saved,"autoUpdate") && !Hub.Flag(desktop,"autoUpdate")) nextUpdate=DateTime.MinValue;
+                DisplayDesktop(saved);
+                SetNote(Ui.T("已保存桌面设置。","Desktop settings saved."),Ink.Good);
+                Program.Reopen=Ui.Language!=Hub.Field(saved,"language");
+                if (!Program.Reopen) ApplyTheme(Ink.IsDark(Hub.Field(saved,"theme")));
+            });
+        }
+
+        Toggle PreferenceSwitch(Panel p, string name, int x, int y, int w, out Label label)
+        {
+            label=Caption(p,name,x,y+5,w-50);
+            var toggle=Place(p,new Toggle {AccessibleName=name},x+w-46,y,46,32);
+            label.Cursor=Cursors.Hand;
+            label.Click+=delegate { if (toggle.Enabled) toggle.Checked=!toggle.Checked; };
+            toggle.CheckedChanged+=delegate { DesktopChanged(); };
+            return toggle;
         }
 
         void BuildSettings(Panel p)
         {
-            Copy(p,Ui.T("设置","Settings"),0,0,PageWidth,38,23,Ink.Body,true);
-            language=Choice(p,Ui.T("界面语言","Display language"),new [] {Ui.T("跟随系统","System default"),"English",Ui.T("简体中文","Chinese (Simplified)")},0,54,300);
-            saveLanguage=ButtonFor(p,Ui.T("应用语言","Apply language"),330,75,152,36,false,async delegate { await SaveSettings(true); });
-            Rule(p,132);
-            Caption(p,Ui.T("发行版本","Release channel"),0,144,PageWidth);
-            versionLine=Copy(p,Ui.Format("管理器 v{0}。点击检查后才会查询 GitHub 最新稳定版。","Manager v{0}. Check GitHub for a stable release on demand.",AppVersion),0,172,PageWidth,36,13,Ink.Muted,false);
-            ButtonFor(p,Ui.T("检查更新","Check for updates"),0,214,166,37,false,delegate { CheckUpdate(false); });
-            applyUpdate=ButtonFor(p,Ui.T("安装更新","Install update"),178,214,150,37,true,delegate { CheckUpdate(true); });
+            Copy(p,Ui.T("设置","Settings"),0,0,310,38,23,Ink.Body,true);
+            language=Choice(p,Ui.T("界面语言","Language"),new [] {Ui.T("跟随系统","System default"),"English",Ui.T("简体中文","Chinese (Simplified)")},0,49,223);
+            theme=Choice(p,Ui.T("外观","Appearance"),new [] {Ui.T("跟随系统","System default"),Ui.T("浅色","Light"),Ui.T("深色","Dark")},251,49,231);
+            Label caption;
+            autoStart=PreferenceSwitch(p,Ui.T("开机自启","Launch at sign-in"),0,118,223,out caption);
+            silentStart=PreferenceSwitch(p,Ui.T("静默启动到托盘","Start in the tray"),251,118,231,out silentLabel);
+            Rule(p,164);
+            autoUpdate=PreferenceSwitch(p,Ui.T("自动更新","Automatic updates"),0,176,223,out caption);
+            Copy(p,Ui.T("打开时检查，之后每 24 小时一次。","At launch and every 24 hours."),251,176,231,32,12,Ink.Muted,false);
+            saveDesktop=ButtonFor(p,Ui.T("保存设置","Save settings"),343,1,139,35,true,async delegate { await SaveDesktop(); });
+            language.SelectedIndexChanged+=delegate { DesktopChanged(); };
+            theme.SelectedIndexChanged+=delegate { DesktopChanged(); };
+            versionLine=Copy(p,Ui.Format("当前版本 v{0}  ·  GitHub 稳定版","Version {0}  ·  GitHub stable releases",AppVersion),0,211,PageWidth,38,13,Ink.Muted,false);
+            checkUpdate=ButtonFor(p,Ui.T("检查更新","Check for updates"),0,258,166,36,false,async delegate { await CheckUpdate(false); });
+            applyUpdate=ButtonFor(p,Ui.T("安装更新","Install update"),178,258,150,36,true,async delegate { await CheckUpdate(true); });
             applyUpdate.Enabled=false;
-            Rule(p,274);
-            Caption(p,Ui.T("本机维护","Local installation"),0,288,PageWidth);
-            healthLine=Copy(p,Ui.T("检查运行环境和已部署的技能。","Check runtime and installed skills."),0,312,PageWidth,51,13,Ink.Muted,false);
-            ButtonFor(p,Ui.T("重新诊断","Diagnostics"),0,380,137,37,false,async delegate {
+            Rule(p,311);
+            Caption(p,Ui.T("本机维护","Local installation"),0,321,PageWidth);
+            healthLine=Copy(p,Ui.T("检查运行环境和已部署的技能。","Check runtime and installed skills."),0,347,PageWidth,45,13,Ink.Muted,false);
+            ButtonFor(p,Ui.T("重新诊断","Diagnostics"),0,407,137,36,false,async delegate {
                 await Guard(Ui.T("正在诊断…","Checking…"),async delegate {
                     await Scan(new Json[0]);
                     await ReadStatus();
                     DisplaySettings(await Hub.Call("settings",null,true));
+                    DisplayDesktop(await Hub.Call("desktop preferences",null,true));
                     SetNote(!engineReady ? Ui.T("配套引擎未通过检查，请检查安装包。","Companion engine check failed. Check the package files.") :
                         Ui.T("配套引擎检查通过。已刷新部署清单和偏好。","Companion engine verified. Refreshed agents and defaults."), engineReady ? Ink.Good : Ink.Error);
                 });
             });
-            fix=ButtonFor(p,Ui.T("修复安装","Repair"),149,380,125,37,false,Repair);
-            remove=ButtonFor(p,Ui.T("移除共享技能","Uninstall skill"),286,380,196,37,false,Uninstall);
+            fix=ButtonFor(p,Ui.T("修复安装","Repair"),149,407,125,36,false,Repair);
+            remove=ButtonFor(p,Ui.T("移除共享技能","Uninstall skill"),286,407,196,36,false,Uninstall);
             remove.Enabled=fix.Enabled=false;
         }
 
-        async void CheckUpdate(bool apply)
+        bool AutomaticUpdateDue()
         {
+            return !busy && !updating && desktop!=null && Hub.Flag(desktop,"autoUpdate") &&
+                !DesktopDirty() && DateTime.UtcNow>=nextUpdate;
+        }
+
+        async void CheckAutomaticUpdate()
+        {
+            if (AutomaticUpdateDue()) await CheckUpdate(false,true);
+        }
+
+        async Task CheckUpdate(bool apply, bool automatic=false)
+        {
+            if (busy || updating) return;
             if (apply && !Ask(Ui.T("安装更新","Install update"),
-                Ui.T("将安装经校验的最新稳定版，切换共享 CLI。运行中的 Agent 保持不变。","Install the verified stable release and switch the shared CLI? Active agents will stay open."))) return;
-            await Guard(apply ? Ui.T("正在下载并校验更新…","Downloading and verifying…") : Ui.T("正在查询 GitHub…","Checking GitHub…"),async delegate {
-                applyUpdate.Enabled=false;
-                versionLine.Text=Ui.T("正在查询…","Checking…");
-                var info=await Hub.Call(apply ? "agents update --apply" : "agents update",null,true);
-                DisplayUpdate(info);
-                if (apply && Hub.Flag(info,"installed"))
+                Ui.T("将安装最新稳定版，切换共享 CLI 并重新打开管理器。运行中的 Agent 保持不变。",
+                    "Install the stable release and reopen the manager? Active agents will stay open."))) return;
+            updating=true;
+            nextUpdate=DateTime.UtcNow.AddDays(1);
+            applyUpdate.Enabled=checkUpdate.Enabled=false;
+            versionLine.Text=Ui.T("正在查询 GitHub…","Checking GitHub…");
+            try
+            {
+                if (!apply)
                 {
-                    await Scan(new Json[0]);
-                    string manager=Hub.Field(info,"managerPath");
-                    if (!String.IsNullOrWhiteSpace(manager) && Hub.IsLocal(manager) && File.Exists(manager))
+                    // Do not block navigation while a background check waits for GitHub.
+                    Json info=await Hub.Call("agents update",null,true);
+                    if (IsDisposed) return;
+                    DisplayUpdate(info);
+                    if (!automatic || !Hub.Flag(info,"available") || Hub.Flag(info,"installed")) return;
+                    if (busy || DesktopDirty() || !Hub.Flag(desktop,"autoUpdate"))
                     {
-                        // Offer a selectable path only. Never execute a path from a receipt.
-                        using (var prompt=new Form {Text=Ui.T("新版管理器","Updated manager"),ShowInTaskbar=false,MaximizeBox=false,MinimizeBox=false,StartPosition=FormStartPosition.CenterParent,
-                            FormBorderStyle=FormBorderStyle.FixedDialog,ClientSize=new Size(S(486),S(164)),BackColor=Color.White,Font=Face(13,false)})
-                        {
-                            Copy(prompt,Ui.T("请从下面的路径打开新版管理器。","Open the new manager from this location."),14,10,455,30,13,Ink.Body,true);
-                            Place(prompt,new TextBox {ReadOnly=true,Multiline=true,Text=manager,ScrollBars=ScrollBars.Vertical,AccessibleName=Ui.T("管理器路径","Manager path")},14,49,458,50);
-                            prompt.AcceptButton=ButtonFor(prompt,Ui.T("完成","Done"),336,113,136,35,true,delegate {prompt.Close();});
-                            prompt.ShowDialog(this);
-                        }
+                        nextUpdate=DateTime.UtcNow.AddMinutes(1);
+                        return;
                     }
                 }
-                SetNote(versionLine.Text,Ink.Muted);
-            });
+                await Guard(Ui.T("正在下载并校验更新…","Downloading and verifying…"),async delegate {
+                    versionLine.Text=Ui.T("正在安装更新…","Installing update…");
+                    try
+                    {
+                        Json info=await Hub.Call(startHidden ? "agents update --apply --quiet" : "agents update --apply",null,true);
+                        DisplayUpdate(info);
+                        // The CLI starts the verified manager and refreshes the login entry.
+                        if (Hub.Flag(info,"installed")) BeginInvoke((Action)Close);
+                        else SetNote(versionLine.Text,Ink.Muted);
+                    }
+                    catch { UpdateFailed(); throw; }
+                });
+            }
+            catch (Exception) { if (!IsDisposed) UpdateFailed(); }
+            finally
+            {
+                updating=false;
+                if (!IsDisposed) checkUpdate.Enabled=true;
+            }
+        }
+
+        void UpdateFailed()
+        {
+            versionLine.Text=Ui.T("无法确认更新。请检查网络和配套 CLI 后重试。","Update unconfirmed. Check your connection and companion CLI, then retry.");
+            versionLine.ForeColor=Ink.Error;
         }
 
         void DisplayUpdate(Json info)
         {
             string version=Hub.Field(info,"version");
-            if (String.IsNullOrWhiteSpace(version) || !info.ContainsKey("available") || !info.ContainsKey("installed"))
+            if (String.IsNullOrWhiteSpace(version) || !new [] {"available","installed"}.All(k=>info.ContainsKey(k) && info[k] is bool))
                 throw new Hub.Failure(Ui.T("无法确认发布版本。","Could not confirm release metadata."));
             bool installed=Hub.Flag(info,"installed");
             // Guard disables the parent during a call. Enabled reflects the parent too.
             bool available=Hub.Flag(info,"available") && !installed;
             applyUpdate.Enabled=available;
+            versionLine.ForeColor=available ? Ink.Accent : Ink.Good;
             versionLine.Text=installed ? Ui.Format("已安装 {0}。运行中的 Agent 保持不变。","Installed {0}. Active agents stayed open.",version) :
                 available ? Ui.Format("发现稳定版 {0}。安装时会校验下载的文件。","Stable release {0} available. Downloads are verified before use.",version) :
                 Ui.Format("已是最新稳定版。GitHub 当前版本为 {0}。","Up to date. GitHub stable release {0}.",version);
@@ -976,9 +1233,21 @@ namespace GptImageHub
 
         void BuildAgents(Panel p)
         {
-            Copy(p, Ui.T("Agent 部署","Agents"), 0, 0, 258, 38, 23, Ink.Body, true);
+            Copy(p, Ui.T("Agent 管理","Agents"), 0, 0, 143, 38, 23, Ink.Body, true);
+            Caption(p,Ui.T("搜索","Search"),145,7,56);
+            search=Place(p,new Entry(S(8)),203,1,160,35);
+            search.Box.AccessibleName=Ui.T("搜索所有 Agent","Search all agents");
+            search.Box.TextChanged+=delegate { FilterAgents(); };
+            search.Box.KeyDown+=delegate(object sender,KeyEventArgs e) {
+                if (e.KeyCode==Keys.Escape) { search.Box.Clear(); e.SuppressKeyPress=true; }
+            };
             ButtonFor(p, Ui.T("重新扫描","Scan again"), 375, 1, 107, 35, false, async delegate { await RefreshScan(); });
-            summary = Copy(p, Ui.T("正在检测本机上的 Agent…","Looking for agents on this PC…"), 0, 43, PageWidth, 26, 13, Ink.Muted, false);
+            summary = Copy(p, Ui.T("正在检测本机上的 Agent…","Looking for agents on this PC…"), 0, 43, 332, 28, 13, Ink.Muted, false);
+            showCatalog=ButtonFor(p,Ui.T("显示全部","Show all"),344,42,138,30,false,delegate {
+                if (search.Box.TextLength>0) search.Box.Clear();
+                else { allAgents=!allAgents; FilterAgents(); }
+            });
+            showCatalog.Enabled=false;
             Rule(p, 78);
             targets = Place(p, new Panel { AutoScroll=true, AccessibleName=Ui.T("部署目标","Installation targets") }, 0, 82, PageWidth, 300);
             Rule(p, 386);
@@ -986,24 +1255,77 @@ namespace GptImageHub
             ButtonFor(p, Ui.T("导出技能包","Export skill"), 359, 403, 123, 36, false, Export);
         }
 
+        void FilterAgents()
+        {
+            if (!scanned) return;
+            string q=search.Box.Text.Trim().Replace(" ","");
+            bool searching=q.Length>0;
+            int count=0;
+            targets.SuspendLayout();
+            try
+            {
+                targets.AutoScrollPosition=Point.Empty;
+                foreach (Json target in agents)
+                {
+                    string id=Hub.Field(target,"id");
+                    var row=boxes[id].Parent;
+                    string haystack=String.Join("|",Ui.Name(target),Hub.Field(target,"name"),id).Replace(" ","");
+                    bool match=searching ? haystack.IndexOf(q,StringComparison.OrdinalIgnoreCase)>=0 :
+                        allAgents || Hub.Flag(target,"installed") || Hub.Flag(target,"detected");
+                    row.Visible=match;
+                    if (match) row.Top=S(count++*60);
+                }
+                noResults.Visible=count==0;
+                noResults.Text=searching ? Ui.T("没有匹配的 Agent。请尝试其他名称。","No matching agents. Try another name.") :
+                    Ui.T("没有发现部署目标。你仍可导出技能包。","No agents found. You can still export the skill.");
+            }
+            finally { targets.ResumeLayout(true); }
+            showCatalog.Enabled=true;
+            showCatalog.Text=search.Box.TextLength>0 ? Ui.T("清除搜索","Clear search") :
+                allAgents ? Ui.T("只看本机","This PC only") : Ui.Format("显示全部 ({0})","Show all ({0})",agents.Length);
+            summary.Text=searching ? Ui.Format("匹配 {0} 个 Agent",count==1 ? "{0} match" : "{0} matches",count) :
+                Ui.Format("检测到 {0} 个 Agent，可安装或更新 {1} 个。","{0} detected  ·  {1} ready to install or update",
+                    agents.Count(t=>Hub.Flag(t,"detected")),agents.Count(Hub.Eligible));
+        }
+
         void AddTarget(Json target, int y, int width, Json receipt)
         {
             string id = Hub.Field(target,"id"), name = Ui.Name(target);
             bool detected = Hub.Flag(target,"detected"), installed = Hub.Flag(target,"installed");
             bool allowed = Hub.Eligible(target), update = Hub.Flag(target,"update");
+            bool managed=Hub.Flag(target,"canManage"), active=Hub.Enabled(target);
+            bool manual=detected && Ui.ReasonCode(target)=="import";
+            bool toggle=managed && installed, action=toggle || (managed && allowed) || manual;
+            int end=width-(toggle ? 146 : action ? 101 : 10);
             var row = Place(targets,new Panel(),0,y,width,59);
             var check = Place(row,new CheckBox { AccessibleName=name, Enabled=allowed, Text="",
                 CheckAlign=ContentAlignment.MiddleCenter, UseVisualStyleBackColor=false }, 2, 9, 33, 42);
             boxes.Add(id,check);
-            var title = Copy(row,name,40,4,width-169,25,14, detected ? Ink.Body : Ink.Muted,true);
-            var badge = RightLabel(row,"",width-132,4,120,25,12,Ink.Muted,true);
+            var title = Copy(row,name,40,4,end-154,25,14, detected ? Ink.Body : Ink.Muted,true);
+            var badge = RightLabel(row,"",end-112,4,112,25,12,Ink.Muted,true);
             badge.Text = !detected ? Ui.T("未检测到","Not detected") : allowed ? update ? Ui.T("可更新","Update available") : Ui.T("可安装","Ready to install") :
-                installed && !update ? Ui.T("已安装","Installed") : Ui.T("暂不可安装","Unavailable");
+                installed && !update ? Ui.T("已启用","Enabled") : Ui.T("暂不可安装","Unavailable");
             badge.ForeColor = allowed ? Ink.Accent : installed && detected && !update ? Ink.Good : Ink.Muted;
             string path = Hub.Field(target,"path");
             string reason = Ui.Reason(target);
-            if (detected && !allowed && String.IsNullOrWhiteSpace(path) && Ui.ReasonCode(target) == "import")
-                badge.Text = Ui.T("手动导入","Manual import");
+            if (manual) badge.Text = Ui.T("手动导入","Manual import");
+            if (toggle && !active) { badge.Text=Ui.T("已关闭","Disabled"); badge.ForeColor=Ink.Muted; }
+            if (action)
+            {
+                string text=manual ? Ui.T("导出","Export") : toggle ? Ui.T("卸载","Uninstall") : Ui.T("安装","Install");
+                var button=ButtonFor(row,text,end+9,12,82,34,false,async delegate {
+                    if (manual) Export(null,EventArgs.Empty);
+                    else await Manage(target,toggle ? "uninstall" : "install");
+                });
+                button.AccessibleName=Ui.Format("{0} {1} 的技能","{0} skill for {1}",text,name);
+                if (toggle)
+                {
+                    var enabled=Place(row,new Toggle { Checked=active,AutoCheck=false,
+                        AccessibleName=Ui.Format("为 {0} 启用技能","Enable skill for {0}",name) },width-49,13,46,32);
+                    help.SetToolTip(enabled,active ? Ui.T("关闭此 Agent 的技能","Disable this skill") : Ui.T("启用此 Agent 的技能","Enable this skill"));
+                    enabled.Click+=async delegate { await Manage(target,active ? "disable" : "enable"); };
+                }
+            }
             if (receipt != null)
             {
                 bool success = Hub.Flag(receipt,"success");
@@ -1013,9 +1335,9 @@ namespace GptImageHub
             }
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
             if (home.Length > 0 && path.StartsWith(home+"\\", StringComparison.OrdinalIgnoreCase)) path = "~"+path.Substring(home.Length);
-            string line = !String.IsNullOrEmpty(reason) && (!allowed || receipt != null) ? reason : path;
+            string line = !String.IsNullOrEmpty(reason) && (!installed && !allowed || receipt != null) ? reason : path;
             if (String.IsNullOrWhiteSpace(line)) line = detected ? Ui.T("安装位置由 Hub 管理","Hub manages the install location") : Ui.T("未找到可用的客户端","No compatible app found");
-            var detail = Copy(row,line,40,28,width-52,23,12,Ink.Muted,false);
+            var detail = Copy(row,line,40,28,end-40,23,12,Ink.Muted,false);
             string executable=Hub.Field(target,"executable");
             string version=Hub.Field(target,"version");
             string channel=Hub.Field(target,"channel");
@@ -1027,11 +1349,11 @@ namespace GptImageHub
                 string auth=Hub.Field(target,"login");
                 string signIn=auth=="signedIn" ? Ui.T("已登录","Signed in") :
                     auth=="signedOut" ? Ui.T("未登录","Signed out") : Ui.T("登录状态未知","Login unknown");
-                detail.Text=detailText+"  ·  "+signIn+"  ·  "+(count>0 ?
-                    Ui.Format("本机已生图 {0} 次","{0} saved on this PC",count) : Ui.T("未记录生图","No images recorded"));
+                detail.Text=client+"  ·  "+signIn+"  ·  "+(count>0 ?
+                    Ui.Format("已生图 {0} 次","{0} saved",count) : Ui.T("未记录生图","No images"));
                 if (!Hub.Flag(target,"runtimeOk")) { badge.Text=Ui.T("请检查运行组件","Check runtime"); badge.ForeColor=Ink.Error; }
             }
-            string hint = String.Join("\n",new [] {detail.Text,executable,path,reason}.Where(s => !String.IsNullOrWhiteSpace(s)).Distinct());
+            string hint = String.Join("\n",new [] {name,detail.Text,detailText,executable,path,reason}.Where(s => !String.IsNullOrWhiteSpace(s)).Distinct());
             foreach (var item in new Control[] { row, title, badge, detail })
             {
                 if (hint.Length > 0) help.SetToolTip(item,hint);
@@ -1040,7 +1362,7 @@ namespace GptImageHub
                 item.Click += delegate { check.Checked = !check.Checked; };
             }
             check.CheckedChanged += delegate {
-                row.BackColor = check.Checked ? Color.FromArgb(234,241,255) : Color.White;
+                row.BackColor = check.Checked ? Ink.Tint : Ink.Surface;
                 UpdateSelection();
             };
             Place(row,new Panel {BackColor=Ink.Line},0,58,width,1);
@@ -1052,10 +1374,11 @@ namespace GptImageHub
             if (items.Any(t => String.IsNullOrWhiteSpace(Hub.Field(t,"name")) ||
                 !new [] {"detected","installed","canInstall","update"}.All(k => t.ContainsKey(k) && t[k] is bool)))
                 throw new Hub.Failure(Ui.T("客户端清单不完整，请重新扫描。","Incomplete agent list. Scan again."));
-            // A legacy companion may still list the subscription client as an agent.
-            var excluded = new [] {"codex","chatgpt"};
-            agents = items.Where(t => !excluded.Contains(Hub.Field(t,"id"),StringComparer.OrdinalIgnoreCase))
-                .OrderByDescending(t => Hub.Flag(t,"detected")).ToArray();
+            // Legacy companions do not understand Codex opt-in.
+            agents = items.Where(t => !String.Equals(Hub.Field(t,"id"),"chatgpt",StringComparison.OrdinalIgnoreCase) &&
+                (!String.Equals(Hub.Field(t,"id"),"codex",StringComparison.OrdinalIgnoreCase) ||
+                    (t.ContainsKey("enabled") && t["enabled"] is bool && t.ContainsKey("canManage") && t["canManage"] is bool)))
+                .OrderByDescending(t => Hub.Flag(t,"installed")).ThenByDescending(t => Hub.Flag(t,"detected")).ToArray();
             scanned = true;
             targets.SuspendLayout();
             try
@@ -1070,13 +1393,11 @@ namespace GptImageHub
                     string id = Hub.Field(agents[i],"id");
                     AddTarget(agents[i],i*60,w,receipts.FirstOrDefault(r => Hub.Field(r,"id") == id));
                 }
-                if (agents.Length == 0)
-                    Copy(targets,Ui.T("没有发现部署目标。你仍可导出技能包。","No agents found. You can still export the skill."),0,94,PageWidth,46,14,Ink.Muted,false);
+                noResults=Copy(targets,"",0,94,PageWidth,46,14,Ink.Muted,false);
+                FilterAgents();
             }
             finally { targets.ResumeLayout(true); }
             int count = agents.Count(t => Hub.Flag(t,"detected"));
-            summary.Text = Ui.Format("已检测到 {0}，其中 {1} 个可安装或更新。",
-                "Found {0} · {1} ready for installation or update",Ui.Agents(count),agents.Count(Hub.Eligible));
             bool damaged=agents.Any(a=>Hub.Flag(a,"installed") && a.ContainsKey("runtimeOk") && !Hub.Flag(a,"runtimeOk"));
             int repairCount=RepairIds().Count();
             fix.Enabled=repairCount>0;
@@ -1085,12 +1406,40 @@ namespace GptImageHub
             healthLine.Text=Ui.Format("检测到 {0} 个 Agent，可修复 {1} 个。\n运行中的任务不受影响。移除共享技能会影响所有 Agent。",
                 "{0} agents detected  ·  {1} repairable\nRemoving the shared skill affects every compatible agent.",count,repairCount);
             UpdateHome();
-            guidance.Text = Hub.Flag(data,"managed") ?
-                Ui.T("其他客户端可以发现共享技能。部署时会从技能登记中排除 Codex，保留订阅登录。",
-                    "Other clients can discover this shared skill. The registry excludes Codex. Your sign-in stays active.") :
-                Ui.T("其他客户端可以发现共享技能。部署时会在已有的 Codex 配置中关闭此技能，保留订阅登录。",
-                    "Other clients can discover this shared skill. Hub disables it in existing Codex settings and keeps your sign-in.");
+            guidance.Text=Ui.T("左侧可勾选多个 Agent。右侧开关和卸载仅管理画图技能，保留客户端和账号。",
+                "Select several agents on the left. Switches and Uninstall affect the image skill only.");
             UpdateSelection();
+        }
+
+        async Task Manage(Json target,string operation)
+        {
+            string id=Hub.Field(target,"id");
+            if (!scanned || !Hub.Flag(target,"canManage")) return;
+            var pending=Selected();
+            int scroll=-targets.AutoScrollPosition.Y;
+            await Guard(Ui.Format("正在更新 {0} 的技能…","Updating the skill for {0}…",Ui.Name(target)),async delegate {
+                var payload=new JavaScriptSerializer().Serialize(new Json {{"id",id},{"operation",operation}});
+                Json result=null;
+                try { result=await Hub.Call("agents manage --stdin",payload,true); }
+                catch (Hub.Failure) { /* Rescan even if the CLI could not confirm its changes. */ }
+                await Scan(new Json[0]);
+                foreach (var agent in agents.Where(Hub.Eligible)) {
+                    string key=Hub.Field(agent,"id");
+                    if (key!=id && pending.Contains(key)) boxes[key].Checked=true;
+                }
+                targets.AutoScrollPosition=new Point(0,scroll);
+                Json current=agents.FirstOrDefault(a=>Hub.Field(a,"id")==id);
+                if (!ManageConfirmed(id,operation,result,current))
+                    throw new Hub.Failure(Ui.Format("未确认 {0} 的变更，请核对当前状态。","Could not confirm changes for {0}. Review its current state.",Ui.Name(target)));
+                SetNote(Ui.Format("已更新 {0} 的技能。可在新会话中查看。","Updated the skill for {0}. Changes apply to new sessions.",Ui.Name(target)),Ink.Good);
+            });
+        }
+
+        static bool ManageConfirmed(string id,string operation,Json result,Json current)
+        {
+            return current!=null && result!=null && Hub.Field(result,"id")==id && Hub.Flag(result,"success") &&
+                Hub.Flag(current,"installed")==(operation!="uninstall") &&
+                Hub.Enabled(current)==(operation=="enable" || operation=="install");
         }
 
         string[] Selected()
@@ -1109,11 +1458,15 @@ namespace GptImageHub
             install.AccessibleName = install.Text;
             install.Enabled = !busy && count > 0;
             if (page == 0 && !busy)
-                SetNote(count > 0 ? Ui.Format("已选 {0}。将部署 Skill 和命令行工具。",
-                    "{0} selected for skill and CLI installation.",Ui.Agents(count)) :
+            {
+                var names=agents.Where(a=>selected.Contains(Hub.Field(a,"id"))).Select(Ui.Name).ToArray();
+                SetNote(count > 0 ? Ui.Format("已选 {0}  ·  {1}",
+                    "{0} selected  ·  {1}",Ui.Agents(count),String.Join(", ",names.Take(2))+(count>2 ? "…" : "")) :
                     !scanned ? Ui.T("扫描本机后，选择要部署的 Agent。","Scan this PC and choose your agents.") :
                     agents.Any(Hub.Eligible) ? Ui.T("勾选目标后，一键部署 Skill 和命令行工具。","Choose agents to install the skill and CLI.") :
                     Ui.T("没有可部署的目标。可重新扫描或导出技能包。","No agents ready. Scan again or export the skill."), Ink.Muted);
+                help.SetToolTip(notice,String.Join(", ",names));
+            }
         }
 
         async Task Scan(Json[] results)
@@ -1121,6 +1474,7 @@ namespace GptImageHub
             scanned = false;
             fix.Enabled=remove.Enabled=false;
             targets.Enabled = false;
+            showCatalog.Enabled=false;
             summary.Text = Ui.T("正在检测本机上的 Agent…","Looking for agents on this PC…");
             try
             {
@@ -1192,7 +1546,7 @@ namespace GptImageHub
             }
             else if (index == Defaults || index == Settings)
             {
-                if (preferences==null) SetNote(Ui.T("设置不可用。请检查配套 CLI，再运行诊断。","Settings unavailable. Check the companion CLI and run Diagnostics."),Ink.Error);
+                if ((index==Settings ? desktop : preferences)==null) SetNote(Ui.T("设置不可用。请检查配套 CLI，再运行诊断。","Settings unavailable. Check the companion CLI and run Diagnostics."),Ink.Error);
                 else SetNote(index==Defaults ? Ui.T("新请求使用保存的偏好。仅订阅模式不会自动改用 API。","New requests use saved defaults. Subscription requests never fall back to paid calls.") :
                     Ui.T("版本更新与修复仅影响后续任务，已有会话无需重启。","Updates and repairs apply to future jobs. Active sessions stay open."),Ink.Muted);
             }
@@ -1242,7 +1596,7 @@ namespace GptImageHub
 
         void BuildQueue(Panel p)
         {
-            queue=Place(p,new Panel { BackColor=Color.White,Visible=false },0,0,PageWidth,455);
+            queue=Place(p,new Panel { BackColor=Ink.Surface,Visible=false },0,0,PageWidth,455);
             queue.BringToFront();
             Copy(queue,Ui.T("任务与统计","Tasks & stats"),0,0,235,38,23,Ink.Body,true);
             ButtonFor(queue,Ui.T("额度与用量","Usage"),236,1,129,35,false,delegate { ShowActivity(false); });
@@ -1654,6 +2008,36 @@ namespace GptImageHub
             };
         }
 
+        internal static void CheckLaunch()
+        {
+            var options=new Json {{"language","system"},{"theme","system"},{"autoStart",true},{"silent",true},{"autoUpdate",true}};
+            foreach (bool hidden in new [] {false,true})
+            using (var form=new HubForm(1,null,options,true))
+            {
+                form.ShowInTaskbar=false;
+                form.StartPosition=FormStartPosition.Manual;
+                form.Location=new Point(-32000,-32000);
+                form.Opacity=0;
+                form.Visible=true;
+                if (form.Visible) throw new Exception("Silent startup flashed a window");
+                if (!hidden) {
+                    form.RestoreFromTray();
+                    if (!form.Visible) throw new Exception("Restore from tray");
+                }
+                var calls=new List<string>();
+                Hub.Fixture=delegate(string command,string input) {
+                    calls.Add(command);
+                    return new Json {{"available",true},{"version","1.2.1"},{"installed",calls.Count==2}};
+                };
+                try { form.CheckAutomaticUpdate(); }
+                finally { Hub.Fixture=null; }
+                if (!calls.SequenceEqual(new [] {"agents update","agents update --apply"+(hidden ? " --quiet" : "")}) ||
+                    form.AutomaticUpdateDue()) throw new Exception("Update handover");
+                Application.DoEvents();
+                if (!form.IsDisposed) throw new Exception("Old manager did not close");
+            }
+        }
+
         internal void RunChecks(string dir)
         {
             ShowInTaskbar = false;
@@ -1672,6 +2056,8 @@ namespace GptImageHub
             DisplayStatus(status);
             var defaults=new Json {{"language","system"},{"mode","subscription"},{"model",models[0]},{"concurrency",3},{"maxRequests",1000},{"maxPaid",1},{"unitCents",0},{"budgetCents",0}};
             DisplaySettings(defaults);
+            var options=new Json {{"language","system"},{"theme","system"},{"autoStart",false},{"silent",false},{"autoUpdate",true}};
+            DisplayDesktop(options);
             if (page!=Home || !saveDefaults.Enabled || route.SelectedIndex!=0) throw new Exception("Home or preferences");
             Switch(0);
             var list = new [] {
@@ -1700,7 +2086,7 @@ namespace GptImageHub
             var data = json.Deserialize<Json>(json.Serialize(new Json {{"targets",legacy},{"managed",true}}));
             DisplayTargets(data,new Json[0]);
             if (agents.Length!=list.Length || boxes.ContainsKey("codex") || boxes.ContainsKey("chatgpt"))
-                throw new Exception("Subscription clients cannot be deployment targets");
+                throw new Exception("Legacy companions cannot manage Codex or ChatGPT");
             if (install.Enabled || Selected().Length != 0 || boxes.Values.Any(b => b.Checked) ||
                 !boxes["opencode"].Enabled || boxes["claude"].Enabled || boxes["qwen"].Enabled || boxes["workbuddy"].Enabled || boxes["doubao"].Enabled)
                 throw new Exception("Availability guard");
@@ -1789,6 +2175,57 @@ namespace GptImageHub
             Snap(dir,"home");
             Switch(0);
             Snap(dir,"installed");
+            var managed=new [] {
+                SampleAgent("opencode","OpenCode",true,true,false),
+                SampleAgent("codex","Codex",true,false,false),
+                SampleAgent("deepseek","DeepSeek Harness",true,true,false),
+                SampleAgent("antigravity","Antigravity",true,false,false),
+                list[5],list[6],list[7]
+            };
+            foreach (var item in managed) {
+                item["canManage"]=Hub.Flag(item,"detected") && Ui.ReasonCode(item)!="import";
+                item["enabled"]=Hub.Flag(item,"installed");
+            }
+            managed[2]["enabled"]=false;
+            managed[2]["reasonCode"]="disabled";
+            DisplayTargets(new Json {{"targets",managed}},new Json[0]);
+            if (Selected().Length!=0 || !boxes["codex"].Enabled || boxes["deepseek"].Enabled ||
+                !boxes["opencode"].Parent.Controls.OfType<Toggle>().Single().Checked ||
+                boxes["deepseek"].Parent.Controls.OfType<Toggle>().Single().Checked ||
+                boxes["doubao"].Parent.Controls.OfType<Toggle>().Any()) throw new Exception("Agent switches");
+            var success=new Json {{"id","deepseek"},{"success",true}};
+            if (!ManageConfirmed("deepseek","disable",success,managed[2]) ||
+                ManageConfirmed("deepseek","enable",success,managed[2]) ||
+                ManageConfirmed("codex","uninstall",success,managed[1])) throw new Exception("Manage confirmation");
+            Snap(dir,"managed");
+            boxes["codex"].Checked=true;
+            if (boxes["qwen"].Parent.Visible) throw new Exception("Missing agents should start collapsed");
+            showCatalog.PerformClick();
+            if (!boxes["qwen"].Parent.Visible) throw new Exception("Expanded catalog");
+            showCatalog.PerformClick();
+            search.Box.Text="qwen";
+            if (!boxes["qwen"].Parent.Visible || boxes["codex"].Parent.Visible || noResults.Visible)
+                throw new Exception("Search full catalog");
+            search.Box.Text="missing agent";
+            if (!noResults.Visible) throw new Exception("Missing match");
+            search.Box.Text="deepSeek";
+            Snap(dir,"search");
+            showCatalog.PerformClick();
+            if (boxes["qwen"].Parent.Visible || !boxes["codex"].Parent.Visible) throw new Exception("Clear search");
+            if (DeploymentInput()!="{\"targets\":[\"codex\"]}") throw new Exception("Explicit Codex opt-in");
+            Hub.Fixture=delegate(string command,string input) {
+                if (command=="agents scan") return new Json {{"targets",managed}};
+                var request=json.Deserialize<Json>(input);
+                if (command!="agents manage --stdin" || Hub.Field(request,"operation")!="enable" || Hub.Field(request,"id")!="deepseek")
+                    throw new Exception("Unexpected agent request");
+                managed[2]["enabled"]=true;
+                return success;
+            };
+            try { Manage(managed[2],"enable").GetAwaiter().GetResult(); }
+            finally { Hub.Fixture=null; }
+            if (!boxes["deepseek"].Parent.Controls.OfType<Toggle>().Single().Checked || !boxes["codex"].Checked || notice.ForeColor!=Ink.Good)
+                throw new Exception("Managed operation or pending selection");
+            DisplayTargets(new Json {{"targets",list}},new Json[0]);
             Switch(Defaults);
             Snap(dir,"defaults");
             route.SelectedIndex=1;
@@ -1797,17 +2234,48 @@ namespace GptImageHub
             if (!capHint.Text.Contains("0.07")) throw new Exception("Estimated cap");
             string outcomes=CapabilityText(new Json {{"subscription",new Json {{"provider",new Json {{"imageGeneration",true}}},{"observed",new Json {{"png",12},{"gif",5}}}}}});
             if (!outcomes.Contains("12") || !outcomes.Contains(Ui.T("暂无记录","No evidence yet"))) throw new Exception("Observation summary");
-            var updated=json.Deserialize<Json>(PreferenceInput(defaults,false));
+            var updated=json.Deserialize<Json>(PreferenceInput(defaults));
             if (Hub.Field(updated,"mode")!="auto" || Hub.Field(updated,"unitCents")!="7") throw new Exception("Preferences payload");
             numbers["unitCents"].Value=0;
             bool rejected=false;
-            try { PreferenceInput(defaults,false); } catch(Hub.Failure) { rejected=true; }
+            try { PreferenceInput(defaults); } catch(Hub.Failure) { rejected=true; }
             if (!rejected) throw new Exception("Missing cost guard");
             DisplaySettings(defaults);
             Switch(Settings);
-            DisplayUpdate(new Json {{"available",false},{"version","1.1.1"},{"installed",false}});
+            DisplayUpdate(new Json {{"available",false},{"version",AppVersion},{"installed",false}});
             if (applyUpdate.Enabled || !remove.Enabled) throw new Exception("Maintenance guard");
             Snap(dir,"settings");
+            if (saveDesktop.Enabled || silentStart.Visible || !AutomaticUpdateDue() || language.SelectedIndex!=0 || theme.SelectedIndex!=0)
+                throw new Exception("System defaults");
+            autoStart.Checked=true;
+            if (!silentStart.Visible || !saveDesktop.Enabled || AutomaticUpdateDue()) throw new Exception("Conditional silent launch");
+            silentStart.Checked=true;
+            theme.SelectedIndex=Ink.Dark ? 2 : 1;
+            Snap(dir,"startup");
+            ApplyTheme(!Ink.Dark);
+            if (BackColor!=Ink.Surface || side.BackColor!=Ink.Navy || !silentStart.Checked || !saveDesktop.Enabled)
+                throw new Exception("Live theme transition");
+            ApplyTheme(!Ink.Dark);
+            autoStart.Checked=false;
+            if (silentStart.Visible || Hub.Flag(DesktopInput(),"silent")) throw new Exception("Hidden switch persisted");
+            autoStart.Checked=true;
+            autoUpdate.Checked=false;
+            language.SelectedIndex=2;
+            Json changed=DesktopInput();
+            if (Hub.Field(changed,"language")!="zh" || !Hub.Flag(changed,"silent")) throw new Exception("Desktop override");
+            bool mismatched=false;
+            try { VerifySaved(changed,options); } catch (Hub.Failure) { mismatched=true; }
+            if (!mismatched || !saveDesktop.Enabled || !silentStart.Checked) throw new Exception("Preserve unsaved controls");
+            language.SelectedIndex=0;
+            Hub.Fixture=delegate(string command,string input) {
+                if (command=="desktop preferences") return options;
+                if (command!="desktop save --stdin") throw new Exception("Unexpected save");
+                return json.Deserialize<Json>(input);
+            };
+            try { SaveDesktop().GetAwaiter().GetResult(); }
+            finally { Hub.Fixture=null; }
+            if (AutomaticUpdateDue() || saveDesktop.Enabled || !silentStart.Visible || !silentStart.Checked) throw new Exception("Desktop reload");
+            DisplayDesktop(options);
             // Exercise the same disabled-parent interval as a real update check and scan.
             var broken=SampleAgent("gemini","Gemini CLI",true,false,false);
             broken["repairable"]=true;
@@ -1819,9 +2287,6 @@ namespace GptImageHub
             if (!applyUpdate.Enabled || !versionLine.Text.Contains(Ui.T("发现稳定版","1.0.3 available")) ||
                 !fix.Enabled || !remove.Enabled || healthLine.ForeColor!=Ink.Error) throw new Exception("Disabled parent state");
             DisplayTargets(new Json {{"targets",list}},new Json[0]);
-            language.SelectedIndex=2;
-            if (Hub.Field(json.Deserialize<Json>(PreferenceInput(defaults,true)),"language")!="zh") throw new Exception("Language override");
-            language.SelectedIndex=0;
             Switch(Usage,true);
             var tasks=new [] {"running","paused","review","completed","cancelled"}.Select((s,i)=>new Json {
                 {"state",s},{"id",new [] {"lanterns","postcards","picture-book","icons","clouds"}[i]},
@@ -1919,6 +2384,7 @@ namespace GptImageHub
             Ui.Language="en";
             if (Ui.Chinese) throw new Exception("Forced English");
             Ui.Language="system";
+            HubForm.CheckLaunch();
             foreach (var locale in new [] {"zh-CN","zh-TW","en-US","fr-FR"})
             {
                 System.Threading.Thread.CurrentThread.CurrentUICulture = CultureInfo.GetCultureInfo(locale);
@@ -1938,14 +2404,17 @@ namespace GptImageHub
             }
             foreach (var locale in new [] {"en-US","zh-CN"})
             foreach (var dpi in new [] {100,150})
+            foreach (bool dark in new [] {false,true})
             {
                 System.Threading.Thread.CurrentThread.CurrentUICulture = CultureInfo.GetCultureInfo(locale);
-                string dir=Path.Combine(path,locale,dpi.ToString(CultureInfo.InvariantCulture));
+                Ink.Dark=Ink.IsDark(dark ? "dark" : "light");
+                if (Ink.Dark!=dark) throw new Exception("Appearance override");
+                string dir=Path.Combine(path,locale,dpi.ToString(CultureInfo.InvariantCulture)+(dark ? "-dark" : ""));
                 Directory.CreateDirectory(dir);
                 using (var form=new HubForm(dpi/100f))
                 {
                     form.RunChecks(dir);
-                    if (dpi == 100 && locale == "en-US")
+                    if (!dark && dpi == 100 && locale == "en-US")
                     {
                         using (var stream = File.Create(Path.Combine(path, "hub.ico"))) form.Icon.Save(stream);
                     }

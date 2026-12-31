@@ -12,9 +12,10 @@ The Tauri 2 app in `app/` uses React and TypeScript. Its Rust bridge only invoke
 
 - **Settings** follows system appearance and display language until you choose light or dark, English or Simplified Chinese. The language setting is shared with the portable manager.
 - **Accounts** opens the official Codex device login in a terminal on request. A terminal and the official client are required. Refresh after signing in. Windows can store an optional project key in Credential Manager. On macOS and Linux, the CLI uses `GPT_IMAGE_HUB_API_KEY` inherited at launch. Login codes and keys are never included in exported skills.
-- **Agents** starts with no selection. Choose clients and click **Install or update**. Some clients need manual import. **Export skill** writes a portable directory with the matching binaries. Codex and ChatGPT are excluded as deployment targets.
+- **Agents** starts with no selection. Choose clients and click **Install or update**. Some clients need manual import. **Export skill** writes a portable directory with the matching binaries. Codex starts off and can be installed explicitly. ChatGPT is not a deployment target.
 - **Image defaults** sets the route and budget. **Activity** shows reported quota, saved files and batch status. The app can pause or cancel pending work. Resume in the original project through your agent.
-- **Check for updates** checks the latest version. Use the release link to get the desktop installer. Replacing the desktop app does not restart running agents.
+- **Settings** follows the system language and color scheme by default. Start at login is off. Enable it to reveal the option to start silently in the tray.
+- **Check for updates** compares the current version with the stable GitHub release. Automatic checks run at startup and every 24 hours while the manager runs. Windows setup EXE and portable editions can install updates. MSI, macOS and Linux users get the release link for their package.
 
 ### Appearance
 
@@ -62,7 +63,7 @@ View quota windows and local reset times. Select **Tasks & stats** for weekly an
 
 Run diagnostics, repair detected damaged installations, or uninstall the shared skill and managed links. Uninstalling the skill affects all compatible agents on this PC. Accounts, saved images and runtime files are retained.
 
-Check GitHub for the latest stable release on demand. A confirmed update installs a verified package alongside the old one. The manager shows the path of the new executable. Open it for future management. Existing sessions remain open.
+The portable manager verifies GitHub asset digests and SHA256SUMS, stages the new package in a separate folder, refreshes enabled integrations and reopens the manager. The Start menu shortcut follows new versions. Existing agent sessions stay open. The automatic update switch defaults to on.
 
 ## Build and check
 

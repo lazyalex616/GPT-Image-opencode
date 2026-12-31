@@ -164,11 +164,11 @@ test("review groups, agent handoff and explicit single revisions never replay si
   assert.equal(run(m).attempts, 4)
 })
 
-test("unsupported agent labels never dispatch a batch or consume its budget", () => {
+test("disabled and unknown agents never dispatch a batch or consume its budget", () => {
   const m = manifest("unsupported")
   for (const agent of ["codex", "chatgpt"]) {
     m.jobs[1].job.agent = agent
-    run(m, /known agent ID/)
+    run(m, agent === "codex" ? /agent is disabled/ : /Unknown agent/)
     assert.equal(
       run().tasks.some((t) => t.id === m.id),
       false,

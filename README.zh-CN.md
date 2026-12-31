@@ -6,11 +6,13 @@
 
 [下载](https://github.com/lazyalex616/GPT-Image-opencode/releases) · [批量与版本](docs/batch-roadmap.md) · [Rust CLI](engine/README.md) · [Python 动图](python/README.md) · [构建](CONTRIBUTING.md)
 
+**1.2.0** 新增[设置和 Agent 管理](desktop/README.md)。可以搜索客户端，单独安装、开关或移除画图技能。Codex 默认关闭。语言和外观默认跟随系统。开启开机自启后可以选择静默进入托盘。Windows 便携版和 EXE 安装版在管理器运行时可自动检查并安装稳定版。
+
 **1.1.1** 会在生图前检查输出文件名。批量任务里有一项误填目录或只写了扩展名，整批都会在第一次请求前停下。插件和 Hub 都能识别 .JPG、.WebP 等大小写混合的扩展名。
 
 **1.1.0** 新增[跨平台桌面管理器](desktop/README.md)，支持 Windows、macOS 和 Linux 的 x64 与 ARM64。界面可跟随系统，或手动切换浅色和深色。原版 Windows 便携管理器仍然保留。
 
-**1.0.2** 每次扫描后都默认不勾选任何客户端。Codex 和 ChatGPT 不再作为部署目标，其他 Agent 仍可通过官方 Codex 客户端使用 ChatGPT 订阅。
+**1.0.2** 每次扫描后都默认不勾选任何客户端。当时移除了 Codex 和 ChatGPT 部署入口，其他 Agent 仍可通过官方 Codex 客户端使用 ChatGPT 订阅。
 
 **1.0.1** 让 Hub 在内存中处理参考图。等待 Codex 返回结果时强制结束进程，也不会留下参考图副本或空的输出文件。请同时更新插件和 [Hub CLI](hub/README.md)。
 

@@ -8,11 +8,13 @@ Generate and edit images in OpenCode using your ChatGPT subscription. Keep the o
 
 This is an independent MIT fork of [Yuji Hatakeyama's opencode-gpt-imagegen](https://github.com/yuji-hatakeyama/opencode-gpt-imagegen). The OpenCode adapters are TypeScript. A bundled Rust executable handles decoding, validation, saving and export. No local AI model or GPU is required.
 
+**1.2.0** adds [Settings and agent management](desktop/README.md). Search for a client, install its skill, switch it off or remove it. Codex is opt-in. Choose a language, appearance and login behavior. Windows setup EXE and portable builds can update themselves while the manager runs.
+
 **1.1.1** checks filenames before generating an image. A directory or a bare extension in a batch stops the run before the first request. Mixed-case extensions such as .JPG and .WebP work across the plugin and Hub.
 
 **1.1.0** adds a [desktop manager](desktop/README.md) for Windows, macOS and Linux on both Intel/AMD x64 and ARM64. Switch between light, dark and system appearance. The original Windows portable manager remains available.
 
-**1.0.2** starts each scan with no agents selected. Choose the clients you want to install or update. Hub excludes Codex and ChatGPT from deployment. Other agents can still use your ChatGPT subscription through the official Codex client. [Upgrading a shared installation](hub/README.md#upgrading-from-101-or-earlier)
+**1.0.2** starts each scan with no agents selected. Choose the clients you want to install or update. That version excluded Codex and ChatGPT from deployment. Other agents can still use your ChatGPT subscription through the official Codex client. [Upgrading a shared installation](hub/README.md#upgrading-from-101-or-earlier)
 
 **1.0.1** keeps Hub reference images in memory. Interrupting a request while waiting for Codex no longer leaves a reference copy or an empty output file. Update the [Hub CLI](hub/README.md) along with the plugin.
 

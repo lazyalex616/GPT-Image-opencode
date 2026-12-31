@@ -93,6 +93,7 @@ impl Prepared {
         let explicit = value.get("mode").is_some();
         let mut job: Job =
             serde_json::from_value(value).map_err(|_| anyhow::anyhow!("Invalid job fields."))?;
+        crate::agents::require_enabled(job.agent.as_deref())?;
         ensure!(
             shared.roles.is_empty() || shared.roles.len() == shared.images.len(),
             "Provide one shared role per shared image."
